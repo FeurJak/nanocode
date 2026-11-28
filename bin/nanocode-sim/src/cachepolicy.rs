@@ -15,10 +15,19 @@ const POLICIES: [HourCache; 3] = [HourCache::Never, HourCache::AfterIdle, HourCa
 pub enum CachePolicyMutation {
     None,
     RestoredIgnored,
+    RefreshIgnoresIdle,
+    RefreshesFinishedChild,
+    RefreshUnreported,
 }
 
 impl CachePolicyMutation {
-    const ALL: [Self; 2] = [Self::None, Self::RestoredIgnored];
+    const ALL: [Self; 5] = [
+        Self::None,
+        Self::RestoredIgnored,
+        Self::RefreshIgnoresIdle,
+        Self::RefreshesFinishedChild,
+        Self::RefreshUnreported,
+    ];
 
     pub fn parse(name: &str) -> Option<Self> {
         Self::ALL
@@ -30,6 +39,9 @@ impl CachePolicyMutation {
         match self {
             Self::None => "none",
             Self::RestoredIgnored => "restored_ignored",
+            Self::RefreshIgnoresIdle => "refresh_ignores_idle",
+            Self::RefreshesFinishedChild => "refreshes_finished_child",
+            Self::RefreshUnreported => "refresh_unreported",
         }
     }
 
@@ -44,8 +56,14 @@ impl CachePolicyMutation {
 
     fn install(self) {
         nanocode_backend_claude_client::sim::mutate(match self {
-            Self::None => ClaudeRule::None,
+            Self::None | Self::RefreshUnreported => ClaudeRule::None,
             Self::RestoredIgnored => ClaudeRule::RestoredIgnored,
+            Self::RefreshIgnoresIdle => ClaudeRule::RefreshIgnoresIdle,
+            Self::RefreshesFinishedChild => ClaudeRule::RefreshesFinishedChild,
+        });
+        nanocode::claude::sim::mutate(match self {
+            Self::RefreshUnreported => nanocode::claude::sim::Mutation::RefreshUnreported,
+            _ => nanocode::claude::sim::Mutation::None,
         });
     }
 }
@@ -58,6 +76,8 @@ pub struct CachePolicyStats {
     pub idle_gaps: u64,
     pub resumed_idle: u64,
     pub switched: u64,
+    pub refreshes: u64,
+    pub idle_refreshes: u64,
 }
 
 impl CachePolicyStats {
@@ -68,6 +88,8 @@ impl CachePolicyStats {
         self.idle_gaps += other.idle_gaps;
         self.resumed_idle += other.resumed_idle;
         self.switched += other.switched;
+        self.refreshes += other.refreshes;
+        self.idle_refreshes += other.idle_refreshes;
     }
 }
 
@@ -141,7 +163,12 @@ pub fn simulate(seed: u64, mutation: CachePolicyMutation) -> CachePolicyOutcome 
         seeds: 1,
         ..CachePolicyStats::default()
     };
-    let verdict = run(seed, &mut stats);
+    let verdict = run(seed, &mut stats).and_then(|digest| {
+        let (digest, refreshes, idle) = crate::cacherefresh::check(seed, digest)?;
+        stats.refreshes += refreshes;
+        stats.idle_refreshes += idle;
+        Ok(digest)
+    });
     CachePolicyMutation::None.install();
     let (digest, wrong) = match verdict {
         Ok(digest) => (digest, None),

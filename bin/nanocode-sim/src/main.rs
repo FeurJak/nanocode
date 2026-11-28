@@ -19,6 +19,7 @@ mod codexfacts;
 mod controlplane;
 mod bedrock;
 mod cachepolicy;
+mod cacherefresh;
 mod herdr;
 mod cost;
 mod disk;

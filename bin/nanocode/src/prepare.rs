@@ -241,6 +241,7 @@ pub(super) fn prepare<'a>(
             questions: (!headless).then(crate::question::Questions::new),
             skills,
             environment_note,
+            cache_refresh_idle: configured.cache_refresh_idle,
             herdr: configured.herdr,
         };
         let host = nanocode_trace::Instrument::instrument(

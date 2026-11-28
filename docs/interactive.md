@@ -77,9 +77,21 @@ A key in the project file wins over the user file. Unknown keys stop nanocode at
     ]
   },
   "herdr": true,
-  "forge_usage": false
+  "forge_usage": false,
+  "cache_refresh_idle": 600000
 }
 ```
+
+### Prompt-cache refreshes
+
+Claude's prompt cache lasts five minutes. To keep it, nanocode sends a refresh, a request for no output that reads the cached prompt, shortly before the cache would lapse. It does this while a turn waits on a long tool call, and after a turn ends.
+
+- **When it stops:**
+  - After a session has been idle (no turn running) for `cache_refresh_idle` milliseconds: 10 minutes when unset. `0` stops refreshes as soon as a turn ends.
+  - After the number of refreshes that costs as much as writing the cache again.
+  - When the cache has already lapsed.
+- **Subagents:** a subagent refreshes only while its turn runs, never once it has finished.
+- **What it costs:** each refresh is a `model.warmup.completed` event with `source: "cache_refresh"`, its usage and its cost, and a usage record with `kind: "cache_refresh"`.
 
 ### MCP servers
 
@@ -145,6 +157,7 @@ A file `<name>.md` in `<workspace>/.nanocode/commands/` or `<home>/commands/` is
   - `provider`, `model`, `cwd` and `message` (the response id).
   - `tokens`: `in`, `out`, `reasoning`, `cache_read`, `cache_write`; plus `cache_write_1h` when the call wrote the 1-hour cache.
   - `cost` in USD when nanocode prices the call, else `null`; plus `ms` and `finish`.
+  - Each prompt-cache refresh is a record too, with `kind: "cache_refresh"`.
 - **When:** on when `~/.forge` exists; `"forge_usage"` turns it on or off.
 - **Reading it:** `forge usage` reads these rows like any other harness's.
 

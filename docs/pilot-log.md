@@ -50,12 +50,12 @@ Compared with OpenCode's root sessions on the same model, in the same workspace 
 - **Cost per root model call:** between the costs of the two OpenCode root sessions in the workspace. The work differs, one short task against long sessions, so this shows only that the two are of the same order.
 - **Calls not in usage records:**
   - After the task, the Claude harness kept the Opus prompt cache warm. It sent 25 refreshes of the 53K-token cached prefix, about one every five minutes for two hours, until the model's refresh allowance ran out.
-  - These calls do not reach Forge usage records. On this session they add about 55% to the recorded cost.
-  - OpenCode makes no such calls, and `docs/interactive.md` does not mention them.
+  - These calls did not reach Forge usage records then. On this session they add about 55% to the recorded cost.
+  - OpenCode makes no such calls.
 
 ## Verdict
 
-- **Interactive, read-mostly work in a Herdr space:** nanocode can replace OpenCode today. That covers asking, reading, running checks, and edits that hooks guard. The setup comes across with one script, the hooks and the guard hold, Herdr sees the states, and usage is recorded, apart from the cache refreshes.
+- **Interactive, read-mostly work in a Herdr space:** nanocode can replace OpenCode today. That covers asking, reading, running checks, and edits that hooks guard. The setup comes across with one script, the hooks and the guard hold, Herdr sees the states, and usage is recorded.
 - **A space that runs the workflow's ship pipeline:** not yet. The pipeline's commands hand work to configured agents, and nanocode has none (gaps 1 and 2).
 - **How strong the evidence is:** weak. In 12½ hours the tab got one task. It has not yet seen an hour of real operator use, a long context, compaction, or subagents working in parallel under load.
 
@@ -63,7 +63,7 @@ Compared with OpenCode's root sessions on the same model, in the same workspace 
 
 1. **Configured agents:** an OpenCode agent has its own prompt, model and tools, like the workflow's planner, implementer, verifier and reviewer. nanocode has no such agents: a command's `agent` is only a subagent role. The ship command delegates to these agents, so it cannot run as written.
 2. **A command's `model`:** nanocode runs a command that sets another model in a subagent. OpenCode runs it in the thread on that model. A translated ship command therefore runs as a subagent. `from-opencode.py` also still warns that nanocode ignores `model`, which has not been true since `407a46ee4`.
-3. **Cache refreshes:** their cost is not in usage records, and they are not documented. A space left idle after a long turn spends without a record.
+3. **Cache refreshes:** fixed since the pilot. Each refresh is now a usage record with `kind: "cache_refresh"`, and refreshing stops once a session has been idle for 10 minutes (`cache_refresh_idle`). The pilot's figures predate this.
 4. **No permission rules:** keeping a session read-only needs a hook script that you write yourself. OpenCode has rules for this.
 5. **Changes need a restart:** config is read only at start, and so is a new build. The pilot tab still runs the build from before the setup note.
 6. **Larger first request:** about 1.6 times OpenCode's on each new session.

@@ -422,8 +422,13 @@ pub(super) fn request_response<'a>(
                 state
                     .requested_at
                     .store(nanocode_platform::unix_millis() / 1000, Ordering::SeqCst);
-                if events.is_some() && request.cache_control.is_some() && turn.is_none() {
+                if let Some(events) = events
+                    && request.cache_control.is_some()
+                    && turn.is_none()
+                {
                     state.keep(keep::KeptRequest {
+                        at: attempt_started,
+                        events: events.downgrade(),
                         request: Arc::clone(&request),
                         sent: Arc::clone(&sent),
                         wire_profile: context.wire_profile.cloned(),

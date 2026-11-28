@@ -984,6 +984,7 @@ pub struct ClaudeBuilder {
     client_tool_search: bool,
     upstream_context: bool,
     environment_note: Option<Arc<str>>,
+    refresh_idle: Duration,
     code_only: bool,
     policy: Option<Arc<dyn ClaudeExecutionPolicy>>,
     restored: Option<Snapshot>,
@@ -1096,6 +1097,7 @@ impl ClaudeBuilder {
             client_tool_search: false,
             upstream_context: false,
             environment_note: None,
+            refresh_idle: crate::CACHE_REFRESH_IDLE,
             code_only: false,
             policy: None,
             restored: None,
@@ -1866,6 +1868,12 @@ impl ClaudeBuilder {
 
     pub const fn upstream_context(mut self) -> Self {
         self.upstream_context = true;
+        self
+    }
+
+    #[must_use]
+    pub const fn cache_refresh_idle(mut self, idle: Duration) -> Self {
+        self.refresh_idle = idle;
         self
     }
 
@@ -3785,6 +3793,8 @@ struct State {
     kept_changed: Arc<Notify>,
     refreshes: AtomicU64,
     refreshed: Atom<Option<Usage>>,
+    refresh_idle: Duration,
+    settled_at: Atom<Option<Instant>>,
     this: std::sync::OnceLock<Weak<Self>>,
 
     context: std::sync::OnceLock<SystemText>,
@@ -4017,7 +4027,9 @@ impl AttemptGuard {
 }
 impl Drop for AttemptGuard {
     fn drop(&mut self) {
-        self.0.attempts.fetch_sub(1, Ordering::SeqCst);
+        if self.0.attempts.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.settled_at.set(Some(nanocode_platform::now()));
+        }
         self.0.idle.notify_waiters();
     }
 }

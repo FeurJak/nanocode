@@ -644,6 +644,9 @@ default_table='
 8 cache_policy pass --scenario cache_policy
 2 cache_policy_twice pass --scenario cache_policy --twice
 1 canary_cache_policy_restored_ignored canary:64 --scenario cache_policy --mutation restored_ignored
+1 canary_cache_policy_refresh_ignores_idle canary:8 --scenario cache_policy --mutation refresh_ignores_idle
+1 canary_cache_policy_refreshes_finished_child canary:8 --scenario cache_policy --mutation refreshes_finished_child
+1 canary_cache_policy_refresh_unreported canary:8 --scenario cache_policy --mutation refresh_unreported
 8 herdr pass --scenario herdr
 2 herdr_twice pass --scenario herdr --twice
 1 canary_herdr_uncapped canary:64 --scenario herdr --mutation uncapped

@@ -21,7 +21,6 @@ use serde_json::Value;
 mod admission;
 mod auth;
 pub mod bedrock;
-pub mod sim;
 #[cfg(not(target_family = "wasm"))]
 mod claude_code;
 #[cfg(not(target_family = "wasm"))]
@@ -29,6 +28,7 @@ mod federation;
 #[cfg(not(target_family = "wasm"))]
 mod home;
 mod root_region;
+pub mod sim;
 mod subscription_identity;
 #[doc(hidden)]
 pub mod subscription_wire;
@@ -2118,6 +2118,47 @@ pub enum LastRequest {
     None,
     InProcess { elapsed: Duration },
     Stored { unix_seconds: u64 },
+}
+
+pub const CACHE_REFRESH_IDLE: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settled {
+    Working,
+    Idle { idle_for: Duration },
+    ChildDone,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeptCache {
+    pub lifetime: Duration,
+    pub since_request: Duration,
+    pub reach: Duration,
+    pub refreshes: u64,
+    pub allowed: u64,
+}
+
+impl KeptCache {
+    #[must_use]
+    pub fn refresh_wait(self, settled: Settled, idle_limit: Duration) -> Option<Duration> {
+        if self.refreshes >= self.allowed || self.since_request >= self.lifetime {
+            return None;
+        }
+        let wait = self
+            .lifetime
+            .saturating_sub(self.reach.saturating_mul(2))
+            .saturating_sub(self.since_request);
+        match settled {
+            Settled::Working => Some(wait),
+            Settled::ChildDone => {
+                sim::mutated(sim::Mutation::RefreshesFinishedChild).then_some(wait)
+            }
+            Settled::Idle { .. } if sim::mutated(sim::Mutation::RefreshIgnoresIdle) => Some(wait),
+            Settled::Idle { idle_for } => {
+                (idle_for.saturating_add(wait) < idle_limit).then_some(wait)
+            }
+        }
+    }
 }
 
 impl HourCache {

@@ -21,6 +21,7 @@ struct File {
     mcp: Mcp,
     herdr: Option<bool>,
     forge_usage: Option<bool>,
+    cache_refresh_idle: Option<u64>,
     #[serde(default)]
     hooks: Hooks,
 }
@@ -130,6 +131,7 @@ pub struct Config {
     pub configured: Vec<Configured>,
     pub herdr: Option<bool>,
     pub forge_usage: Option<bool>,
+    pub cache_refresh_idle: Option<Duration>,
     pub pre_tool: Vec<crate::hook::Entry>,
     pub post_tool: Vec<crate::hook::Entry>,
 }
@@ -152,6 +154,7 @@ fn read(paths: &[PathBuf], workspace: &Path) -> Result<Config> {
     let mut defaults = Timeout::default();
     let mut herdr = None;
     let mut forge_usage = None;
+    let mut cache_refresh_idle = None;
     let mut pre_tool = Vec::new();
     let mut post_tool = Vec::new();
     for path in paths {
@@ -172,6 +175,10 @@ fn read(paths: &[PathBuf], workspace: &Path) -> Result<Config> {
         };
         herdr = file.herdr.or(herdr);
         forge_usage = file.forge_usage.or(forge_usage);
+        cache_refresh_idle = file
+            .cache_refresh_idle
+            .map(Duration::from_millis)
+            .or(cache_refresh_idle);
         if let Some(entries) = file.hooks.pre_tool {
             pre_tool = entries;
         }
@@ -184,6 +191,7 @@ fn read(paths: &[PathBuf], workspace: &Path) -> Result<Config> {
         configured: Vec::new(),
         herdr,
         forge_usage,
+        cache_refresh_idle,
         pre_tool,
         post_tool,
     };

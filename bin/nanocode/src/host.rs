@@ -485,6 +485,7 @@ pub struct HostConfig {
     pub questions: Option<crate::question::Questions>,
     pub skills: Vec<crate::skills::Skill>,
     pub environment_note: String,
+    pub cache_refresh_idle: Option<std::time::Duration>,
     pub herdr: Option<bool>,
     pub workspace: PathBuf,
     pub store: Option<SessionStore>,
@@ -799,6 +800,7 @@ impl Host {
         let no_reasoning_replay = config.no_reasoning_replay;
         let tool_output_token_limit = config.tool_output_token_limit;
         let lean_tool_arguments = config.lean_tool_arguments;
+        let cache_refresh_idle = config.cache_refresh_idle;
         let (claude_skills, codex_skills): (
             Option<std::sync::Arc<str>>,
             Option<std::sync::Arc<str>>,
@@ -899,6 +901,10 @@ impl Host {
             let builder = builder
                 .hedging(std::sync::Arc::clone(&hedging))
                 .omit_custom_model_thinking(no_reasoning_replay);
+            let builder = match cache_refresh_idle {
+                Some(idle) => builder.cache_refresh_idle(idle),
+                None => builder,
+            };
             let builder = match &claude_skills {
                 Some(listing) => builder.environment_note(std::sync::Arc::clone(listing)),
                 None => builder,

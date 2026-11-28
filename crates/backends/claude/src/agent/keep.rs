@@ -1,18 +1,26 @@
 use super::{
     CACHE_LIFETIME, HOUR_CACHE_LIFETIME, HistoryMessage, MessagesRequest, Result, State, add_usage,
-    images, provider_error, spawn_task,
+    event, images, provider_error, spawn_task,
 };
-use crate::FrozenWireProfile;
-use nanocode_agent_core::{ClaudeModel, Origin};
-use nanocode_platform::sleep;
+use crate::{FrozenWireProfile, KeptCache, Settled};
+use nanocode_agent_core::{
+    ClaudeModel, Origin,
+    events::{AgentEventKind, WeakAgentEventPublisher},
+};
+use nanocode_platform::{Instant, sleep};
 use nanocode_sync::Notify;
 use nanocode_trace::Instrument as _;
+use serde_json::json;
 use std::{
     sync::{Arc, Weak, atomic::Ordering},
     time::Duration,
 };
 
+const REFRESH_SOURCE: &str = "cache_refresh";
+
 pub(super) struct KeptRequest {
+    pub(super) at: Instant,
+    pub(super) events: WeakAgentEventPublisher,
     pub(super) request: Arc<MessagesRequest>,
     pub(super) sent: Arc<Vec<HistoryMessage>>,
     pub(super) wire_profile: Option<FrozenWireProfile>,
@@ -71,34 +79,60 @@ impl State {
 
     fn refresh_due(&self, kept: &KeptRequest) -> Option<Duration> {
         let one_hour = kept.request.cache_control.as_ref()?.ttl == Some(crate::CacheTtl::OneHour);
-        let continues = self.lineage.depth == 0
-            || matches!(self.lineage.origin, Origin::Fork | Origin::SideConversation);
-        if !continues && !self.conversation.busy() {
-            return None;
-        }
         let allowed = kept
             .request
             .model
             .parse::<ClaudeModel>()
             .ok()?
             .cache_refreshes(one_hour, kept.request.speed == Some(crate::Speed::Fast))?;
-        if self.refreshes.load(Ordering::SeqCst) >= allowed {
-            return None;
+        KeptCache {
+            lifetime: if one_hour {
+                HOUR_CACHE_LIFETIME
+            } else {
+                CACHE_LIFETIME
+            },
+            since_request: nanocode_platform::elapsed(self.requested.read(|requested| *requested)?),
+            reach: kept.reach,
+            refreshes: self.refreshes.load(Ordering::SeqCst),
+            allowed,
         }
-        let lifetime = if one_hour {
-            HOUR_CACHE_LIFETIME
-        } else {
-            CACHE_LIFETIME
-        };
-        let elapsed = nanocode_platform::elapsed(self.requested.read(|requested| *requested)?);
-        if elapsed >= lifetime {
-            return None;
+        .refresh_wait(self.settled(kept), self.refresh_idle)
+    }
+
+    fn settled(&self, kept: &KeptRequest) -> Settled {
+        if self.conversation.busy() {
+            return Settled::Working;
         }
-        Some(
-            lifetime
-                .saturating_sub(kept.reach.saturating_mul(2))
-                .saturating_sub(elapsed),
-        )
+        if self.lineage.depth > 0
+            && !matches!(self.lineage.origin, Origin::Fork | Origin::SideConversation)
+        {
+            return Settled::ChildDone;
+        }
+        let since_kept = nanocode_platform::elapsed(kept.at);
+        Settled::Idle {
+            idle_for: self.settled_at.read(|at| *at).map_or(since_kept, |at| {
+                nanocode_platform::elapsed(at).min(since_kept)
+            }),
+        }
+    }
+
+    fn report_refresh(
+        &self,
+        kept: &KeptRequest,
+        kind: AgentEventKind,
+        payload: &serde_json::Value,
+    ) {
+        if crate::sim::mutated(crate::sim::Mutation::RefreshUnreported) {
+            return;
+        }
+        match kept
+            .events
+            .upgrade()
+            .filter(|events| !events.turn_is_terminal())
+        {
+            Some(events) => Self::publish(&events, kind, payload),
+            None => Self::publish(&self.session_events, kind, payload),
+        }
     }
 
     async fn refresh_kept(&self) {
@@ -118,9 +152,38 @@ impl State {
             input_tokens = nanocode_trace::field::Empty,
         );
         let refreshed = self.refresh(&kept).instrument(span.clone()).await;
+        let duration_ns =
+            u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX);
         match refreshed {
             Ok(mut usage) => {
                 usage.estimated_cost = self.estimate_cost(Some(&kept.request), &usage);
+                let input_tokens = usage
+                    .input_tokens
+                    .saturating_add(usage.cache_read_input_tokens)
+                    .saturating_add(usage.cache_creation_input_tokens);
+                self.report_refresh(
+                    &kept,
+                    AgentEventKind::ModelWarmupCompleted,
+                    &json!({
+                        "source": REFRESH_SOURCE,
+                        "model": kept.request.model,
+                        "refresh": self.refreshes.load(Ordering::SeqCst).saturating_add(1),
+                        "duration_ns": duration_ns,
+                        "usage": event::ModelCallUsage {
+                            input_tokens,
+                            input_tokens_details: event::InputTokensDetails {
+                                cached_tokens: usage.cache_read_input_tokens,
+                                cache_write_tokens: usage.cache_creation_input_tokens,
+                            },
+                            output_tokens: usage.output_tokens,
+                            total_tokens: input_tokens.saturating_add(usage.output_tokens),
+                            estimated_cost_nano_usd: usage
+                                .estimated_cost
+                                .as_ref()
+                                .map(|cost| cost.amount().nano_usd()),
+                        },
+                    }),
+                );
                 self.refreshed.update(|spent| match spent {
                     Some(spent) => add_usage(spent, &usage),
                     None => *spent = Some(usage.clone()),
@@ -151,6 +214,16 @@ impl State {
                 self.refreshes.fetch_add(1, Ordering::SeqCst);
             }
             Err(error) => {
+                self.report_refresh(
+                    &kept,
+                    AgentEventKind::ModelWarmupFailed,
+                    &json!({
+                        "source": REFRESH_SOURCE,
+                        "model": kept.request.model,
+                        "duration_ns": duration_ns,
+                        "error": error.to_string(),
+                    }),
+                );
                 nanocode_trace::warn!(
                     session_id = %self.session_id,
                     %error,

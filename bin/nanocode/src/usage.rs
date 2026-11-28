@@ -16,6 +16,7 @@ const DIRECTORY_ENV: &str = "FORGE_USAGE_DIR";
 const SCHEMA: u64 = 1;
 const NANO_USD: f64 = 1e9;
 const NANOS_PER_MILLI: u64 = 1_000_000;
+const CACHE_REFRESH: &str = "cache_refresh";
 
 #[derive(Clone)]
 struct Child {
@@ -154,13 +155,19 @@ impl Ledger {
     ) {
         if !matches!(
             event.kind,
-            AgentEventKind::ModelCallStarted | AgentEventKind::ModelCallCompleted
+            AgentEventKind::ModelCallStarted
+                | AgentEventKind::ModelCallCompleted
+                | AgentEventKind::ModelWarmupCompleted
         ) {
             return;
         }
         let Ok(payload) = serde_json::from_str::<Value>(event.payload.get()) else {
             return;
         };
+        let refresh = event.kind == AgentEventKind::ModelWarmupCompleted;
+        if refresh && payload["source"].as_str() != Some(CACHE_REFRESH) {
+            return;
+        }
         if event.kind == AgentEventKind::ModelCallStarted {
             let hour = payload["cache_ttl"].as_str() == Some("1h");
             self.hour.update(|sessions| {
@@ -177,7 +184,7 @@ impl Ledger {
             .read(|sessions| sessions.get(session).copied().unwrap_or(false));
         let command =
             own_command.or_else(|| self.commands.read(|commands| commands.get(root).cloned()));
-        let record = record(
+        let mut record = record(
             &payload,
             &Context {
                 at,
@@ -191,6 +198,9 @@ impl Ledger {
                 command: command.as_ref(),
             },
         );
+        if refresh {
+            record["kind"] = json!(CACHE_REFRESH);
+        }
         drop(self.lines.send(Line::Record(at, record.to_string())));
     }
 

@@ -612,6 +612,8 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         kept_changed: Arc::new(Notify::new()),
         refreshes: AtomicU64::new(0),
         refreshed: Atom::default(),
+        refresh_idle: builder.refresh_idle,
+        settled_at: Atom::default(),
         this: std::sync::OnceLock::new(),
         context: std::sync::OnceLock::new(),
         given_context,
