@@ -180,6 +180,8 @@ python3 scripts/from-opencode.py --project ~/src/app --link
    - **`/mcp`:** no server should have failed since start.
 6. **To go back:** stop the space and start OpenCode there again. The script wrote only nanocode's files.
 
+What the first pilot found is in [pilot-log.md](pilot-log.md).
+
 ## Not there yet, against OpenCode
 
 - **Approval only through a hook:** without a pre-tool hook, the CLI runs every tool call without asking; there are no built-in permission rules. Hooks see tool calls only, with no session, prompt or stop events.
