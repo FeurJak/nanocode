@@ -33,7 +33,10 @@ codex/memo peak_bytes=22447768 margin_bytes=6518
 codex/reload peak_bytes=22447514 margin_bytes=6518
 codex/replay peak_bytes=22667000 margin_bytes=6518
 claude/paged budget=67108864 peak_bytes=19650000 margin_bytes=6518
-claude/memo turns=192 rounds=2 profile=tools compact=32 peak_bytes=3520000 margin_bytes=6518
+# FeurJak fork: +4096 B over upstream's 3520000. The fork pins two more Claude Code tool definitions,
+# Skill and AskUserQuestion (6.5 KB of JSON in crates/backends/claude/tools/src/tools/upstream.json),
+# whose decoded descriptions stay on the heap: without them this line peaks 3140 of the fork's 3804 B lower.
+claude/memo turns=192 rounds=2 profile=tools compact=32 peak_bytes=3524096 margin_bytes=6518
 gemini/paged=peak peak_bytes=18423075 margin_bytes=1048576
 # The input line on a gate log session store (agent-host gate_sessions over the sole-writer SQLite gate log), both formats.
 claude/gates=report profile=input turns=1 rounds=1 budget=8388608 formats=default peak_bytes=42635340 margin_bytes=6518
