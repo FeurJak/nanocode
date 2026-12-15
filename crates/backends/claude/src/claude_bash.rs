@@ -31,7 +31,7 @@ use std::{
 const STALL_POLL: Duration = Duration::from_secs(5);
 const STALL_SILENCE: Duration = Duration::from_secs(45);
 const STALL_TAIL_BYTES: u64 = 1024;
-const DEADLINE_NOTE: &str = "If the work in progress still needs it, start it again with `run_in_background` and a longer `timeout`. If it already had the longest `timeout` allowed, do not restart it. Either way, report that it was stopped.";
+const DEADLINE_NOTE: &str = "If the work in progress still needs it, start it again with `run_in_background` and a longer `timeout` if allowed, or resume from its saved progress. Either way, report that it was stopped.";
 const OUTPUT_CAP_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 const OUTPUT_CAP_MARKER: &str = " [output truncated: exceeded 5GB disk cap] ";
 const ENDS_WITH_TURN: &str = "If it exits while you are still working you will be notified, but it is terminated when you give your final response and no notification can follow that \u{2014} so do not end your turn to wait for it; if you need its result, wait for it before giving your final response.";
@@ -41,10 +41,6 @@ const SHELL_SIGNAL_STATUS: i32 = 128;
 const TIMED_OUT_STATUS: i32 = SHELL_SIGNAL_STATUS + 15;
 const ERROR_CHARS: usize = 10_000;
 const ERROR_CHARS_SLACK: usize = 1_024;
-const UPSTREAM_TIMEOUT: &str = "max 600000 for a foreground command.";
-const NESTED_TIMEOUT: &str = " A call from an exec cell without `timeout` waits that maximum instead, because the cell yields on its own clock; a foreground command that reaches its `timeout` moves to the background and keeps running, and a foreground `timeout` above that maximum counts as that maximum. With `run_in_background`, `timeout` goes up to the background maximum below instead, and a command without one is stopped at the background default, so give a long build or job a `timeout` that covers all of it.";
-const UPSTREAM_BACKGROUND: &str = "No `&` needed.";
-const NESTED_BACKGROUND: &str = " From an exec cell, the end of such a command, or of one moved to the background at its `timeout`, makes the exec or wait call that is waiting return at once, even one whose script sleeps on a timer. A command you put in the background yourself with `&` or `nohup` is not followed: nothing reports its end, so waiting for it is a guess.";
 
 type Outcome = Result<BashResult, String>;
 
@@ -564,6 +560,21 @@ struct Subagents {
     close: Arc<dyn Tool>,
 }
 impl Jobs {
+    fn running(&self, from: Phase) -> Vec<RunningTask> {
+        self.entries.read(|entries| {
+            entries
+                .jobs
+                .values()
+                .filter(|job| job.status() == "running" && job.phase.get() >= from)
+                .map(|job| RunningTask {
+                    id: job.id.clone(),
+                    label: job.label.clone(),
+                    silent_for: job.activity.silent_for(),
+                })
+                .collect()
+        })
+    }
+
     pub(super) fn with_subagents(tools: &[Arc<dyn Tool>]) -> Self {
         let named = |name: &str| {
             tools
@@ -753,6 +764,21 @@ impl Jobs {
             })
         })
     }
+    fn has_background(&self, session: Option<&SessionEnvironment>) -> bool {
+        match session {
+            Some(session) => {
+                let session_id = session.session_id();
+                self.entries.read(|entries| {
+                    entries.jobs.values().any(|job| {
+                        job.owner.as_deref().is_none_or(|owner| owner == session_id)
+                            && job.phase.get() == Phase::Background
+                            && (job.result.borrow().is_some() || !job.abort.is_finished())
+                    })
+                })
+            }
+            None => self.busy(),
+        }
+    }
     async fn noticed(&self, session_id: &str) {
         let mut ended = self.ended.subscribe();
         while self.reportable(session_id).is_empty() {
@@ -843,6 +869,9 @@ async fn run(
 impl BashExecutor for LocalBash {
     fn nested_timeout_ms(&self) -> u64 {
         MAX_TIMEOUT_MS
+    }
+    fn has_background_jobs(&self, session: Option<&SessionEnvironment>) -> bool {
+        self.jobs.has_background(session)
     }
     async fn execute(&self, request: BashRequest) -> Outcome {
         let timeout = Duration::from_millis(request.timeout_ms);
@@ -1153,7 +1182,6 @@ pub(super) fn install(
     session: Option<SessionEnvironment>,
     jobs: Arc<Jobs>,
     process: Arc<dyn nanocode_process_contracts::ForegroundExecutor>,
-    code_mode: bool,
 ) -> ToolsBuilder {
     let executor = LocalBash {
         cwd,
@@ -1165,7 +1193,6 @@ pub(super) fn install(
         bash: ClaudeBash::new(executor.clone()),
         jobs: executor.jobs.clone(),
         session,
-        code_mode,
     });
     tools.tool(TaskStopTool {
         jobs: executor.jobs,
@@ -1175,45 +1202,23 @@ struct BashTool {
     bash: ClaudeBash<LocalBash>,
     jobs: Arc<Jobs>,
     session: Option<SessionEnvironment>,
-    code_mode: bool,
 }
 impl Tool for BashTool {
     fn definition(&self) -> ToolDefinition {
         let upstream = nanocode_backend_claude_tools::upstream::tool("Bash");
-        let (before, after) = upstream
-            .description
-            .split_once(UPSTREAM_TIMEOUT)
-            .expect("upstream Bash timeout sentence");
-        let (between, after) = after
-            .split_once(UPSTREAM_BACKGROUND)
-            .expect("upstream Bash background sentence");
-        let (timeout, background) = if self.code_mode {
-            (NESTED_TIMEOUT, NESTED_BACKGROUND)
-        } else {
-            ("", "")
-        };
         ToolDefinition::function(
             "Bash",
-            format!(
-                "{before}{UPSTREAM_TIMEOUT}{timeout}{between}{UPSTREAM_BACKGROUND}{background}{after}"
-            ),
+            upstream.description.clone(),
             upstream.input_schema(),
         )
         .with_output_schema(super::claude_output::schema("Bash"))
     }
     fn running_tasks(&self) -> Vec<RunningTask> {
-        self.jobs.entries.read(|entries| {
-            entries
-                .jobs
-                .values()
-                .filter(|job| job.status() == "running")
-                .map(|job| RunningTask {
-                    id: job.id.clone(),
-                    label: job.label.clone(),
-                    silent_for: job.activity.silent_for(),
-                })
-                .collect()
-        })
+        self.jobs.running(Phase::Foreground)
+    }
+
+    fn background_tasks(&self) -> Vec<RunningTask> {
+        self.jobs.running(Phase::Background)
     }
     fn execute<'life0, 'life1, 'async_trait>(
         &'life0 self,
@@ -1241,7 +1246,7 @@ impl Tool for BashTool {
                         .execute_call_in(
                             "Bash",
                             input,
-                            self.session.clone(),
+                            crate::claude_tools::calling_session(self.session.as_ref(), context),
                             Some(context.call_id()),
                             context.directory(),
                         )

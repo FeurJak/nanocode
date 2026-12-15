@@ -20,14 +20,16 @@ nanocode-tool-contracts.workspace = true
 nanocode-process-contracts.workspace = true
 nanocode-sync.workspace = true
 nanocode-sys.workspace = true
+nanocode-gates.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+nanocode-computer = { workspace = true, optional = true }
 nanocode-computer-repl = { workspace = true, optional = true }
 nanocode-home.workspace = true
 nanocode-platform.workspace = true
-nanocode-store-jsonl.workspace = true
+nanocode-gatelog.workspace = true
 nanocode-tool-runtime.workspace = true
 nanocode-process.workspace = true
 nanocode-executor.workspace = true
@@ -38,9 +40,10 @@ nanocode-psh-embedded.workspace = true
 psh.workspace = true
 
 [features]
-# Computer use (trycua cua-driver and the browser extension). Off, the host
-# offers no computer tools and reports why.
-cua = ["dep:nanocode-computer-repl"]
+# Computer use (trycua cua-driver, an MCP server that speaks the computer
+# actions, and the browser extension). Off, the host offers no computer tools
+# and reports why.
+cua = ["dep:nanocode-computer", "dep:nanocode-computer-repl"]
 
 [lints]
 workspace = true

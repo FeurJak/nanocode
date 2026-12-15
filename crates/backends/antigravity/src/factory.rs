@@ -24,6 +24,7 @@ pub(crate) struct Recipe {
     pub(crate) services: Arc<dyn HostServices>,
     pub(crate) routed: Arc<dyn AgentFactory>,
     pub(crate) branches: Option<(SharedStore, SessionRecord)>,
+    pub(crate) facts: Option<SharedStore>,
 }
 
 pub(crate) struct AntigravityFactory {
@@ -38,6 +39,8 @@ struct Child {
     lineage: Lineage,
     checkpoint: Option<SessionCheckpoint>,
     host_context: Option<Arc<str>>,
+    minted: bool,
+    parent_template: Option<crate::fold::PinnedTemplate>,
 }
 
 impl AntigravityFactory {
@@ -63,6 +66,9 @@ impl AntigravityFactory {
     }
 
     async fn durable(&self, child: &Child) -> Result<Option<DurableSession>> {
+        if let Some(store) = &self.recipe.facts {
+            return self.facts_child(store, child).await;
+        }
         let Some((store, record)) = &self.recipe.branches else {
             return Ok(None);
         };
@@ -78,6 +84,38 @@ impl AntigravityFactory {
         .await
         .map(Some)
         .map_err(agent_error)
+    }
+
+    async fn facts_child(
+        &self,
+        store: &SharedStore,
+        child: &Child,
+    ) -> Result<Option<DurableSession>> {
+        use crate::sim::{Mutation, mutated};
+        let fork = matches!(
+            child.lineage.origin,
+            Origin::Fork | Origin::SideConversation
+        );
+        let in_memory = match (fork, child.minted) {
+            (true, _) => mutated(Mutation::FactsForkInMemory),
+            (false, true) => mutated(Mutation::FactsBatchInMemory),
+            (false, false) => mutated(Mutation::FactsChildInMemory),
+        };
+        if in_memory {
+            return Ok(None);
+        }
+        let record = (!mutated(Mutation::FactsChildUnrecorded)).then(|| {
+            SessionRecord::root(
+                child.session.clone(),
+                child.model.clone(),
+                Some(self.recipe.workspace.to_path_buf()),
+            )
+            .with_lineage(child.lineage.clone())
+        });
+        DurableSession::open_shared_described(store.clone(), child.session.clone(), None, record)
+            .await
+            .map(Some)
+            .map_err(agent_error)
     }
 
     async fn build(&self, parent: AgentHandle, child: Child) -> Result<(Agent, AgentEvents)> {
@@ -102,7 +140,7 @@ impl AntigravityFactory {
         };
         recipe
             .harness
-            .assemble_child(request, Some(child.lineage))
+            .assemble_child(request, Some(child.lineage), child.parent_template)
             .await
     }
 
@@ -164,6 +202,7 @@ impl AgentFactory for AntigravityFactory {
         };
         Box::pin(async move {
             let inner = owner?;
+            let minted = options.session_id.is_none();
             let session = options
                 .session_id
                 .clone()
@@ -190,6 +229,8 @@ impl AgentFactory for AntigravityFactory {
                 session,
                 checkpoint: None,
                 host_context,
+                minted,
+                parent_template: None,
             };
             this.build(parent, child).await
         })
@@ -207,6 +248,7 @@ impl AgentFactory for AntigravityFactory {
         };
         Box::pin(async move {
             let inner = owner?;
+            let requested = request.requested_session_id().map(str::to_owned);
             let (point, origin) = request.into_parts();
             if !matches!(origin, Origin::Fork | Origin::SideConversation) {
                 return Err(NanocodeError::InvalidRequest(
@@ -218,7 +260,9 @@ impl AgentFactory for AntigravityFactory {
                 map.insert("operation".to_owned(), Value::Null);
                 map.insert("progress".to_owned(), Value::Null);
             }
-            let session = nanocode_platform::uuid_v7().to_string();
+            let session = requested
+                .filter(|_| !crate::sim::mutated(crate::sim::Mutation::ForkIdMinted))
+                .unwrap_or_else(|| nanocode_platform::uuid_v7().to_string());
             let lineage =
                 Lineage::child_of(&inner.config.lineage, inner.config.session.clone(), origin);
             let thinking = inner.thinking();
@@ -232,6 +276,8 @@ impl AgentFactory for AntigravityFactory {
                 true,
                 payload,
             );
+            let parent_template = (!crate::sim::mutated(crate::sim::Mutation::ForkPrefixDiverges))
+                .then(|| inner.config.pinned_template.clone());
             let child = Child {
                 model: inner.config.model.clone(),
                 thinking,
@@ -239,6 +285,8 @@ impl AgentFactory for AntigravityFactory {
                 lineage,
                 checkpoint: Some(checkpoint),
                 host_context: None,
+                minted: true,
+                parent_template,
             };
             this.build(parent, child).await
         })
@@ -266,6 +314,8 @@ impl AgentFactory for AntigravityFactory {
                 lineage: checkpoint.lineage().clone(),
                 checkpoint: Some(checkpoint),
                 host_context,
+                minted: false,
+                parent_template: None,
             };
             this.build(parent, child).await
         })

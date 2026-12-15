@@ -60,7 +60,10 @@ pub fn set_command_environment(environment: Vec<(OsString, OsString)>) {
     COMMAND_ENVIRONMENT.set(environment);
 }
 
-static MIN_WAIT_MS: AtomicU64 = AtomicU64::new(0);
+const UNSET_MIN_WAIT_MS: u64 = u64::MAX;
+const DEFAULT_NON_TTY_EXEC_MIN_WAIT_MS: u64 = 4_000;
+
+static MIN_WAIT_MS: AtomicU64 = AtomicU64::new(UNSET_MIN_WAIT_MS);
 
 pub fn set_min_wait_ms(value: u64) {
     MIN_WAIT_MS.store(value, Ordering::Relaxed);
@@ -78,10 +81,16 @@ fn time_left() -> Option<u64> {
         .map(|deadline| deadline.saturating_duration_since(Instant::now()).as_secs())
 }
 
-fn waited(yield_time: Duration, min_wait_ms: Option<u64>) -> Duration {
-    yield_time.max(Duration::from_millis(
-        min_wait_ms.unwrap_or_else(|| MIN_WAIT_MS.load(Ordering::Relaxed)),
-    ))
+fn configured_min_wait_ms(min_wait_ms: Option<u64>) -> Option<u64> {
+    min_wait_ms.or_else(|| {
+        let global = MIN_WAIT_MS.load(Ordering::Relaxed);
+        (global != UNSET_MIN_WAIT_MS).then_some(global)
+    })
+}
+
+fn waited(yield_time: Duration, min_wait_ms: Option<u64>, default_floor_ms: u64) -> Duration {
+    let floor_ms = configured_min_wait_ms(min_wait_ms).unwrap_or(default_floor_ms);
+    yield_time.max(Duration::from_millis(floor_ms))
 }
 
 type Prepare = std::sync::LazyLock<(), Box<dyn FnOnce() + Send>>;
@@ -417,8 +426,16 @@ impl ShellSessions {
                 .secrets
                 .as_ref()
                 .map_or_else(Vec::new, |secrets| secrets());
+            let overrides: Vec<_> = command
+                .session
+                .as_ref()
+                .map(SessionEnvironment::os_variables)
+                .unwrap_or_default()
+                .into_iter()
+                .chain(self.environment.iter().cloned())
+                .collect();
             let (mut environment, secrets) =
-                process::sanitized_environment(&self.environment, &host_secrets);
+                process::sanitized_environment(&overrides, &host_secrets);
             let login = command.login.unwrap_or(true);
             let yield_time = duration_ms(
                 command.yield_time_ms,
@@ -429,25 +446,20 @@ impl ShellSessions {
             #[cfg(unix)]
             if login && let Some(login_shell) = self.login_shell.get_or_init(selection::login_shell)
             {
+                let login_timeout = Duration::from_secs(10).max(yield_time);
                 let reported = timeout(
-                    yield_time,
+                    login_timeout,
                     login::environment(login_shell, &workdir, &environment, &host_secrets),
                 )
                 .await
                 .unwrap_or_else(|_| {
                     Err(format!(
-                        "the login shell {} did not report its environment within {yield_time:?}",
+                        "the login shell {} did not report its environment within {login_timeout:?}",
                         login_shell.display()
                     ))
                 });
-                match reported {
-                    Ok(reported) => environment = reported,
-                    Err(error) => {
-                        return ExecCommandResult::failed(
-                            started_at.elapsed(),
-                            format!("exec_command failed for `{}`: {error}", command.script),
-                        );
-                    }
+                if let Ok(reported) = reported {
+                    environment = reported;
                 }
             }
             let search = environment
@@ -529,13 +541,18 @@ impl ShellSessions {
             };
             let (max_output_tokens, output_unit) = (command.max_output_tokens, command.output_unit);
             let min_wait_ms = command.min_wait_ms;
+            let default_floor_ms = if command.tty || command.yield_time_ms == Some(0) {
+                0
+            } else {
+                DEFAULT_NON_TTY_EXEC_MIN_WAIT_MS
+            };
             session
                 .last_used
                 .store(self.uses.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
             let busy = Busy::new(&session);
             let initial = session.owner.run(move |state| {
                 Box::pin(state.wait_for_output(
-                    waited(yield_time, min_wait_ms),
+                    waited(yield_time, min_wait_ms, default_floor_ms),
                     max_output_tokens,
                     output_unit,
                     started_at,
@@ -601,13 +618,17 @@ impl ShellSessions {
                 );
             }
             let (default, minimum, maximum) = if request.chars.is_empty() {
-                (DEFAULT_POLL_YIELD_MS, MIN_POLL_YIELD_MS, MAX_POLL_YIELD_MS)
+                (
+                    DEFAULT_POLL_YIELD_MS,
+                    DEFAULT_WRITE_YIELD_MS,
+                    MAX_POLL_YIELD_MS,
+                )
             } else {
                 (DEFAULT_WRITE_YIELD_MS, 250, MAX_EXEC_YIELD_MS)
             };
             let yield_time = duration_ms(request.yield_time_ms, default, minimum, maximum);
             let yield_time = if request.chars.is_empty() {
-                waited(yield_time, request.min_wait_ms)
+                waited(yield_time, request.min_wait_ms, MIN_POLL_YIELD_MS)
             } else {
                 yield_time
             };
@@ -631,10 +652,20 @@ impl ShellSessions {
                                 state.process_group.interrupt().await
                             };
                             if let Err(error) = written {
-                                return ExecCommandResult::failed(
-                                    started_at.elapsed(),
-                                    format!("write_stdin failed: {error}"),
-                                );
+                                let exited = state.tty
+                                    && matches!(
+                                        timeout(Duration::from_millis(20), state.child.wait())
+                                            .await,
+                                        Ok(Ok(_))
+                                    );
+                                if !exited {
+                                    return ExecCommandResult::failed(
+                                        started_at.elapsed(),
+                                        format!("write_stdin failed: {error}"),
+                                    );
+                                }
+                            } else if state.tty {
+                                nanocode_platform::sleep(Duration::from_millis(100)).await;
                             }
                         }
                         state
@@ -680,6 +711,29 @@ impl ShellSessions {
                 session.terminate().await;
             }
         })
+    }
+
+    pub fn terminate<'call>(
+        &'call self,
+        session_id: i64,
+        caller: Option<String>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'call>> {
+        Box::pin(async move {
+            self.terminate_with_outcome(session_id, caller).await;
+        })
+    }
+
+    pub async fn terminate_with_outcome(&self, session_id: i64, caller: Option<String>) -> bool {
+        let Some(session) = self.sessions.get(session_id) else {
+            return false;
+        };
+        if self.per_caller && session.launch.caller != caller {
+            return false;
+        }
+        match self.sessions.remove(session_id) {
+            Some(session) => session.terminate().await,
+            None => false,
+        }
     }
 
     fn forget(&self, session_id: i64) {
@@ -780,7 +834,10 @@ impl Session {
         let tty = matches!(spawned.stdin.as_ref(), Some(process::ProcessStdin::Pty(_)));
         let output_bound = match secrets.forms().next() {
             Some(_) => usize::MAX,
-            None => output::effective_token_limit(output_token_budget),
+            None => match output_token_budget {
+                Some(tokens) => output::effective_token_limit(Some(tokens)),
+                None => output_limit,
+            },
         };
         let output = output::Capture::new(output_limit, output_bound)?;
         let chunks = output::Sender::Captured(output.clone());
@@ -864,29 +921,40 @@ impl Session {
         )
     }
 
-    async fn terminate(&self) {
-        if let Err(error) = self.process_group.terminate().await {
-            nanocode_trace::warn!(
-                shell.session.id = self.id,
-                %error,
-                "failed to terminate shell process group"
-            );
-        }
-        let _ = self.owner.run(|state| Box::pin(state.close())).await;
+    async fn terminate(&self) -> bool {
+        let signaled = self
+            .process_group
+            .terminate()
+            .await
+            .unwrap_or_else(|error| {
+                nanocode_trace::warn!(
+                    shell.session.id = self.id,
+                    %error,
+                    "failed to terminate shell process group"
+                );
+                false
+            });
+        let killed = self.owner.run(|state| Box::pin(state.close())).await;
+        signaled && killed.unwrap_or(false)
     }
 }
 
 impl SessionState {
-    async fn close(&mut self) {
+    async fn close(&mut self) -> bool {
         self.stdin.take();
-        if let Err(error) = self.child.wait().await {
-            nanocode_trace::warn!(
-                shell.session.id = self.id,
-                %error,
-                "failed to reap terminated shell process"
-            );
-        }
+        let killed = self.child.completion().await.map_or_else(
+            |error| {
+                nanocode_trace::warn!(
+                    shell.session.id = self.id,
+                    %error,
+                    "failed to reap terminated shell process"
+                );
+                false
+            },
+            process::Completion::killed,
+        );
         self.finish_drains().await;
+        killed
     }
 
     async fn write(&mut self, chars: &str) -> std::io::Result<()> {
@@ -1476,6 +1544,13 @@ impl ShellExecutor for ShellSessions {
     fn terminate_all(&self) -> nanocode_process_contracts::ProcessFuture<'_, ()> {
         Self::terminate_all(self)
     }
+    fn terminate(
+        &self,
+        session_id: i64,
+        caller: Option<String>,
+    ) -> nanocode_process_contracts::ProcessFuture<'_, ()> {
+        Self::terminate(self, session_id, caller)
+    }
     fn running(&self) -> Vec<RunningProcess> {
         Self::running(self)
     }
@@ -1496,5 +1571,161 @@ impl ForegroundExecutor for NativeForeground {
             request.session,
             request.output,
         )
+    }
+}
+
+#[cfg(test)]
+mod wait_floor_tests {
+    use super::*;
+
+    fn run_async<F: std::future::Future>(future: F) -> F::Output {
+        if let Some(shell) = selection::requested("/bin/bash", None)
+            .or_else(|| selection::requested("/bin/sh", None))
+        {
+            let _ = selection::choose(shell);
+        }
+        nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime builds")
+            .block_on(future)
+    }
+
+    #[test]
+    fn waited_respects_default_floor_and_explicit_override() {
+        assert_eq!(
+            waited(
+                Duration::from_millis(250),
+                None,
+                DEFAULT_NON_TTY_EXEC_MIN_WAIT_MS
+            ),
+            Duration::from_millis(DEFAULT_NON_TTY_EXEC_MIN_WAIT_MS)
+        );
+        assert_eq!(
+            waited(
+                Duration::from_millis(250),
+                Some(0),
+                DEFAULT_NON_TTY_EXEC_MIN_WAIT_MS
+            ),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            waited(
+                Duration::from_millis(10_000),
+                None,
+                DEFAULT_NON_TTY_EXEC_MIN_WAIT_MS
+            ),
+            Duration::from_millis(10_000)
+        );
+        assert_eq!(
+            waited(Duration::from_millis(250), None, MIN_POLL_YIELD_MS),
+            Duration::from_millis(MIN_POLL_YIELD_MS)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_tty_exec_waits_past_micro_yield_for_short_command() {
+        run_async(async {
+            let sessions = ShellSessions::with_environment(Arc::new(std::env::vars_os().collect()));
+            let result = sessions
+                .execute(
+                    ExecCommand::new(
+                        "sleep 0.4 && printf done".to_owned(),
+                        None,
+                        None,
+                        Some(false),
+                        false,
+                        Some(100),
+                        None,
+                    ),
+                    Path::new("/tmp"),
+                )
+                .await;
+            sessions.terminate_all().await;
+            assert_eq!(result.exit_code, Some(0));
+            assert_eq!(result.session_id, None);
+            assert!(result.output.contains("done"), "output={:?}", result.output);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tty_and_explicit_min_wait_and_zero_yield_still_yield_promptly() {
+        run_async(async {
+            let sessions = ShellSessions::with_environment(Arc::new(std::env::vars_os().collect()));
+
+            let tty_start = Instant::now();
+            let tty_res = sessions
+                .execute(
+                    ExecCommand::new(
+                        "sleep 2".to_owned(),
+                        None,
+                        None,
+                        Some(false),
+                        true,
+                        Some(100),
+                        None,
+                    ),
+                    Path::new("/tmp"),
+                )
+                .await;
+            let tty_elapsed = tty_start.elapsed();
+            assert_eq!(tty_res.exit_code, None);
+            assert!(tty_res.session_id.is_some());
+            assert!(
+                tty_elapsed < Duration::from_millis(1_500),
+                "tty_elapsed={tty_elapsed:?}"
+            );
+
+            let override_start = Instant::now();
+            let override_res = sessions
+                .execute(
+                    ExecCommand::new(
+                        "sleep 2".to_owned(),
+                        None,
+                        None,
+                        Some(false),
+                        false,
+                        Some(100),
+                        None,
+                    )
+                    .with_min_wait_ms(Some(0)),
+                    Path::new("/tmp"),
+                )
+                .await;
+            let override_elapsed = override_start.elapsed();
+            assert_eq!(override_res.exit_code, None);
+            assert!(override_res.session_id.is_some());
+            assert!(
+                override_elapsed < Duration::from_millis(1_500),
+                "override_elapsed={override_elapsed:?}"
+            );
+
+            let bg_start = Instant::now();
+            let bg_res = sessions
+                .execute(
+                    ExecCommand::new(
+                        "sleep 2".to_owned(),
+                        None,
+                        None,
+                        Some(false),
+                        false,
+                        Some(0),
+                        None,
+                    ),
+                    Path::new("/tmp"),
+                )
+                .await;
+            let bg_elapsed = bg_start.elapsed();
+            assert_eq!(bg_res.exit_code, None);
+            assert!(bg_res.session_id.is_some());
+            assert!(
+                bg_elapsed < Duration::from_millis(1_500),
+                "bg_elapsed={bg_elapsed:?}"
+            );
+
+            sessions.terminate_all().await;
+        });
     }
 }

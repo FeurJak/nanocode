@@ -21,6 +21,24 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 const TRANSPORT: &str = "gemini_sse";
 const ORCHESTRATION: &str = "antigravity";
 
+fn trailing_request_present(contents: &[Content], text: &str) -> bool {
+    let has_model = contents.iter().any(|content| content.role == "model");
+    let tail = match contents.iter().rposition(|content| content.role == "model") {
+        Some(last) => &contents[last + 1..],
+        None => contents,
+    };
+    let mut matches = tail
+        .iter()
+        .filter(|content| content.role == "user")
+        .flat_map(|content| content.parts.iter())
+        .filter_map(|part| part.text.as_deref())
+        .filter_map(crate::durability::requested_text);
+    if !has_model {
+        let _ = matches.next();
+    }
+    matches.any(|held| held == text)
+}
+
 pub(crate) fn candidate_id(kind: &str) -> String {
     format!("antigravity-{kind}-{}", nanocode_platform::uuid_v4())
 }
@@ -205,6 +223,9 @@ impl Inner {
                 };
                 let events = request.events.clone().with_turn_id(id.clone());
                 let terminal = match admission {
+                    Admission::Accepted if self.resumes(&id).await? => {
+                        return self.enqueue(request, id, true, automatic, events).await;
+                    }
                     Admission::Accepted => None,
                     Admission::Pending => {
                         return self.enqueue(request, id, true, automatic, events).await;
@@ -215,6 +236,7 @@ impl Inner {
                         None
                     }
                     Admission::Completed { output, checkpoint } => {
+                        let checkpoint = checkpoint.filter(|_| !self.facts_only());
                         Some(self.replay(owner, &id, output, checkpoint).await)
                     }
                     Admission::Failed { error, .. } => {
@@ -244,18 +266,38 @@ impl Inner {
         automatic: bool,
         events: AgentEventPublisher,
     ) -> Result<BackendTurn> {
-        if let Some(owner) = &self.config.durable
+        let mut carried = Vec::new();
+        if let (Some(owner), Some(facts)) = (&self.config.durable, &self.config.facts)
+            && facts.keeps_only_facts()
             && !request.carried_steers.is_empty()
         {
-            let steers = request
-                .carried_steers
-                .iter()
-                .map(|(message, prompt)| (message.clone(), prompt.clone(), prompt.clone()))
-                .collect::<Vec<_>>();
-            if let Err(error) = owner.carry_steers(id.clone(), &steers).await {
-                self.retire(owner, &id).await;
-                return Err(agent_error(error));
+            match crate::steers::carried(facts, &request.carried_steers).await {
+                Ok(steers) => carried = steers,
+                Err(error) => {
+                    self.retire(owner, &id).await;
+                    return Err(error);
+                }
             }
+        } else if let Some(owner) = &self.config.durable
+            && !request.carried_steers.is_empty()
+        {
+            if crate::sim::mutated(crate::sim::Mutation::CarryBeforeAttempt) {
+                let steers = request
+                    .carried_steers
+                    .iter()
+                    .map(|(message, prompt)| (message.clone(), prompt.clone(), prompt.clone()))
+                    .collect::<Vec<_>>();
+                if let Err(error) = owner.carry_steers(id.clone(), &steers).await {
+                    self.retire(owner, &id).await;
+                    return Err(agent_error(error));
+                }
+            } else {
+                carried = request.carried_steers.clone();
+            }
+        }
+        let cancel = Signal::new();
+        if request.cancel_on_admission {
+            cancel.fire();
         }
         let turn = Arc::new(Turn {
             key: request.key.0,
@@ -267,13 +309,15 @@ impl Inner {
                 .unwrap_or_else(|| Arc::from(id.as_str())),
             pending,
             automatic,
-            cancel_on_admission: request.cancel_on_admission,
-            cancel: Signal::new(),
+            cancel,
             stop: Signal::new(),
             started: AtomicBool::new(false),
-            accepting: AtomicBool::new(true),
+            accepting: AtomicBool::new(!request.cancel_on_admission),
             calls: AtomicU32::new(0),
+            steered: AtomicU32::new(0),
             steers: Atom::default(),
+            preempt: nanocode_sync::watch::Sender::new(0),
+            carried,
             settled: Signal::new(),
             events: events.clone(),
         });
@@ -344,13 +388,20 @@ impl Inner {
                 return Err(NanocodeError::TurnStopped);
             }
             turn.started.store(true, Ordering::SeqCst);
+            self.config.nano.begin_turn();
             self.emit_started(turn, prompt);
             let ended = self.run(turn, prompt, self.settled_state()).await;
-            return self.settle_local(ended);
+            return self.settle_local(ended).await;
         };
         if turn.cancel.is_fired() {
-            self.retire(owner, &turn.id).await;
-            return Err(NanocodeError::TurnCancelled);
+            if crate::sim::mutated(crate::sim::Mutation::CancelAdmissionSkipsAttempt) {
+                self.retire(owner, &turn.id).await;
+                return Err(NanocodeError::TurnCancelled);
+            }
+            if !(turn.pending && self.facts_only()) && self.cancel_unstarted(owner, &turn.id).await
+            {
+                return Err(NanocodeError::TurnCancelled);
+            }
         }
         if self.life() != OPEN {
             let _ = owner.release_claim(turn.id.clone()).await;
@@ -361,11 +412,6 @@ impl Inner {
         }
         if let Err(error) = owner.begin_attempt(turn.id.clone()).await {
             let error = agent_error(error);
-            let blocked =
-                error.execution_policy_disposition() == Some(ExecutionPolicyDisposition::Retry);
-            if blocked && turn.cancel_on_admission && self.cancel_unstarted(owner, &turn.id).await {
-                return Err(NanocodeError::TurnCancelled);
-            }
             match turn.automatic {
                 true => self.retire(owner, &turn.id).await,
                 false => {
@@ -374,14 +420,62 @@ impl Inner {
             }
             return Err(error);
         }
-        turn.started.store(true, Ordering::SeqCst);
-        let state = match self.resumed(owner, turn).await {
+        if !turn.carried.is_empty() && !turn.cancel.is_fired() {
+            let accepted = match self.facts_only() {
+                true => crate::steers::accept(owner, &turn.id, &turn.carried).await,
+                false => {
+                    let steers = turn
+                        .carried
+                        .iter()
+                        .map(|(message, prompt)| (message.clone(), prompt.clone(), prompt.clone()))
+                        .collect::<Vec<_>>();
+                    owner
+                        .carry_steers(turn.id.clone(), &steers)
+                        .await
+                        .map(drop)
+                        .map_err(agent_error)
+                }
+            };
+            if let Err(error) = accepted {
+                self.stop();
+                return Err(recovery_error(error));
+            }
+        }
+        let closed = match turn.pending {
+            true => Ok(()),
+            false => self.close_folded_round().await,
+        };
+        if let Err(error) = closed {
+            self.stop();
+            return Err(recovery_error(error));
+        }
+        let state = match self.resumed(owner, turn, prompt).await {
             Ok(state) => state,
             Err(error) => {
                 self.stop();
                 return Err(recovery_error(error));
             }
         };
+        if turn.cancel.is_fired() {
+            self.save(&state);
+            return self.settle(owner, turn, Ended::Cancelled).await;
+        }
+        if !crate::sim::mutated(crate::sim::Mutation::SteerBoundaryPerProcess) {
+            let started = match owner.model_calls_started(turn.id.clone()).await {
+                Ok(started) => started,
+                Err(error) => {
+                    self.stop();
+                    return Err(recovery_error(agent_error(error)));
+                }
+            };
+            let calls = match state.operation.as_deref() == Some(turn.id.as_str()) {
+                true => state.progress.calls.max(started),
+                false => started,
+            };
+            turn.calls.store(calls, Ordering::SeqCst);
+        }
+        turn.started.store(true, Ordering::SeqCst);
+        self.config.nano.begin_turn();
         self.emit_started(turn, prompt);
         let ended = self.run(turn, prompt, state).await;
         self.settle(owner, turn, ended).await
@@ -391,9 +485,12 @@ impl Inner {
         State::clone(&self.settled.get())
     }
 
-    async fn resumed(&self, owner: &DurableOwner, turn: &Turn) -> Result<State> {
+    async fn resumed(&self, owner: &DurableOwner, turn: &Turn, prompt: &Prompt) -> Result<State> {
         if !turn.pending {
             return Ok(self.settled_state());
+        }
+        if self.facts_only() {
+            return self.facts_resumed(turn, prompt).await;
         }
         match owner
             .continuation(turn.id.clone())
@@ -454,7 +551,7 @@ impl Inner {
         }
     }
 
-    fn settle_local(&self, ended: Ended) -> Result<TurnResult> {
+    async fn settle_local(&self, ended: Ended) -> Result<TurnResult> {
         let mut state = self.load();
         match ended {
             Ended::Finished(Ok(done)) => {
@@ -474,6 +571,9 @@ impl Inner {
                 Err(error)
             }
             Ended::Cancelled | Ended::Stopped => {
+                if matches!(ended, Ended::Cancelled) {
+                    self.config.nano.cancel_turn().await;
+                }
                 state.close_calls(INTERRUPTED);
                 state.settle();
                 self.save(&state);
@@ -503,6 +603,13 @@ impl Inner {
                     }
                 };
             }
+            Ended::Finished(Err(NanocodeError::TurnStopped)) => {
+                self.save(&self.settled_state());
+                let written = owner
+                    .fail_attempt(id.clone(), NanocodeError::TurnStopped.to_string())
+                    .await;
+                (written.map(|()| Err(NanocodeError::TurnStopped)), false)
+            }
             Ended::Finished(Err(NanocodeError::Response(error))) if error.retryable() => {
                 let message = error.to_string();
                 self.save(&self.settled_state());
@@ -520,6 +627,7 @@ impl Inner {
                 (written.map(|()| Ok(done)), true)
             }
             Ended::Cancelled => {
+                self.config.nano.cancel_turn().await;
                 if let Err(error) = self.abandon_calls(&state.open_ids(&id), INTERRUPTED).await {
                     self.stop();
                     return Err(recovery_error(error));
@@ -634,7 +742,12 @@ impl Inner {
                 Err(error) => return Err(error),
             }
         }
-        self.admit(request).await.map(BackendPromptRoute::Started)
+        let begun = request.begun.clone();
+        let turn = self.admit(request).await?;
+        if let Some(begun) = begun {
+            begun().await?;
+        }
+        Ok(BackendPromptRoute::Started(turn))
     }
 
     fn running(&self, key: u64) -> Result<Arc<Turn>> {
@@ -648,13 +761,42 @@ impl Inner {
             .ok_or(NanocodeError::TurnNotSteerable)
     }
 
-    pub(crate) async fn steer(&self, key: u64, id: Option<String>, prompt: Prompt) -> Result<()> {
+    pub(crate) async fn steer(
+        self: &Arc<Self>,
+        key: u64,
+        id: Option<String>,
+        prompt: Prompt,
+    ) -> Result<()> {
+        if crate::sim::mutated(crate::sim::Mutation::SteerOrderBroken) {
+            return self.steer_now(key, id, prompt).await;
+        }
+        let (sender, receiver) = nanocode_sync::oneshot::channel();
+        let inner = Arc::clone(self);
+        let job: crate::driver::Job = Box::new(move || {
+            Box::pin(async move {
+                drop(sender.send(inner.steer_now(key, id, prompt).await));
+            })
+        });
+        if self.steer_jobs.send(job).is_err() {
+            return Err(stopped());
+        }
+        receiver
+            .await
+            .unwrap_or(Err(NanocodeError::TurnNotSteerable))
+    }
+
+    async fn steer_now(&self, key: u64, id: Option<String>, prompt: Prompt) -> Result<()> {
         let turn = self.running(key)?;
-        let index = match &self.config.durable {
+        let (index, after) = match &self.config.durable {
             Some(owner) => {
                 let after = turn.calls.load(Ordering::SeqCst);
-                let accepted = match &id {
-                    Some(message) => {
+                let racy = crate::sim::mutated(crate::sim::Mutation::SteerBoundaryPerProcess)
+                    || crate::sim::mutated(crate::sim::Mutation::SteerBoundaryRaces);
+                let accepted = match (racy, &id) {
+                    (true, Some(message)) => {
+                        if crate::sim::mutated(crate::sim::Mutation::SteerBoundaryRaces) {
+                            nanocode_platform::sleep(std::time::Duration::from_millis(20)).await;
+                        }
                         owner
                             .accept_identified_steer(
                                 turn.id.clone(),
@@ -664,25 +806,51 @@ impl Inner {
                                 &prompt,
                             )
                             .await
+                            .map(|index| index.map(|index| (index, after)))
                     }
-                    None => {
+                    (true, None) => {
+                        if crate::sim::mutated(crate::sim::Mutation::SteerBoundaryRaces) {
+                            nanocode_platform::sleep(std::time::Duration::from_millis(20)).await;
+                        }
                         owner
                             .accept_steer(turn.id.clone(), after, &prompt, None)
+                            .await
+                            .map(|index| index.map(|index| (index, after)))
+                    }
+                    (false, Some(message)) => {
+                        owner
+                            .accept_identified_steer_at(
+                                turn.id.clone(),
+                                message.clone(),
+                                after,
+                                &prompt,
+                                &prompt,
+                            )
+                            .await
+                    }
+                    (false, None) => {
+                        owner
+                            .accept_steer_at(turn.id.clone(), after, &prompt, None)
                             .await
                     }
                 };
                 match accepted.map_err(agent_error)? {
-                    Some(index) => Some(index),
+                    Some((index, boundary)) => (Some(index), Some(boundary)),
                     None => return Ok(()),
                 }
             }
-            None => None,
+            None => (None, None),
         };
         let steer = Steer {
             index,
+            after,
+            bound: None,
             id: id.clone(),
             prompt: prompt.clone(),
         };
+        if crate::sim::mutated(crate::sim::Mutation::SteerOrderBroken) && index == Some(1) {
+            nanocode_platform::sleep(std::time::Duration::from_millis(20)).await;
+        }
         turn.steers.update(|steers| steers.push(steer.clone()));
         std::sync::atomic::fence(Ordering::SeqCst);
         if !turn.accepting.load(Ordering::SeqCst) && self.take_steer(&turn, index, id.as_deref()) {
@@ -694,6 +862,8 @@ impl Inner {
             }
             return Err(NanocodeError::TurnNotSteerable);
         }
+        turn.preempt
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
         let item = id
             .clone()
             .unwrap_or_else(|| nanocode_platform::uuid_v7().to_string());
@@ -721,7 +891,25 @@ impl Inner {
         })
     }
 
-    pub(crate) async fn withdraw_steer(&self, key: u64, id: &str) -> Result<bool> {
+    pub(crate) async fn withdraw_steer(self: &Arc<Self>, key: u64, id: &str) -> Result<bool> {
+        if crate::sim::mutated(crate::sim::Mutation::SteerOrderBroken) {
+            return self.withdraw_steer_now(key, id).await;
+        }
+        let (sender, receiver) = nanocode_sync::oneshot::channel();
+        let inner = Arc::clone(self);
+        let id = id.to_owned();
+        let job: crate::driver::Job = Box::new(move || {
+            Box::pin(async move {
+                drop(sender.send(inner.withdraw_steer_now(key, &id).await));
+            })
+        });
+        if self.steer_jobs.send(job).is_err() {
+            return Err(stopped());
+        }
+        receiver.await.unwrap_or(Ok(false))
+    }
+
+    async fn withdraw_steer_now(&self, key: u64, id: &str) -> Result<bool> {
         let Some(turn) = self.turns.get().get(&key).cloned() else {
             return Ok(false);
         };
@@ -744,13 +932,46 @@ impl Inner {
     }
 
     pub(crate) async fn retain_steers(&self, state: &mut State, turn: &Turn) -> Result<()> {
+        let unplaced = self.unplaced.take().unwrap_or_default();
         let Some(owner) = &self.config.durable else {
+            for (id, input) in unplaced {
+                let prompt: Prompt = serde_json::from_str(&input).map_err(recovery_error)?;
+                turn.steers.update(|steers| {
+                    steers.push(Steer {
+                        index: None,
+                        after: None,
+                        bound: None,
+                        id: Some(id.clone()),
+                        prompt: prompt.clone(),
+                    });
+                });
+            }
             return Ok(());
         };
         let retained = owner
             .retained_steers(turn.id.clone())
             .await
             .map_err(agent_error)?;
+        let retained_ids: std::collections::HashSet<&str> = retained
+            .iter()
+            .filter_map(|steer| steer.state.message_id.as_deref())
+            .collect();
+        for (id, input) in &unplaced {
+            if retained_ids.contains(id.as_str()) {
+                continue;
+            }
+            let prompt: Prompt = serde_json::from_str(input).map_err(recovery_error)?;
+            turn.steers.update(|steers| {
+                steers.push(Steer {
+                    index: None,
+                    after: None,
+                    bound: None,
+                    id: Some(id.clone()),
+                    prompt: prompt.clone(),
+                });
+            });
+        }
+        let allow_duplicates = crate::sim::mutated(crate::sim::Mutation::SteerRetainDuplicates);
         for steer in retained {
             if let Some((index, call)) = state
                 .progress
@@ -767,15 +988,49 @@ impl Inner {
                 }
                 continue;
             }
+            if let Some(bound) = steer.state.model_call_index {
+                if bound <= state.progress.calls {
+                    continue;
+                }
+                if let Some(facts) = self
+                    .config
+                    .facts
+                    .as_ref()
+                    .filter(|facts| facts.keeps_only_facts())
+                    && let Some(id) = &steer.state.message_id
+                    && matches!(
+                        crate::steers::held(facts, id).await?,
+                        Some(crate::steers::Held::Placed(_))
+                    )
+                {
+                    continue;
+                }
+            }
             let prompt: Prompt = owner
                 .load_payload(steer.state.input.clone())
                 .await
                 .map_err(agent_error)?
                 .decode()
                 .map_err(recovery_error)?;
+            if steer.state.model_call_index.is_some()
+                && steer.state.message_id.is_none()
+                && self.facts_only()
+                && trailing_request_present(&state.contents, &prompt_text(&prompt.instruction))
+            {
+                continue;
+            }
             turn.steers.update(|steers| {
+                if !allow_duplicates
+                    && steers
+                        .iter()
+                        .any(|existing| existing.index == Some(steer.index))
+                {
+                    return;
+                }
                 steers.push(Steer {
                     index: Some(steer.index),
+                    after: Some(steer.state.accepted_after_model_call_index),
+                    bound: steer.state.model_call_index,
                     id: steer.state.message_id.clone(),
                     prompt: prompt.clone(),
                 });
@@ -784,53 +1039,172 @@ impl Inner {
         Ok(())
     }
 
-    pub(crate) fn inject_steers(&self, state: &mut State, turn: &Turn) -> Vec<u32> {
-        let steers = turn.steers.update(std::mem::take);
-        let notices = self.notices.update(std::mem::take);
+    pub(crate) async fn inject_steers(
+        &self,
+        state: &mut State,
+        turn: &Turn,
+        call: u32,
+        only_bound: bool,
+    ) -> Result<Vec<Steer>> {
+        let ordered = !crate::sim::mutated(crate::sim::Mutation::SteerOrderBroken);
+        let steers = turn.steers.update(|pending| {
+            if ordered {
+                pending.sort_by_key(|steer| steer.index.unwrap_or(u32::MAX));
+            }
+            let mut ready = Vec::new();
+            let mut deferred = Vec::new();
+            let mut blocked = false;
+            for steer in std::mem::take(pending) {
+                if steer.index.is_none() {
+                    if !only_bound && steer.after.is_none_or(|after| after < call) {
+                        ready.push(steer);
+                    } else {
+                        deferred.push(steer);
+                    }
+                    continue;
+                }
+                if blocked && ordered {
+                    deferred.push(steer);
+                    continue;
+                }
+                let eligible = match steer.bound {
+                    Some(bound) => bound == call,
+                    None => !only_bound && steer.after.is_none_or(|after| after < call),
+                };
+                if eligible {
+                    ready.push(steer);
+                } else {
+                    blocked = true;
+                    deferred.push(steer);
+                }
+            }
+            *pending = deferred;
+            ready
+        });
+        let notices = match only_bound {
+            true => Vec::new(),
+            false => self.notices.update(std::mem::take),
+        };
         if steers.is_empty() && notices.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let call = state.progress.calls + 1;
+        struct Restore<'a> {
+            turn: &'a Turn,
+            notices_queue: &'a nanocode_sync::Atom<Vec<String>>,
+            pending: Option<(Vec<Steer>, Vec<String>)>,
+        }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                let Some((steers, notices)) = self.pending.take() else {
+                    return;
+                };
+                if !steers.is_empty() {
+                    let mut restored = Some(steers);
+                    self.turn.steers.update(|queue| {
+                        if let Some(mut prefix) = restored.take() {
+                            prefix.append(queue);
+                            *queue = prefix;
+                        }
+                    });
+                }
+                if !notices.is_empty() {
+                    let mut restored = Some(notices);
+                    self.notices_queue.update(|queue| {
+                        if let Some(mut prefix) = restored.take() {
+                            prefix.append(queue);
+                            *queue = prefix;
+                        }
+                    });
+                }
+            }
+        }
+        let mut guard = Restore {
+            turn,
+            notices_queue: &self.notices,
+            pending: Some((steers, notices)),
+        };
+        let mut prepared =
+            Vec::with_capacity(guard.pending.as_ref().map_or(0, |(steers, _)| steers.len()));
+        if let Some((steers, _)) = guard.pending.as_ref() {
+            for steer in steers {
+                prepared.push(
+                    crate::images::store_prompt_parts(
+                        &self.config.images,
+                        &steer.prompt.instruction,
+                    )
+                    .await?,
+                );
+            }
+        }
+        let (steers, notices) = guard.pending.take().unwrap_or_default();
+        if !steers.is_empty() {
+            self.config.nano.settle_preempt();
+        }
         let mut parts = notices.into_iter().map(Part::text).collect::<Vec<_>>();
-        let mut binds = Vec::with_capacity(steers.len());
-        for steer in &steers {
+        for (steer, (text, attachments)) in steers.iter().zip(prepared) {
             if let Some(revision) = steer.prompt.instruction_revision()
                 && !crate::sim::mutated(crate::sim::Mutation::SteerRevisionIgnored)
             {
                 state.progress.instruction_revision = Some(revision);
             }
-            let text = prompt_text(&steer.prompt.instruction);
             state.requests.push(text.clone());
             parts.push(Part::text(crate::prompts::user_request(
                 &text,
                 &nanocode_backend_antigravity_tools::local_timestamp(Self::now()),
                 None,
             )));
+            parts.extend(attachments);
             if let Some(index) = steer.index {
                 state.progress.steers.push((index, call));
-                binds.push(index);
+            }
+            let steered = turn.steered.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut data = json!({
+                "steer_index": steer.index.unwrap_or(steered),
+                "instruction_bytes": steer.prompt.text_bytes(),
+            });
+            if let Some(id) = &steer.id {
+                data["message_id"] = json!(id);
+            }
+            if !crate::sim::mutated(crate::sim::Mutation::RunSteeredMissing) {
+                emit(&turn.events, AgentEventKind::RunSteered, data);
             }
         }
         state.step += 1;
-        match state.contents.last_mut() {
-            Some(last) if last.role == "user" => {
-                state.transcript.push(Content::user(parts.clone()));
-                last.parts.extend(parts);
+        match Arc::make_mut(&mut state.contents).last_mut() {
+            Some(last)
+                if last.role == "user"
+                    && (last
+                        .parts
+                        .iter()
+                        .all(|part| part.function_response.is_none())
+                        || crate::sim::mutated(crate::sim::Mutation::SteerJoinsResponses)) =>
+            {
+                if let Some(transcript) = state.transcript.as_mut() {
+                    transcript.push(Content::user(parts.clone()));
+                }
+                last.parts_mut().extend(parts);
             }
             _ => state.push(Content::user(parts)),
         }
-        binds
+        Ok(steers)
     }
 
-    pub(crate) async fn bind_steers(&self, turn: &Turn, binds: &[u32], call: u32) -> Result<()> {
+    pub(crate) async fn bind_steers(&self, turn: &Turn, steers: &[Steer], call: u32) -> Result<()> {
         let Some(owner) = &self.config.durable else {
             return Ok(());
         };
-        for index in binds {
-            owner
-                .bind_steer(turn.id.clone(), *index, call)
-                .await
-                .map_err(agent_error)?;
+        for steer in steers {
+            if let Some(index) = steer.index
+                && steer.bound != Some(call)
+            {
+                owner
+                    .bind_steer(turn.id.clone(), index, call)
+                    .await
+                    .map_err(agent_error)?;
+            }
+            if let Some(id) = &steer.id {
+                self.fact_steer(&turn.id, id, &steer.prompt).await?;
+            }
         }
         Ok(())
     }
@@ -888,7 +1262,10 @@ impl Inner {
         if self.jobs.send(job).is_ok() {
             let _ = receiver.await;
         }
-        self.config.engine.shutdown().await;
+        self.config.nano.shutdown().await;
+        if let Some(facts) = &self.config.facts {
+            facts.close().await?;
+        }
         match &self.config.durable {
             Some(owner) => owner.shutdown().await.map_err(agent_error),
             None => Ok(()),
@@ -972,6 +1349,12 @@ impl Inner {
             .compaction_origin(Some(Arc::from(id.as_str())))
             .scope(self.compact(&mut state, &events))
             .await;
+        if result.is_ok()
+            && let Err(error) = self.fact_compacted(&id, &state, false).await
+        {
+            self.stop();
+            return Err(recovery_error(error));
+        }
         let written = match &result {
             Err(error) if error.execution_policy_disposition().is_some() => {
                 self.stop();
@@ -1042,6 +1425,10 @@ impl Inner {
         }
         state.step += 1;
         state.push(Content::user(vec![Part::text(notice)]));
+        if self.facts_only() {
+            self.sync_facts(&candidate_id("notice"), &state.contents)
+                .await?;
+        }
         if let Some(owner) = &self.config.durable {
             self.write(&state, |payload| owner.commit_checkpoint(payload))
                 .await?

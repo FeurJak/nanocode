@@ -1,7 +1,7 @@
 use crate::{
     ClaudeClient, ClaudeError, ClaudeToolSpec, ContentBlock, ContentDelta, CreateReason, Message,
-    MessageAccumulator, MessagesRequest, Role, ServerToolDefinition, StopReason, StreamEvent,
-    ThreadMode, ThreadRecovery, ThreadTurn, ToolDefinition, ToolResultContent, Usage,
+    MessageAccumulator, MessagesRequest, RawInput, Role, ServerToolDefinition, StopReason,
+    StreamEvent, ThreadMode, ThreadRecovery, ThreadTurn, ToolDefinition, ToolResultContent, Usage,
     collect_stream,
 };
 use nanocode_agent_core::{
@@ -22,7 +22,8 @@ use nanocode_sync::{FutureExt as _, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 mod assemble;
-mod clearing;
+mod async_tools;
+pub(crate) mod clearing;
 mod context;
 mod driver;
 mod durable;
@@ -30,7 +31,9 @@ mod event;
 mod factory;
 mod facts;
 mod history;
-mod images;
+pub(crate) use async_tools::detached;
+pub(crate) use history::{json_words, packed_index, scan};
+pub(crate) mod images;
 mod keep;
 mod owner;
 mod parked;
@@ -40,13 +43,16 @@ mod rounds;
 mod shared;
 mod side;
 mod telemetry;
+mod title;
 mod turn;
 #[cfg(not(target_family = "wasm"))]
 mod web;
 use crate::execution::{Admission, ClaudeExecutionPolicy, Step};
+#[cfg(not(nanocode_gates_only))]
+pub use durable::checkpoint_thinking;
 pub use durable::{
-    ClaudeCheckpointView, checkpoint_thinking, decode_checkpoint, decode_session_checkpoint,
-    rewind_checkpoint, session_checkpoint,
+    ClaudeCheckpointView, decode_checkpoint, decode_session_checkpoint, rewind_checkpoint,
+    session_checkpoint,
 };
 use durable::{Cursor, Effect, Journal, Snapshot};
 use history::HistoryMessage;
@@ -58,6 +64,9 @@ use nanocode_sync::{Notify, oneshot, watch};
 use nanocode_tool_host::image::{ImageHistory, ImageWindow};
 use nanocode_trace::Instrument as _;
 use owner::{Desk, Owner};
+pub use request::RenderPolicy;
+pub use request::ThinkingRetention;
+pub(crate) use request::{rendered_body, rendered_wire};
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
@@ -70,11 +79,7 @@ use std::{
     time::Duration,
 };
 
-fn estimate_text_tokens(text: &str) -> u64 {
-    (text.encode_utf16().count() as u64).div_ceil(4)
-}
-
-pub(crate) const TOOL_RESULT_TOKEN_LIMIT: u64 = 12_000;
+pub(crate) const TOOL_RESULT_TOKEN_LIMIT: u64 = 25_000;
 pub(crate) const DIRECT_TOOL_RESULT_TOKEN_LIMIT: u64 = 25_000;
 const RETRY_BASE_MS: u64 = 500;
 const RETRY_CAP_MS: u64 = 32_000;
@@ -84,30 +89,176 @@ const THROTTLED_WAIT: Duration = Duration::from_secs(180);
 const CACHE_LIFETIME: Duration = crate::CACHE_LIFETIME;
 const HOUR_CACHE_LIFETIME: Duration = Duration::from_secs(60 * 60);
 
-fn truncate_middle(text: &str, max_tokens: u64) -> String {
-    let total = estimate_text_tokens(text);
-    if total <= max_tokens {
-        return text.to_owned();
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn utf16_units(bytes: &[u8]) -> usize {
+    use core::arch::wasm32::*;
+
+    #[inline(always)]
+    fn load16(c: &[u8; 16]) -> v128 {
+        u64x2(
+            u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]),
+            u64::from_le_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]),
+        )
     }
-    let side = usize::try_from(max_tokens.saturating_mul(2)).unwrap_or(usize::MAX);
+
+    let cont_mask = u8x16_splat(0xC0);
+    let cont_val = u8x16_splat(0x80);
+    let four_min = u8x16_splat(0xF0);
+
+    let mut continuations = 0_usize;
+    let mut four = 0_usize;
+
+    let (blocks, after_blocks) = bytes.as_chunks::<64>();
+    for block in blocks {
+        let (lanes, _) = block.as_chunks::<16>();
+        let v0 = load16(&lanes[0]);
+        let v1 = load16(&lanes[1]);
+        let v2 = load16(&lanes[2]);
+        let v3 = load16(&lanes[3]);
+        let any_non_ascii = v128_or(v128_or(v0, v1), v128_or(v2, v3));
+        if i8x16_bitmask(any_non_ascii) == 0 {
+            continue;
+        }
+        for v in [v0, v1, v2, v3] {
+            let is_cont = u8x16_eq(v128_and(v, cont_mask), cont_val);
+            let is_four = u8x16_ge(v, four_min);
+            continuations += u8x16_bitmask(is_cont).count_ones() as usize;
+            four += u8x16_bitmask(is_four).count_ones() as usize;
+        }
+    }
+
+    let (chunks, mut rem) = after_blocks.as_chunks::<16>();
+    for chunk in chunks {
+        let v = load16(chunk);
+        if i8x16_bitmask(v) == 0 {
+            continue;
+        }
+        let is_cont = u8x16_eq(v128_and(v, cont_mask), cont_val);
+        let is_four = u8x16_ge(v, four_min);
+        continuations += u8x16_bitmask(is_cont).count_ones() as usize;
+        four += u8x16_bitmask(is_four).count_ones() as usize;
+    }
+    if let Some((word, rest)) = rem.split_first_chunk::<8>() {
+        const HIGH: u64 = 0x8080_8080_8080_8080;
+        let word = u64::from_le_bytes(*word);
+        if word & HIGH != 0 {
+            continuations += (word & !(word << 1) & HIGH).count_ones() as usize;
+            four += (word & (word << 1) & (word << 2) & (word << 3) & HIGH).count_ones() as usize;
+        }
+        rem = rest;
+    }
+    for &byte in rem {
+        continuations += usize::from(byte & 0xC0 == 0x80);
+        four += usize::from(byte >= 0xF0);
+    }
+
+    bytes.len() - continuations + four
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+fn utf16_units(bytes: &[u8]) -> usize {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let mut words = bytes.chunks_exact(8);
+    let mut continuations = 0_usize;
+    let mut four = 0_usize;
+    for word in &mut words {
+        let word = u64::from_le_bytes(word.try_into().expect("an eight-byte chunk"));
+        continuations += (word & !(word << 1) & HIGH).count_ones() as usize;
+        four += (word & (word << 1) & (word << 2) & (word << 3) & HIGH).count_ones() as usize;
+    }
+    for &byte in words.remainder() {
+        continuations += usize::from(byte & 0xC0 == 0x80);
+        four += usize::from(byte >= 0xF0);
+    }
+    bytes.len() - continuations + four
+}
+
+const fn char_units(byte: u8) -> usize {
+    if byte & 0xC0 == 0x80 {
+        0
+    } else if byte >= 0xF0 {
+        2
+    } else {
+        1
+    }
+}
+
+fn head_end(bytes: &[u8], side: usize) -> usize {
     let mut units = 0;
-    let head = text
-        .char_indices()
-        .find(|(_, c)| {
-            units += c.len_utf16();
-            units > side
-        })
-        .map_or(text.len(), |(end, _)| end);
-    units = 0;
-    let tail = text
-        .char_indices()
-        .rev()
-        .find(|(_, c)| {
-            units += c.len_utf16();
-            units > side
-        })
-        .map_or(0, |(start, c)| start + c.len_utf8())
-        .max(head);
+    let mut at = 0;
+    while let Some(block) = bytes.get(at..at + 256) {
+        let more = utf16_units(block);
+        if units + more > side {
+            break;
+        }
+        units += more;
+        at += 256;
+    }
+    while let Some(word) = bytes.get(at..at + 8) {
+        let more = utf16_units(word);
+        if units + more > side {
+            break;
+        }
+        units += more;
+        at += 8;
+    }
+    while let Some(&byte) = bytes.get(at) {
+        units += char_units(byte);
+        if units > side {
+            return at;
+        }
+        at += 1;
+    }
+    bytes.len()
+}
+
+fn tail_start(bytes: &[u8], side: usize) -> usize {
+    let mut units = 0;
+    let mut at = bytes.len();
+    while at >= 256 {
+        let more = utf16_units(&bytes[at - 256..at]);
+        if units + more > side {
+            break;
+        }
+        units += more;
+        at -= 256;
+    }
+    while at >= 8 {
+        let more = utf16_units(&bytes[at - 8..at]);
+        if units + more > side {
+            break;
+        }
+        units += more;
+        at -= 8;
+    }
+    let mut end = at;
+    while bytes.get(end).is_some_and(|&byte| byte & 0xC0 == 0x80) {
+        end += 1;
+    }
+    while at > 0 {
+        at -= 1;
+        let byte = bytes[at];
+        if byte & 0xC0 == 0x80 {
+            continue;
+        }
+        units += char_units(byte);
+        if units > side {
+            return end;
+        }
+        end = at;
+    }
+    0
+}
+
+pub(crate) fn estimate_text_tokens(text: &str) -> u64 {
+    (utf16_units(text.as_bytes()) as u64).div_ceil(4)
+}
+
+fn truncate_middle(text: &str, _total: u64, max_tokens: u64) -> String {
+    let side = usize::try_from(max_tokens.saturating_mul(2)).unwrap_or(usize::MAX);
+    let bytes = text.as_bytes();
+    let head = head_end(bytes, side);
+    let tail = tail_start(bytes, side).max(head);
     let head = text[..head].rfind('\n').map_or(head, |at| at + 1);
     let tail = text[tail..]
         .find('\n')
@@ -167,12 +318,13 @@ pub(crate) fn bound_tool_result(
 ) -> (ToolResultContent, Option<usize>) {
     match content {
         ToolResultContent::Text(text) => {
-            if estimate_text_tokens(&text) <= limit {
+            let total = estimate_text_tokens(&text);
+            if total <= limit {
                 return (ToolResultContent::Text(text), None);
             }
             let original = text.len();
             (
-                ToolResultContent::Text(truncate_middle(&text, limit)),
+                ToolResultContent::Text(truncate_middle(&text, total, limit)),
                 Some(original),
             )
         }
@@ -199,7 +351,7 @@ pub(crate) fn bound_tool_result(
                 let tokens = estimate_text_tokens(text);
                 if tokens > remaining {
                     truncated = true;
-                    block["text"] = truncate_middle(text, remaining).into();
+                    block["text"] = truncate_middle(text, tokens, remaining).into();
                 }
                 remaining = remaining.saturating_sub(tokens);
                 bounded_blocks.push(block);
@@ -218,7 +370,7 @@ pub(crate) fn bound_tool_result(
     }
 }
 
-fn add_usage(total: &mut Usage, usage: &Usage) {
+pub(crate) fn add_usage(total: &mut Usage, usage: &Usage) {
     let first = total.input_tokens == 0
         && total.cache_read_input_tokens == 0
         && total.cache_creation_input_tokens == 0
@@ -241,6 +393,9 @@ fn add_usage(total: &mut Usage, usage: &Usage) {
         .cache_creation_input_tokens
         .saturating_add(usage.cache_creation_input_tokens);
     total.output_tokens = total.output_tokens.saturating_add(usage.output_tokens);
+    total.reasoning_output_tokens = total
+        .reasoning_output_tokens
+        .saturating_add(usage.reasoning_output_tokens);
     total.hedge_input_tokens = total
         .hedge_input_tokens
         .saturating_add(usage.hedge_input_tokens);
@@ -287,7 +442,7 @@ fn turn_usage(usage: &Usage) -> TurnUsage {
         cached_input_tokens: usage.cache_read_input_tokens,
         cache_write_input_tokens: usage.cache_creation_input_tokens,
         output_tokens: usage.output_tokens,
-        reasoning_output_tokens: 0,
+        reasoning_output_tokens: usage.reasoning_output_tokens,
         total_tokens: input_tokens.saturating_add(usage.output_tokens),
         estimated_cost,
         cost_status,
@@ -302,6 +457,7 @@ pub(crate) type AgentFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 type ToolResultFuture = AgentFuture<'static, std::result::Result<ClaudeToolReply, String>>;
 type Handler = Arc<dyn Fn(Value, ClaudeToolInvocation) -> ToolResultFuture + Send + Sync>;
 type ToolCleanup = Arc<dyn Fn() -> BackendFuture<()> + Send + Sync>;
+type TurnHold = Arc<dyn Fn(watch::Receiver<u64>) -> BackendFuture<()> + Send + Sync>;
 type RoundNotices = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 type CodeQuiet = Arc<dyn Fn() -> bool + Send + Sync>;
 type CodeTurnCleanup = Arc<dyn Fn(ClaudeToolProgress) -> BackendFuture<()> + Send + Sync>;
@@ -321,7 +477,7 @@ pub(crate) const NOT_DISPATCHED: &str =
 
 pub(crate) enum Recovered {
     NotDispatched,
-    Reply(ContentBlock),
+    Reply(ClaudeToolReply),
     Unknown,
 }
 pub(crate) type Steer = Arc<dyn Fn(String) -> BackendFuture<bool> + Send + Sync>;
@@ -341,6 +497,10 @@ pub struct ClaudeToolInvocation {
     pub host_context: Option<Arc<str>>,
 
     pub progress: Option<ClaudeToolProgress>,
+
+    /// The call's input as the response record holds its bytes, when the input is exactly those
+    /// bytes, so a tool can read it in place rather than from a second copy.
+    pub recorded_input: Option<nanocode_sync::SharedStr>,
 }
 
 #[derive(Clone, Debug)]
@@ -412,6 +572,7 @@ impl ClaudeToolReply {
 pub struct ClaudeTools {
     tools: Vec<(ToolDefinition, Handler)>,
     dynamic: Vec<DynamicToolsFactory>,
+    pub(crate) tools_ready: Vec<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
     custom_tool_search: bool,
     adapter_cleanup: Vec<ToolCleanup>,
     pub(crate) adapter_shutdown: Vec<ToolCleanup>,
@@ -419,14 +580,20 @@ pub struct ClaudeTools {
     pub(crate) code_turn_preempt: Vec<ToolCleanup>,
     pub(crate) code_turn_settle: Vec<ToolCleanup>,
     pub(crate) code_quiet: Vec<CodeQuiet>,
+    pub(crate) cells: HashSet<String>,
     pub(crate) nested_tools: Option<NestedToolLookup>,
     pub(crate) recovery: Option<ToolRecovery>,
     pub(crate) abandon: Option<ToolAbandon>,
-    pub(crate) shared_catalog: Option<(nanocode_tool_host::Tools, std::path::PathBuf, AgentHandle)>,
+    pub(crate) shared_catalog: Option<(
+        nanocode_tool_host::Tools,
+        std::path::PathBuf,
+        AgentHandle,
+        crate::claude_tools::InstallMode,
+    )>,
     pub(crate) shared_tool_names: HashSet<String>,
     pub(crate) shared_shutdown: Option<ToolCleanup>,
     pub(crate) agent_bound: Vec<AgentBound>,
-    pub(crate) turn_hold: Vec<ToolCleanup>,
+    pub(crate) turn_hold: Vec<TurnHold>,
     pub(crate) round_notices: Vec<RoundNotices>,
     pub(crate) working_directory: Option<Arc<Atom<std::path::PathBuf>>>,
 }
@@ -441,9 +608,9 @@ impl nanocode_tools::ToolCollection for ClaudeTools {
         mut self,
         tools: impl IntoIterator<Item = Arc<dyn nanocode_tools::Tool>>,
     ) -> Result<Self> {
-        if let Some((catalog, workspace, handle)) = self.shared_catalog.take() {
+        if let Some((catalog, workspace, handle, mode)) = self.shared_catalog.take() {
             let catalog = catalog.add_shared_tools(tools)?;
-            let replacement = crate::claude_tools::install(&catalog, workspace, &handle, false)?;
+            let replacement = crate::claude_tools::install(&catalog, workspace, &handle, mode)?;
             let names = replacement
                 .tools
                 .iter()
@@ -466,6 +633,7 @@ impl nanocode_tools::ToolCollection for ClaudeTools {
             self.code_turn_preempt = replacement.code_turn_preempt;
             self.code_turn_settle = replacement.code_turn_settle;
             self.code_quiet = replacement.code_quiet;
+            self.cells = replacement.cells;
             self.nested_tools = replacement.nested_tools;
             self.recovery = replacement.recovery;
             self.abandon = replacement.abandon;
@@ -538,10 +706,11 @@ impl ClaudeTools {
 
     pub(crate) fn turn_hold<F, Fut>(mut self, hold: F) -> Self
     where
-        F: Fn() -> Fut + Send + Sync + 'static,
+        F: Fn(watch::Receiver<u64>) -> Fut + Send + Sync + 'static,
         Fut: crate::ToolFuture<Output = ()> + 'static,
     {
-        self.turn_hold.push(Arc::new(move || Box::pin(hold())));
+        self.turn_hold
+            .push(Arc::new(move |steered| Box::pin(hold(steered))));
         self
     }
 
@@ -621,6 +790,14 @@ impl ClaudeTools {
         F: Fn() -> Self + Send + Sync + 'static,
     {
         self.dynamic.push(Arc::new(factory));
+        self
+    }
+
+    pub(crate) fn tools_ready<F>(mut self, check: F) -> Self
+    where
+        F: Fn() -> Result<()> + Send + Sync + 'static,
+    {
+        self.tools_ready.push(Arc::new(check));
         self
     }
 
@@ -819,12 +996,14 @@ pub(crate) fn claude_selection(model: &str) -> ModelSelection {
 }
 
 fn model_max_tokens(model: &str) -> Option<u32> {
+    if crate::openai_responses::is_openai_model(model) {
+        return Some(128_000);
+    }
     match model {
         "claude-opus-5-5" | "claude-fable-5-5" | "claude-fable-5-2" | "claude-mythos-5-2"
         | "claude-fable-5-1" | "claude-mythos-5-1" | "claude-sonnet-5-5" | "claude-haiku-5-5"
-        | "claude-opus-5" | "claude-sonnet-5" | "claude-opus-4-6" | "claude-sonnet-4-6" => {
-            Some(128_000)
-        }
+        | "claude-opus-5" | "claude-sonnet-5" | "claude-opus-4-8" | "claude-opus-4-7"
+        | "claude-opus-4-6" | "claude-sonnet-4-6" => Some(128_000),
         "claude-haiku-4-5"
         | "claude-haiku-4-5-20251001"
         | "claude-sonnet-4-5"
@@ -891,12 +1070,28 @@ fn request_images(model: &str, context_window_tokens: u64) -> ImageWindow {
 }
 
 pub fn default_context_window_tokens(model: &str) -> u64 {
+    if crate::openai_responses::is_openai_model(model) {
+        let normalized = model.trim().to_ascii_lowercase();
+        let stripped = normalized.strip_prefix("openai/").unwrap_or(&normalized);
+        return match stripped {
+            "gpt-6.3-astra" | "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6-astra" | "gpt-6.1-sol"
+            | "gpt-6.1-terra" => 500_000,
+            _ => 272_000,
+        };
+    }
     match model {
         "claude-opus-5-5" | "claude-fable-5-5" | "claude-fable-5-2" | "claude-mythos-5-2"
         | "claude-fable-5-1" | "claude-mythos-5-1" | "claude-sonnet-5-5" | "claude-haiku-5-5"
-        | "claude-sonnet-5" => 1_000_000,
+        | "claude-sonnet-5" | "claude-opus-5" | "claude-fable-5" | "claude-mythos-5"
+        | "claude-opus-4-8" | "claude-opus-4-7" => 1_000_000,
         _ => STANDARD_CONTEXT_WINDOW_TOKENS,
     }
+}
+
+pub fn default_auto_compact_token_limit(model: &str) -> u64 {
+    let window = default_context_window_tokens(model);
+    let output_reserve = u64::from(model_max_tokens(model).unwrap_or(0));
+    compute_compaction_threshold_for_model(model, window, None, None, output_reserve)
 }
 
 type WorkspaceResolver = Arc<dyn Fn(&str) -> String + Send + Sync>;
@@ -916,13 +1111,17 @@ pub struct ClaudeBuilder {
     thinking_mode: ThinkingMode,
     automatic_cache: bool,
     cache_one_hour: bool,
+    cache_one_hour_explicit: bool,
     keep_thinking: bool,
+    thinking_retention: ThinkingRetention,
     fast_mode: bool,
     message_diagnostics: bool,
     tool_input_deltas: bool,
     hedging: Option<Arc<nanocode_agent_core::hedge::Hedging>>,
     message_threads: bool,
     omit_custom_model_thinking: bool,
+    plan_request_bodies: bool,
+    wire_chunk_store: Option<Arc<dyn crate::WireChunkStore>>,
     refusal_continuations: u32,
     output_continuations: u32,
     omit_media_on_empty_cut: bool,
@@ -943,6 +1142,7 @@ pub struct ClaudeBuilder {
     tools_factory: Option<ClaudeToolsFactory>,
     tools_adapter: Option<Arc<dyn Fn(ClaudeTools) -> Result<ClaudeTools> + Send + Sync>>,
     dynamic_tools: Vec<DynamicToolsFactory>,
+    tools_ready: Vec<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
     tool_hooks: Vec<Arc<dyn crate::ClaudeToolHooks>>,
     deadline: Option<crate::Deadline>,
     yield_floor: Option<std::time::Duration>,
@@ -973,12 +1173,12 @@ pub struct ClaudeBuilder {
     stop_at_target: bool,
     tool_result_tokens: Option<std::num::NonZeroU64>,
     direct_tool_result_tokens: Option<std::num::NonZeroU64>,
-    tool_result_clearing: Option<(usize, u64)>,
-    clearing_cache_floors: bool,
     spawn_factory: Option<Arc<dyn AgentFactory>>,
     child_journal: Option<nanocode_agent_core::backend::ChildJournal>,
     host_context: Option<Arc<str>>,
     server_tools: Vec<ServerToolDefinition>,
+    async_tools: bool,
+    async_tool_yield: Option<Duration>,
     parallel_tools: bool,
     parallel_safe_tools: HashSet<String>,
     client_tool_search: bool,
@@ -987,7 +1187,11 @@ pub struct ClaudeBuilder {
     refresh_idle: Duration,
     code_only: bool,
     policy: Option<Arc<dyn ClaudeExecutionPolicy>>,
-    restored: Option<Snapshot>,
+    restored: Option<Box<Snapshot>>,
+    folded_route: Option<(String, Option<crate::Effort>)>,
+    folded_wire_seed: Option<Arc<[u8]>>,
+    folded_wire_body: Option<nanocode_sync::SectionBytes>,
+    folded_system: Option<Arc<Value>>,
     lineage: Option<Lineage>,
     conversation_id: Option<String>,
     system_context: Option<(String, Option<String>)>,
@@ -997,13 +1201,15 @@ pub struct ClaudeBuilder {
     initial_developer_notices: Vec<(String, String)>,
 }
 impl ClaudeBuilder {
+    #[cfg(not(nanocode_gates_only))]
     pub(crate) fn initial_developer_notices(mut self, notices: Vec<(String, String)>) -> Self {
         self.initial_developer_notices = notices;
         self
     }
 
-    pub(crate) fn durable_initial_settings(&self) -> Result<nanocode_durability::InitialSettings> {
-        Ok(nanocode_durability::InitialSettings {
+    #[cfg(not(nanocode_gates_only))]
+    pub(crate) fn durable_initial_settings(&self) -> Result<crate::durability_rt::InitialSettings> {
+        Ok(crate::durability_rt::InitialSettings {
             thinking: if self.thinking_explicit
                 || self.thinking_mode.disabled()
                 || self.effort.is_some()
@@ -1029,13 +1235,17 @@ impl ClaudeBuilder {
             thinking_mode: ThinkingMode::Automatic,
             automatic_cache: true,
             cache_one_hour: false,
+            cache_one_hour_explicit: false,
             keep_thinking: true,
+            thinking_retention: ThinkingRetention::Session,
             fast_mode: false,
             message_diagnostics: false,
             tool_input_deltas: false,
             hedging: None,
             message_threads: false,
             omit_custom_model_thinking: false,
+            plan_request_bodies: false,
+            wire_chunk_store: None,
             refusal_continuations: DEFAULT_REFUSAL_CONTINUATIONS,
             output_continuations: DEFAULT_OUTPUT_CONTINUATIONS,
             omit_media_on_empty_cut: false,
@@ -1056,6 +1266,7 @@ impl ClaudeBuilder {
             tools_factory: None,
             tools_adapter: None,
             dynamic_tools: Vec::new(),
+            tools_ready: Vec::new(),
             tool_hooks: Vec::new(),
             deadline: None,
             yield_floor: None,
@@ -1086,12 +1297,12 @@ impl ClaudeBuilder {
             stop_at_target: false,
             tool_result_tokens: None,
             direct_tool_result_tokens: None,
-            tool_result_clearing: None,
-            clearing_cache_floors: false,
             spawn_factory: None,
             child_journal: None,
             host_context: None,
             server_tools: Vec::new(),
+            async_tools: false,
+            async_tool_yield: None,
             parallel_tools: false,
             parallel_safe_tools: HashSet::new(),
             client_tool_search: false,
@@ -1101,6 +1312,10 @@ impl ClaudeBuilder {
             code_only: false,
             policy: None,
             restored: None,
+            folded_route: None,
+            folded_wire_seed: None,
+            folded_wire_body: None,
+            folded_system: None,
             lineage: None,
             conversation_id: None,
             system_context: None,
@@ -1124,6 +1339,16 @@ impl ClaudeBuilder {
         self
     }
 
+    pub const fn async_tools(mut self, enabled: bool) -> Self {
+        self.async_tools = enabled;
+        self
+    }
+
+    pub const fn async_tool_yield(mut self, after: Duration) -> Self {
+        self.async_tool_yield = Some(after);
+        self
+    }
+
     pub fn configured_checkpoint(&self) -> Result<Option<Value>> {
         self.restored
             .as_ref()
@@ -1141,6 +1366,7 @@ impl ClaudeBuilder {
         self.restored_execution_policy(policy, restored)
     }
 
+    #[cfg(not(nanocode_gates_only))]
     pub(crate) fn paged_execution_policy(
         self,
         policy: Arc<dyn ClaudeExecutionPolicy>,
@@ -1154,13 +1380,31 @@ impl ClaudeBuilder {
         self.restored_execution_policy(policy, restored)
     }
 
+    #[cfg(not(nanocode_gates_only))]
+    pub(crate) fn deferred_execution_policy(
+        self,
+        policy: Arc<dyn ClaudeExecutionPolicy>,
+        head: Value,
+        messages: bool,
+    ) -> Result<Self> {
+        let mut restored = Snapshot::decode(head)?;
+        restored.conversation.deferred = Some(durable::Deferred::new(messages));
+        self.restored_execution_policy(policy, Some(restored))
+    }
+
     fn restored_execution_policy(
-        mut self,
+        self,
         policy: Arc<dyn ClaudeExecutionPolicy>,
         restored: Option<Snapshot>,
     ) -> Result<Self> {
+        let mut this = self.apply_restored(restored)?;
+        this.policy = Some(policy);
+        Ok(this)
+    }
+
+    fn apply_restored(mut self, restored: Option<Snapshot>) -> Result<Self> {
         if let (Some(configured), Some(stored)) = (&self.restored, &restored)
-            && configured != stored
+            && !configured.same_persisted(stored)
         {
             return Err(NanocodeError::InvalidCheckpoint(
                 "configured resume snapshot does not match the durability state".into(),
@@ -1200,9 +1444,8 @@ impl ClaudeBuilder {
             self.fast_mode = snapshot.fast_mode;
         }
         if let Some(restored) = restored {
-            self.restored = Some(restored);
+            self.restored = Some(Box::new(restored));
         }
-        self.policy = Some(policy);
         Ok(self)
     }
 
@@ -1254,7 +1497,7 @@ impl ClaudeBuilder {
             Thinking::Medium => Some(crate::Effort::Medium),
             Thinking::High => Some(crate::Effort::High),
             Thinking::Xhigh => Some(crate::Effort::Xhigh),
-            Thinking::Max | Thinking::Ultra => Some(crate::Effort::Max),
+            Thinking::Max | Thinking::Ultra | Thinking::Persistent => Some(crate::Effort::Max),
         };
         Ok(self)
     }
@@ -1294,7 +1537,9 @@ impl ClaudeBuilder {
         self.effort = stored.effort;
         self.thinking_mode = ThinkingMode::of(stored.adaptive_thinking, stored.thinking_disabled);
         self.automatic_cache |= stored.automatic_cache;
-        self.cache_one_hour |= stored.cache_one_hour;
+        if !self.cache_one_hour_explicit {
+            self.cache_one_hour |= stored.cache_one_hour;
+        }
         self.keep_thinking |= stored.keep_thinking;
         self.fast_mode = stored.fast_mode;
         self.message_diagnostics = stored.message_diagnostics;
@@ -1302,7 +1547,7 @@ impl ClaudeBuilder {
         self.auto_compact_window_tokens = stored
             .auto_compact_window_tokens
             .or(self.auto_compact_window_tokens);
-        self.restored = Some(stored.snapshot.validated()?);
+        self.restored = Some(Box::new(stored.snapshot.validated()?));
         Ok(self)
     }
 
@@ -1355,11 +1600,30 @@ impl ClaudeBuilder {
     pub const fn cache_one_hour(mut self) -> Self {
         self.automatic_cache = true;
         self.cache_one_hour = true;
+        self.cache_one_hour_explicit = true;
+        self
+    }
+
+    pub const fn cache_five_minutes(mut self) -> Self {
+        self.automatic_cache = true;
+        self.cache_one_hour = false;
+        self.cache_one_hour_explicit = true;
         self
     }
 
     pub const fn fast_mode(mut self, enabled: bool) -> Self {
         self.fast_mode = enabled;
+        self
+    }
+
+    pub(crate) fn subagent_defaults(mut self) -> Self {
+        if !crate::sim::mutated(crate::sim::Mutation::SubagentInheritsFastMode) {
+            self.fast_mode = false;
+        }
+        if !crate::sim::mutated(crate::sim::Mutation::SubagentInheritsOneHourCache) {
+            self.cache_one_hour = false;
+            self.cache_one_hour_explicit = true;
+        }
         self
     }
 
@@ -1384,8 +1648,26 @@ impl ClaudeBuilder {
         self
     }
 
+    pub const fn thinking_retention(mut self, retention: ThinkingRetention) -> Self {
+        self.thinking_retention = retention;
+        self
+    }
+
     pub const fn omit_custom_model_thinking(mut self, enabled: bool) -> Self {
         self.omit_custom_model_thinking = enabled;
+        self
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn plan_request_bodies(mut self, enabled: bool) -> Self {
+        self.plan_request_bodies = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn wire_chunk_store(mut self, store: Arc<dyn crate::WireChunkStore>) -> Self {
+        self.wire_chunk_store = Some(store);
         self
     }
 
@@ -1668,17 +1950,6 @@ impl ClaudeBuilder {
         self.direct_tool_result_tokens = Some(limit);
         self
     }
-
-    pub const fn tool_result_clearing(mut self, keep: usize, at_least_tokens: u64) -> Self {
-        self.tool_result_clearing = Some((keep, at_least_tokens));
-        self
-    }
-
-    pub const fn clearing_cache_floors(mut self) -> Self {
-        self.clearing_cache_floors = true;
-        self
-    }
-
     pub fn tool<F, Fut>(mut self, definition: ToolDefinition, function: F) -> Self
     where
         F: Fn(Value) -> Fut + Send + Sync + 'static,
@@ -1889,12 +2160,15 @@ impl ClaudeBuilder {
 
     #[cfg(not(target_family = "wasm"))]
     pub fn upstream_web(mut self) -> Self {
-        let side = web::Side {
+        let side = Arc::new(web::Side {
             client: self.claude.client.clone(),
             model: self.claude.model.clone(),
             max_tokens: self.max_tokens,
-            output_config: self.effort.map(|effort| crate::OutputConfig { effort }),
-        };
+            output_config: self.effort.map(|effort| crate::OutputConfig {
+                effort: Some(effort),
+                format: None,
+            }),
+        });
         for name in ["WebSearch", "WebFetch"] {
             let upstream = crate::upstream::tool_definition(name).expect("upstream web definition");
             let definition = ToolDefinition {
@@ -1905,9 +2179,9 @@ impl ClaudeBuilder {
                 defer_loading: false,
                 cache_control: None,
             };
-            let side = side.clone();
+            let side = Arc::clone(&side);
             self = self.tool_with_context(definition, move |input, invocation| {
-                let side = side.clone();
+                let side = Arc::clone(&side);
                 async move {
                     match name {
                         "WebSearch" => side.search(input, &invocation.session_id).await,
@@ -2590,6 +2864,9 @@ enum RecoveryThinking {
 }
 
 fn refusal_fallback(model: &str, details: Option<&Value>) -> Option<&'static str> {
+    if crate::openai_responses::is_openai_model(model) {
+        return None;
+    }
     let category = details?.get("category")?.as_str()?;
     let fallback = match (model, category) {
         ("claude-opus-5-5", "bio" | "frontier_llm") => "claude-opus-5",
@@ -2636,11 +2913,14 @@ const BACKGROUND_STARTED: [&str; 2] = [
 ];
 /// Whether any string `value` would serialize (values, map keys, field and
 /// variant names) contains `needle`, without serializing it.
-fn serializes_str_containing<T: Serialize + ?Sized>(value: &T, needle: &str) -> bool {
+fn serializes_str_containing<T: Serialize + ?Sized>(
+    value: &T,
+    needle: &memchr::memmem::Finder<'_>,
+) -> bool {
     use serde::ser;
 
-    struct Scan<'a> {
-        needle: &'a str,
+    struct Scan<'a, 'n> {
+        needle: &'a memchr::memmem::Finder<'n>,
     }
     #[derive(Debug)]
     struct Found;
@@ -2655,9 +2935,11 @@ fn serializes_str_containing<T: Serialize + ?Sized>(value: &T, needle: &str) -> 
             Self
         }
     }
-    impl Scan<'_> {
+    impl Scan<'_, '_> {
         fn text(&self, text: &str) -> std::result::Result<(), Found> {
-            if text.contains(self.needle) {
+            if text.len() >= self.needle.needle().len()
+                && self.needle.find(text.as_bytes()).is_some()
+            {
                 return Err(Found);
             }
             Ok(())
@@ -2668,7 +2950,7 @@ fn serializes_str_containing<T: Serialize + ?Sized>(value: &T, needle: &str) -> 
             $(fn $name(self, _: $type) -> std::result::Result<(), Found> { Ok(()) })*
         };
     }
-    impl ser::Serializer for &mut Scan<'_> {
+    impl ser::Serializer for &mut Scan<'_, '_> {
         type Ok = ();
         type Error = Found;
         type SerializeSeq = Self;
@@ -2773,7 +3055,7 @@ fn serializes_str_containing<T: Serialize + ?Sized>(value: &T, needle: &str) -> 
     }
     macro_rules! compound {
         ($($trait:ident: $method:ident),*) => {$(
-            impl ser::$trait for &mut Scan<'_> {
+            impl ser::$trait for &mut Scan<'_, '_> {
                 type Ok = ();
                 type Error = Found;
                 fn $method<T: Serialize + ?Sized>(&mut self, value: &T) -> std::result::Result<(), Found> {
@@ -2787,7 +3069,7 @@ fn serializes_str_containing<T: Serialize + ?Sized>(value: &T, needle: &str) -> 
     }
     compound!(SerializeSeq: serialize_element, SerializeTuple: serialize_element,
         SerializeTupleStruct: serialize_field, SerializeTupleVariant: serialize_field);
-    impl ser::SerializeMap for &mut Scan<'_> {
+    impl ser::SerializeMap for &mut Scan<'_, '_> {
         type Ok = ();
         type Error = Found;
         fn serialize_key<T: Serialize + ?Sized>(
@@ -2808,7 +3090,7 @@ fn serializes_str_containing<T: Serialize + ?Sized>(value: &T, needle: &str) -> 
     }
     macro_rules! fields {
         ($($trait:ident),*) => {$(
-            impl ser::$trait for &mut Scan<'_> {
+            impl ser::$trait for &mut Scan<'_, '_> {
                 type Ok = ();
                 type Error = Found;
                 fn serialize_field<T: Serialize + ?Sized>(
@@ -2836,30 +3118,66 @@ fn stopped_background_notices(
     messages: &[HistoryMessage],
     queued: &[(String, String)],
 ) -> Vec<(String, String)> {
+    stopped_in_texts(session_id, &background_texts(session_id, messages), queued)
+}
+
+fn background_texts(session_id: &str, messages: &[HistoryMessage]) -> Vec<String> {
     let local = format!("{session_id}-bash-");
     // Every ID this looks for, and every marker that settles one, holds
     // `local`. When `local` is only characters JSON never escapes, a block's
     // JSON holds it exactly when one of its strings does, so a block whose
     // strings don't is skipped without serializing it: on a session of
     // thousands of messages, serializing every block was most of an open.
+    let finder = memchr::memmem::Finder::new(&local);
     let plain = local
         .chars()
         .all(|character| character.is_ascii_alphanumeric() || character == '-' || character == '_');
-    let texts = messages
-        .iter()
-        .filter(|message| !plain || message.mentions(&local))
-        .flat_map(|message| {
-            message
-                .view()
-                .content
-                .iter()
-                .filter(|block| !plain || serializes_str_containing(block, &local))
-                .filter_map(|block| serde_json::to_string(block).ok())
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
+    let bash = local.contains(crate::durability::ColdBlock::BASH);
+    let mut last_chunk: Option<(usize, bool)> = None;
+    let mut texts = Vec::new();
+    for message in messages {
+        if plain {
+            match message.plain_chunk(&finder, bash) {
+                Ok((ptr, slice)) => {
+                    let chunk_hit = match last_chunk {
+                        Some((prev, hit)) if prev == ptr => hit,
+                        _ => {
+                            let hit = finder.find(slice.owner().as_bytes()).is_some();
+                            last_chunk = Some((ptr, hit));
+                            hit
+                        }
+                    };
+                    if !chunk_hit || finder.find(slice.as_bytes()).is_none() {
+                        continue;
+                    }
+                }
+                Err(false) => continue,
+                Err(true) => {}
+            }
+        }
+        for block in &message.view().content {
+            if (!plain || serializes_str_containing(block, &finder))
+                && let Ok(text) = serde_json::to_string(block)
+            {
+                texts.push(text);
+            }
+        }
+    }
+    assert!(
+        !plain || texts.iter().all(|text| text.contains(&local)),
+        "a plain session's background texts hold its command prefix"
+    );
+    texts
+}
+
+fn stopped_in_texts(
+    session_id: &str,
+    texts: &[String],
+    queued: &[(String, String)],
+) -> Vec<(String, String)> {
+    let local = format!("{session_id}-bash-");
     let mut started = Vec::new();
-    for text in &texts {
+    for text in texts {
         for marker in BACKGROUND_STARTED {
             for (at, _) in text.match_indices(marker) {
                 let rest = &text[at + marker.len()..];
@@ -2994,7 +3312,7 @@ fn tools_used(messages: &[HistoryMessage]) -> String {
 
 #[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum EffortPin {
+pub(crate) enum EffortPin {
     #[default]
     Unpinned,
     Pinned(Option<crate::Effort>),
@@ -3006,9 +3324,9 @@ impl EffortPin {
     }
 }
 
-#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum FallbackLatch {
+pub(crate) enum FallbackLatch {
     Latched(String),
     #[default]
     Main,
@@ -3020,7 +3338,7 @@ enum FallbackLatch {
 }
 
 impl FallbackLatch {
-    const fn is_main(&self) -> bool {
+    pub(crate) const fn is_main(&self) -> bool {
         matches!(self, Self::Main)
     }
 
@@ -3070,11 +3388,17 @@ struct Refused<'a> {
     scope: RefusalFallbackScope,
 }
 
+#[cfg(not(nanocode_gates_only))]
+pub(crate) use durable::CodeCallPages;
+
+#[cfg(not(nanocode_gates_only))]
 pub(crate) struct ContinuationPages {
-    pub(crate) messages: Vec<nanocode_durability::EncodedPayload>,
-    pub(crate) code_calls: Option<Vec<nanocode_durability::EncodedPayload>>,
-    pub(crate) compacted: Option<Vec<nanocode_durability::EncodedPayload>>,
-    pub(crate) compacted_pages: Option<nanocode_durability::Sequence>,
+    pub(crate) messages: Vec<crate::durability_rt::EncodedPayload>,
+    pub(crate) code_calls: Option<Vec<crate::durability_rt::EncodedPayload>>,
+    pub(crate) code_call_pages: Option<CodeCallPages>,
+    pub(crate) compacted: Option<Vec<crate::durability_rt::EncodedPayload>>,
+    pub(crate) compacted_pages: Option<crate::durability_rt::Sequence>,
+    pub(crate) admits: Option<std::collections::HashSet<String>>,
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -3100,11 +3424,15 @@ struct Conversation {
 
     #[serde(default, skip_serializing_if = "is_zero")]
     code_calls_omitted_rounds: u64,
-    messages: Vec<HistoryMessage>,
+    #[cfg(not(nanocode_gates_only))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    code_call_pages: Option<CodeCallPages>,
+    messages: history::History,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     compacted: Vec<HistoryMessage>,
+    #[cfg(not(nanocode_gates_only))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    compacted_pages: Option<nanocode_durability::Sequence>,
+    compacted_pages: Option<crate::durability_rt::Sequence>,
     summary: String,
     active_context_tokens: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -3119,6 +3447,14 @@ struct Conversation {
     container: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     tool_error_streak: u32,
+    #[serde(skip)]
+    deferred: Option<durable::Deferred>,
+    #[serde(skip)]
+    unresolved: Option<Box<crate::MessageResponse>>,
+    #[serde(skip)]
+    resumed_usage: Option<Box<(String, Usage, Usage)>>,
+    #[serde(skip)]
+    summary_refused: bool,
 }
 impl Conversation {
     const CODE_CALL_ROUNDS: usize = 256;
@@ -3126,7 +3462,7 @@ impl Conversation {
 
     const CODE_CALL_BYTES: usize = 1024 * 1024;
 
-    fn retain_code_calls(&mut self, tool_use_id: &str, mut calls: Vec<Value>) {
+    fn push_code_round(&mut self, tool_use_id: &str, mut calls: Vec<Value>) {
         let omitted = calls.len().saturating_sub(Self::CODE_CALLS_PER_ROUND);
         calls.truncate(Self::CODE_CALLS_PER_ROUND);
         let mut round = json!({"tool_use_id": tool_use_id, "calls": calls});
@@ -3134,14 +3470,25 @@ impl Conversation {
             round["omitted_calls"] = json!(omitted);
         }
         self.code_calls.push(round.into());
-        let size = history::CodeRound::bytes;
-        let mut total = self.code_calls.iter().map(size).sum::<usize>();
-        while self.code_calls.len() > Self::CODE_CALL_ROUNDS
-            || (total > Self::CODE_CALL_BYTES && !self.code_calls.is_empty())
+    }
+
+    fn code_call_rounds(&self) -> usize {
+        #[cfg(not(nanocode_gates_only))]
         {
-            total = total.saturating_sub(size(&self.code_calls.remove(0)));
-            self.code_calls_omitted_rounds = self.code_calls_omitted_rounds.saturating_add(1);
+            self.code_call_pages
+                .as_ref()
+                .map_or(0, CodeCallPages::rounds)
+                + self.code_calls.len()
         }
+        #[cfg(nanocode_gates_only)]
+        {
+            self.code_calls.len()
+        }
+    }
+
+    fn code_calls_over(&self, bytes: u64) -> bool {
+        let rounds = self.code_call_rounds();
+        rounds > Self::CODE_CALL_ROUNDS || (bytes > Self::CODE_CALL_BYTES as u64 && rounds > 0)
     }
 
     const fn allows_auto_compaction(&self) -> bool {
@@ -3154,36 +3501,42 @@ impl Conversation {
         self.rounds_since_compaction = self.rounds_since_compaction.saturating_add(1);
     }
 
-    fn packed_messages(&self) -> Vec<HistoryMessage> {
-        let mut messages = Vec::new();
-        if !self.summary.is_empty() {
+    fn packed_messages(&self) -> history::History {
+        self.packed_into(history::History::default())
+    }
+
+    fn packed_into(&self, mut messages: history::History) -> history::History {
+        if self.summary.is_empty() {
+            messages.refill(&self.messages);
+        } else {
+            messages.vec_mut().clear();
             messages.push(HistoryMessage::from(Message::text(
                 Role::User,
                 format!("{COMPACT_CONTINUED}\n\n{}", self.summary),
             )));
+            messages.extend(self.messages.iter().cloned());
         }
-        messages.extend(self.messages.iter().cloned());
         if !self.summary.is_empty() {
             history::strip_thinking(&mut messages);
         }
         for notice in &self.recovery_notices {
             if !messages.iter().any(|message| {
-                message
-                    .view()
-                    .content
-                    .iter()
-                    .any(|block| matches!(block, ContentBlock::Text { text, .. } if text == notice))
+                !message.is_stored()
+                    && message.view().content.iter().any(
+                        |block| matches!(block, ContentBlock::Text { text, .. } if text == notice),
+                    )
             }) {
-                messages.insert(0, Message::text(Role::User, notice).into());
+                messages.push(Message::text(Role::User, notice).into());
             }
         }
         messages
     }
 
-    fn recover_unfinished_server_turn(&mut self, messages: &mut Vec<HistoryMessage>) -> bool {
+    fn recover_unfinished_server_turn(&mut self, messages: &mut history::History) -> bool {
         let Some(start) = unfinished_server_turn_start(messages) else {
             return false;
         };
+        let messages = messages.vec_mut();
 
         let mut evidence =
             serde_json::to_string(&messages.split_off(start)).expect("provider messages serialize");
@@ -3203,13 +3556,13 @@ impl Conversation {
     }
 }
 
+const SERVER_TURN_WORDS: [&str; 3] = ["server_tool_use", "mcp_tool_", "_tool_result"];
+const DISCOVERY_WORDS: [&str; 2] = ["ToolSearch", "tool_reference"];
+
 fn unfinished_server_turn_start(messages: &[HistoryMessage]) -> Option<usize> {
     let mut unresolved = HashMap::new();
     for (index, message) in messages.iter().enumerate() {
-        if !message.mentions("server_tool_use")
-            && !message.mentions("mcp_tool_")
-            && !message.mentions("_tool_result")
-        {
+        if !SERVER_TURN_WORDS.iter().any(|word| message.mentions(word)) {
             continue;
         }
         for block in &message.view().content {
@@ -3234,7 +3587,7 @@ fn unfinished_server_turn_start(messages: &[HistoryMessage]) -> Option<usize> {
     Some(
         messages[..first]
             .iter()
-            .rposition(|message| crate::is_user_turn_start(&message.view()))
+            .rposition(HistoryMessage::user_turn_start)
             .map_or(0, |index| index + 1),
     )
 }
@@ -3242,7 +3595,7 @@ fn unfinished_server_turn_start(messages: &[HistoryMessage]) -> Option<usize> {
 fn current_server_turn_start(messages: &[HistoryMessage]) -> Option<usize> {
     let start = messages
         .iter()
-        .rposition(|message| crate::is_user_turn_start(&message.view()))
+        .rposition(HistoryMessage::user_turn_start)
         .map_or(0, |index| index + 1);
     messages[start..]
         .iter()
@@ -3278,12 +3631,225 @@ fn wire_messages(
     suffix: &[HistoryMessage],
     effort_updates: bool,
 ) -> Vec<HistoryMessage> {
-    let mut sent = messages
-        .iter()
-        .chain(suffix)
-        .filter(|message| effort_updates || !message.is_effort_update())
-        .map(separated_result_companions)
-        .collect::<Vec<_>>();
+    let mut sent = Vec::new();
+    wire_messages_into(
+        &mut sent,
+        messages,
+        suffix,
+        effort_updates,
+        &mut WireTraits::default(),
+    );
+    sent
+}
+
+#[derive(Default)]
+struct WireTraits {
+    ids: Vec<usize>,
+    len: usize,
+    non_zero: Vec<(usize, u8)>,
+    stamp: Option<crate::WireStamp>,
+}
+
+impl WireTraits {
+    const EFFORT_UPDATE: u8 = 1;
+    const COMPANIONS: u8 = 2;
+    const CHANGES: u8 = 4;
+
+    fn of(message: &HistoryMessage) -> u8 {
+        let effort = message.is_effort_update();
+        let mut traits = 0;
+        if effort {
+            traits |= Self::EFFORT_UPDATE;
+        }
+        if message.has_companions(has_result_companions) {
+            traits |= Self::COMPANIONS;
+        }
+        if message.role() == Role::System && !effort {
+            traits |= Self::CHANGES;
+        }
+        traits
+    }
+
+    fn at(&self, index: usize) -> u8 {
+        self.non_zero
+            .binary_search_by_key(&index, |&(at, _)| at)
+            .map_or(0, |pos| self.non_zero[pos].1)
+    }
+
+    fn read<'a>(&mut self, messages: impl Iterator<Item = &'a HistoryMessage> + Clone) -> usize {
+        self.stamp = None;
+        let known = self
+            .ids
+            .iter()
+            .zip(messages.clone())
+            .take_while(|(id, message)| **id as u64 == message.wire())
+            .count();
+        self.ids.truncate(known);
+        let keep = self.non_zero.partition_point(|&(at, _)| at < known);
+        self.non_zero.truncate(keep);
+        self.len = known;
+        for (offset, message) in messages.skip(known).enumerate() {
+            self.ids.push(message.wire() as usize);
+            let t = Self::of(message);
+            if t != 0 {
+                self.non_zero.push((known + offset, t));
+            }
+            self.len += 1;
+        }
+        assert_eq!(self.ids.len(), self.len, "each read message has its traits");
+        self.len
+    }
+
+    fn read_stamped(
+        &mut self,
+        messages: &[HistoryMessage],
+        stamp: Option<crate::WireStamp>,
+    ) -> usize {
+        let known = if stamp.is_some() && self.stamp == stamp && self.len <= messages.len() {
+            self.len
+        } else if self.ids.is_empty() {
+            0
+        } else {
+            self.ids
+                .iter()
+                .zip(messages)
+                .take_while(|(id, message)| **id as u64 == message.wire())
+                .count()
+        };
+        self.ids.truncate(known);
+        let keep = self.non_zero.partition_point(|&(at, _)| at < known);
+        self.non_zero.truncate(keep);
+        self.len = known;
+        for (offset, message) in messages[known..].iter().enumerate() {
+            if stamp.is_none() {
+                self.ids.push(message.wire() as usize);
+            }
+            let t = Self::of(message);
+            if t != 0 {
+                self.non_zero.push((known + offset, t));
+            }
+            self.len += 1;
+        }
+        if stamp.is_some() && !self.ids.is_empty() {
+            self.ids = Vec::new();
+        }
+        self.stamp = stamp;
+        self.len
+    }
+}
+
+#[derive(Clone, Default)]
+struct WireScratch {
+    sent: history::History,
+    source_stamp: Option<crate::WireStamp>,
+    source_len: usize,
+    effort_updates: bool,
+    floor_edited: bool,
+    floor_edit_at: Option<usize>,
+    floor_control: Option<crate::CacheControl>,
+    floor_marked: Vec<(usize, usize)>,
+    released_system: bool,
+    floor_dirty: bool,
+    any_paged: bool,
+    dirty: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct WireLineage {
+    list: u64,
+    edits: u64,
+    source_stamp: Option<crate::WireStamp>,
+    source_len: usize,
+    effort_updates: bool,
+    floor_edited: bool,
+}
+
+impl WireScratch {
+    fn from_history(sent: history::History) -> Self {
+        Self {
+            sent,
+            ..Self::default()
+        }
+    }
+
+    const fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    fn record_floor_edit(
+        &mut self,
+        control: Option<&crate::CacheControl>,
+        released_system: bool,
+        dirty: bool,
+        at: usize,
+        marked: Vec<(usize, usize)>,
+    ) {
+        self.floor_edited = true;
+        self.floor_edit_at = Some(self.floor_edit_at.map_or(at, |prev| prev.min(at)));
+        self.floor_control = control.cloned();
+        self.released_system |= released_system;
+        for slot in marked {
+            if !self.floor_marked.contains(&slot) {
+                self.floor_marked.push(slot);
+            }
+        }
+        if dirty {
+            self.floor_dirty = true;
+        }
+    }
+}
+
+impl std::ops::Deref for WireScratch {
+    type Target = [HistoryMessage];
+
+    fn deref(&self) -> &[HistoryMessage] {
+        &self.sent
+    }
+}
+
+fn wire_messages_into(
+    sent: &mut Vec<HistoryMessage>,
+    messages: &[HistoryMessage],
+    suffix: &[HistoryMessage],
+    effort_updates: bool,
+    traits: &mut WireTraits,
+) {
+    let count = traits.read(messages.iter().chain(suffix));
+    assert_eq!(
+        count,
+        messages.len() + suffix.len(),
+        "every message has its traits"
+    );
+    let mut placed = 0;
+    let mut changes_any = false;
+    let total = messages.len() + suffix.len();
+    if sent.capacity() < total {
+        sent.reserve_exact(total - sent.len());
+    }
+    for (idx, message) in messages.iter().chain(suffix).enumerate() {
+        let kind = traits.at(idx);
+        if !effort_updates && kind & WireTraits::EFFORT_UPDATE != 0 {
+            continue;
+        }
+        changes_any |= kind & WireTraits::CHANGES != 0;
+        let separated =
+            (kind & WireTraits::COMPANIONS != 0).then(|| separated_result_companions(message));
+        let message = separated.as_ref().unwrap_or(message);
+        match sent.get_mut(placed) {
+            Some(slot) => slot.clone_from(message),
+            None => sent.push(message.clone()),
+        }
+        placed += 1;
+    }
+    sent.truncate(placed);
+    assert_eq!(
+        sent.len(),
+        placed,
+        "the wire list holds each placed message"
+    );
+    if !changes_any {
+        return;
+    }
     let changes =
         |message: &HistoryMessage| message.role() == Role::System && !message.is_effort_update();
     for index in (0..sent.len().saturating_sub(1)).rev() {
@@ -3293,25 +3859,40 @@ fn wire_messages(
             at += 1;
         }
     }
-    sent
+}
+
+fn place_appended(sent: &mut history::History, message: HistoryMessage) -> usize {
+    let run = if message.role() == Role::User {
+        sent.iter()
+            .rev()
+            .take_while(|sent| sent.role() == Role::System && !sent.is_effort_update())
+            .count()
+    } else {
+        0
+    };
+    let at = sent.len() - run;
+    sent.push_before_tail(run, message);
+    at
+}
+
+fn has_result_companions(message: &Message) -> bool {
+    message.content.iter().any(|block| {
+        matches!(
+            block,
+            ContentBlock::ToolResult {
+                content: ToolResultContent::Blocks(blocks),
+                is_error,
+                ..
+            } if blocks.iter().any(|block| {
+                block["type"] == "tool_reference" || (*is_error == Some(true) && block["type"] != "text")
+            })
+        )
+    })
 }
 
 fn separated_result_companions(message: &HistoryMessage) -> HistoryMessage {
     let mut message = message.clone();
-    if message.has_companions(|message| {
-        message.content.iter().any(|block| {
-            matches!(
-                block,
-                ContentBlock::ToolResult {
-                    content: ToolResultContent::Blocks(blocks),
-                    is_error,
-                    ..
-                } if blocks.iter().any(|block| {
-                    block["type"] == "tool_reference" || (*is_error == Some(true) && block["type"] != "text")
-                })
-            )
-        })
-    }) {
+    if message.has_companions(has_result_companions) {
         separate_result_companions(std::slice::from_mut(&mut *message.make_mut()));
     }
     message
@@ -3371,7 +3952,7 @@ fn separate_result_companions(messages: &mut [Message]) {
 fn client_discovered_tools(messages: &[HistoryMessage]) -> HashSet<String> {
     let views = messages
         .iter()
-        .filter(|message| message.mentions("ToolSearch") || message.mentions("tool_reference"))
+        .filter(|message| DISCOVERY_WORDS.iter().any(|word| message.mentions(word)))
         .map(HistoryMessage::view)
         .collect::<Vec<_>>();
     let search_ids = views
@@ -3408,7 +3989,7 @@ const fn thinking_effort(thinking: Thinking) -> Option<crate::Effort> {
         Thinking::Medium => Some(crate::Effort::Medium),
         Thinking::High => Some(crate::Effort::High),
         Thinking::Xhigh => Some(crate::Effort::Xhigh),
-        Thinking::Max | Thinking::Ultra => Some(crate::Effort::Max),
+        Thinking::Max | Thinking::Ultra | Thinking::Persistent => Some(crate::Effort::Max),
     }
 }
 
@@ -3689,7 +4270,8 @@ struct State {
     code_turn_preempt: Vec<ToolCleanup>,
     code_turn_settle: Vec<ToolCleanup>,
     code_quiet: Vec<CodeQuiet>,
-    turn_hold: Vec<ToolCleanup>,
+    cells: HashSet<String>,
+    turn_hold: Vec<TurnHold>,
     round_notices: Vec<RoundNotices>,
     deadline: Option<crate::deadline::Reminders>,
     headless: bool,
@@ -3715,8 +4297,6 @@ struct State {
     stop_at_target: bool,
     tool_result_tokens: Option<std::num::NonZeroU64>,
     direct_tool_result_tokens: Option<std::num::NonZeroU64>,
-    tool_result_clearing: Option<(usize, u64)>,
-    clearing_cache_floors: bool,
     working_directory: Option<crate::environment::WorkingDirectory>,
     lifecycle_opened: Atom<Option<String>>,
     subagent_type: Option<String>,
@@ -3732,11 +4312,13 @@ struct State {
     effort: Atom<Option<crate::Effort>>,
     automatic_cache: bool,
     cache_one_hour: AtomicBool,
+    cache_one_hour_explicit: bool,
     requested: Atom<Option<Instant>>,
     requested_at: AtomicU64,
     parking: parked::Parking,
     thinking_mode: AtomicThinkingMode,
     keep_thinking: bool,
+    thinking_retention: ThinkingRetention,
     fast_mode: AtomicBool,
     message_diagnostics: bool,
     tool_input_deltas: bool,
@@ -3753,6 +4335,7 @@ struct State {
     auto_compact_window_tokens: Option<u64>,
     auto_compact_token_limit: Atom<Option<u64>>,
     images: ImageHistory,
+    blob_sizes: Atom<HashMap<String, usize>>,
     workspace: String,
     workspace_resolver: Option<WorkspaceResolver>,
     hand_environment: Option<HandEnvironmentResolver>,
@@ -3764,8 +4347,10 @@ struct State {
     system_value: std::sync::OnceLock<Option<Arc<Value>>>,
     tools: Vec<ToolDefinition>,
     dynamic_tools: Vec<DynamicToolsFactory>,
+    tools_ready: Vec<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
     tool_hooks: Vec<Arc<dyn crate::ClaudeToolHooks>>,
     server_tools: Vec<ServerToolDefinition>,
+    async_cells: Option<async_tools::Jobs>,
     handlers: HashMap<String, Handler>,
     discovered: Arc<Atom<HashSet<String>>>,
     client_tool_search: bool,
@@ -3781,11 +4366,27 @@ struct State {
     conversation: Desk<Conversation>,
     developer_notices: Atom<Vec<(String, String)>>,
     persistence_ready: Notify,
+    #[cfg(not(nanocode_gates_only))]
     paging: Slot<durable::Paging>,
+    words: Slot<history::Words>,
+    facts_held: std::sync::atomic::AtomicUsize,
+    facts_head: Slot<facts::SyncedHead>,
+    wire_sent: Slot<Vec<Arc<WireScratch>>>,
+    wire_lineage: Atom<WireLineage>,
+    wire_traits: Slot<WireTraits>,
+    wire_checks: Slot<history::WireChecks>,
+    held: Slot<durable::Cursor>,
+    held_lists: Slot<(history::History, history::History)>,
+    round_lists: Slot<history::History>,
+    cursor_lists: Slot<history::History>,
+    held_response: Slot<durable::HeldResponse>,
+    memory_budget: Option<nanocode_sync::Budget>,
 
     round_boundary: Atom<Arc<Snapshot>>,
+    boundary_spare: Slot<Vec<Arc<Snapshot>>>,
 
-    side_view: Atom<Option<Arc<[HistoryMessage]>>>,
+    side_view: Atom<Option<Arc<history::History>>>,
+    side_spares: Slot<Vec<Arc<history::History>>>,
     side_request: Atom<Option<Arc<side::SideRequest>>>,
 
     kept: Atom<Option<Arc<keep::KeptRequest>>>,
@@ -3802,6 +4403,7 @@ struct State {
     environment: Option<crate::ClaudeEnvironment>,
     fixed_date: bool,
     kept_context: Option<durable::SystemContext>,
+    folded_system: Option<Arc<Value>>,
     kept_prefix: Atom<Option<Arc<crate::durability::Prefix>>>,
     sent_prefix: Atom<SentPrefix>,
     offered: std::sync::OnceLock<std::collections::BTreeMap<String, Value>>,
@@ -3809,7 +4411,7 @@ struct State {
     boundary_stale: AtomicBool,
     summary_refused: AtomicBool,
     policy: Option<Arc<dyn ClaudeExecutionPolicy>>,
-    session: crate::session::Session,
+    session: std::sync::OnceLock<crate::session::Session>,
     idle: Notify,
 
     attempts: std::sync::atomic::AtomicUsize,
@@ -3825,7 +4427,7 @@ struct State {
     life: AgentLife,
 
     accepted_turns: AtomicU64,
-    steering: Owner<HashMap<BackendTurnKey, TurnSteering>>,
+    steering: std::sync::OnceLock<Owner<HashMap<BackendTurnKey, TurnSteering>>>,
 
     live_nested_starts: Atom<LiveNestedStarts>,
 
@@ -4034,6 +4636,20 @@ impl Drop for AttemptGuard {
     }
 }
 impl State {
+    const WIRE_LISTS_KEPT: usize = 2;
+
+    fn session(&self) -> &crate::session::Session {
+        self.session.get_or_init(|| {
+            crate::session::Session::spawn().expect("a session lane starts on a Tokio runtime")
+        })
+    }
+
+    fn steering(&self) -> &Owner<HashMap<BackendTurnKey, TurnSteering>> {
+        self.steering.get_or_init(|| {
+            Owner::spawn(HashMap::new()).expect("a steering lane starts on a Tokio runtime")
+        })
+    }
+
     fn local_blocker(&self, order: u64) -> bool {
         !self.life.stopped()
             && (self.attempts.load(Ordering::SeqCst) > 0
@@ -4053,7 +4669,7 @@ async fn fail_begun(
         let _ = policy.release(id).await;
         return;
     }
-    let checkpoint = match state.conversation.lend().await {
+    let checkpoint = match state.lend_conversation().await {
         Ok(mut conversation) => state
             .snapshot(&mut conversation)
             .await
@@ -4086,6 +4702,14 @@ async fn start_turn(
     cancellation: Arc<Cancellation>,
 ) -> AdmittedTurn {
     let state = state.clone();
+    if let Some(begun) = &request.begun
+        && let Err(error) = begun().await
+    {
+        return AdmittedTurn {
+            request_id: request.request_id,
+            result: TurnSettled::Ready(Err(error)),
+        };
+    }
 
     let turn_id = request
         .events
@@ -4135,7 +4759,7 @@ async fn start_turn(
         events: request.events.clone(),
     };
     if let Err(error) = state
-        .steering
+        .steering()
         .call(move |turns| {
             turns.insert(key, steering);
         })
@@ -4169,7 +4793,7 @@ async fn start_turn(
                 cancel.cancel();
             }
             let model_call_index = running
-                .steering
+                .steering()
                 .call(move |turns| turns.get(&key).map_or(0, |turn| turn.model_call_index))
                 .await
                 .unwrap_or(0);
@@ -4185,7 +4809,7 @@ async fn start_turn(
         }
         drop(
             running
-                .steering
+                .steering()
                 .call(move |turns| {
                     turns.remove(&key);
                 })
@@ -4274,7 +4898,7 @@ async fn defer_turn(
                     order,
                     cancellation: Arc::clone(&cancellation),
                 };
-                state.session.admit(move || {
+                state.session().admit(move || {
                     Box::pin(async move {
                         if claimed.swap(true, Ordering::SeqCst) {
                             return None;
@@ -4462,13 +5086,36 @@ fn unsupported(message: &str) -> NanocodeError {
     NanocodeError::InvalidRequest(message.into())
 }
 fn request_too_large(error: &NanocodeError) -> bool {
-    matches!(error, NanocodeError::Response(_)) && error.to_string().contains("request_too_large")
+    if !matches!(error, NanocodeError::Response(_)) {
+        return false;
+    }
+    let text = error.to_string();
+    text.contains("request_too_large") || text.contains("context_length_exceeded")
 }
 fn unsigned_thinking(error: &NanocodeError) -> bool {
-    matches!(error, NanocodeError::Response(_))
-        && error
-            .to_string()
-            .contains("Invalid `signature` in `thinking` block")
+    if !matches!(error, NanocodeError::Response(_)) {
+        return false;
+    }
+    let text = error.to_string();
+    text.contains("Invalid `signature` in `thinking` block")
+        || text.contains("Items are not persisted when store is set to false")
+        || (text.contains("encrypted_content") && text.contains("reasoning"))
+}
+fn refused_thinking_binding(error: &NanocodeError) -> bool {
+    if !matches!(error, NanocodeError::Response(_)) {
+        return false;
+    }
+    let text = error.to_string();
+    text.contains("thinking-binding-controls-2026-08-01")
+        || (text.contains("block_binding")
+            && (text.contains("Extra inputs are not permitted")
+                || text.contains("invalid_request_error")))
+}
+fn strip_thinking_binding(thinking: &mut Option<Value>) -> bool {
+    thinking
+        .as_mut()
+        .and_then(Value::as_object_mut)
+        .is_some_and(|map| map.remove("block_binding").is_some())
 }
 pub(crate) fn provider_error(error: impl std::fmt::Display) -> NanocodeError {
     unsupported(&format!("Claude Messages: {error}"))
@@ -4597,7 +5244,7 @@ impl State {
 
     fn publish_boundary(&self, snapshot: Snapshot) -> Arc<Snapshot> {
         let snapshot = Arc::new(snapshot);
-        self.round_boundary.set(Arc::clone(&snapshot));
+        let _ = self.round_boundary.set(Arc::clone(&snapshot));
         self.boundary_stale.store(false, Ordering::SeqCst);
         snapshot
     }
@@ -4629,6 +5276,7 @@ impl State {
             if self.life.stopped() {
                 return Err(NanocodeError::AgentStopped);
             }
+            self.restore_deferred(&mut conversation).await?;
             return self.snapshot(&mut conversation).await;
         }
         if self.boundary_stale.load(Ordering::SeqCst) {
@@ -4643,6 +5291,12 @@ impl State {
         }
 
         snapshot.developer_notices = Vec::clone(&self.developer_notices.get());
+        #[cfg(not(nanocode_gates_only))]
+        if let Some(deferred) = snapshot.conversation.deferred {
+            let (conversation, stopped) = self.restored_conversation(deferred).await?;
+            snapshot.conversation = conversation;
+            snapshot.developer_notices.extend(stopped);
+        }
         snapshot.conversation.pending_continuation = false;
         snapshot.conversation.previous_message_id = None;
         snapshot.conversation.container = None;
@@ -4781,9 +5435,14 @@ impl From<NanocodeError> for ResponseFailure {
 struct ResponseOutcome {
     hedge: HedgeOutcome,
     message: crate::MessageResponse,
+    record: Option<crate::durability_rt::EncodedPayload>,
     upgrade: Option<durable::CodeOnlyUpgrade>,
 
     replayed: bool,
+    duration_ns: Option<u64>,
+    attempt: Option<u32>,
+    time_to_first_event_ns: Option<u64>,
+    time_to_first_output_ns: Option<u64>,
 }
 struct ResponseContext<'a> {
     origin: Option<Arc<str>>,
@@ -4797,12 +5456,13 @@ struct ResponseContext<'a> {
     journal: Option<&'a mut Journal>,
     threaded: bool,
     preempt: Option<&'a mut watch::Receiver<u64>>,
+    stamp: Option<crate::WireStamp>,
 }
 const DEVELOPER_NOTICE_OPEN: &str = "<system-reminder>\n";
-const ATTRIBUTION: &str = "<system-reminder>\nAttribution for git commits and pull requests you create from here on (this replaces Claude Code's own earlier attribution guidance, such as a previous copy of this reminder; the user's own instructions about these lines, such as a CLAUDE.md or memory rule, take precedence over this reminder, but do not add attribution lines this reminder leaves out):\n- End git commit messages with:\nCo-Authored-By: Claude Code <noreply@anthropic.com>\n- End pull request descriptions with:\n\u{1f916} Generated with [Claude Code](https://claude.com/claude-code)\n</system-reminder>\n";
 const REFUSAL_RECOVERY: &str = "Your response above was stopped by a safety classifier \u{2014} this is not a tool or API error. The rest of it was withheld, and tool calls in it that had not finished did not run. Do not produce that content again, even reworded.";
 const REFUSAL_CONTINUATION: &str = "Your previous response was also stopped by a safety classifier. Continue the task: do the parts of it that you can do, take a different approach where one exists, and state plainly any part that you will not do.";
 const OUTPUT_LIMIT_CONTINUATION: &str = "Output token limit hit. Resume directly \u{2014} no apology, no recap of what you were doing. Pick up mid-thought if that is where the cut happened. Break remaining work into smaller pieces.";
+const THINKING_ONLY_OUTPUT_LIMIT_CONTINUATION: &str = "Output token limit hit while you were still reasoning, before this response produced any text or tool call. That reasoning was not kept and is not part of this conversation, so there is nothing to resume. Continue from the conversation above: reason much more briefly and produce your answer or next tool call well within the output limit.";
 const TOKEN_BUDGET: u64 = crate::environment::TOKEN_BUDGET;
 const NO_VISIBLE_OUTPUT: &str = "[Your previous response had no visible output. Please continue and produce a user-visible response.]";
 const DEVELOPER_NOTICE_CLOSE: &str = "\n</system-reminder>";
@@ -4823,11 +5483,31 @@ fn is_output_limit_continuation(message: &Message) -> bool {
     message.role == Role::User
         && !message.content.is_empty()
         && message.content.iter().all(|block| {
-            matches!(block, ContentBlock::Text { text, .. } if text == OUTPUT_LIMIT_CONTINUATION)
+            matches!(
+                block,
+                ContentBlock::Text { text, .. }
+                    if text == OUTPUT_LIMIT_CONTINUATION
+                        || text == THINKING_ONLY_OUTPUT_LIMIT_CONTINUATION
+            )
         })
 }
 
-fn drop_cut_thinking(pending: &mut Vec<HistoryMessage>) {
+fn push_user_continuation(pending: &mut history::History, text: &str) {
+    match pending
+        .iter()
+        .rposition(|message| message.role() != Role::System)
+    {
+        Some(at) if pending[at].role() == Role::User => {
+            pending[at]
+                .make_mut()
+                .content
+                .push(ContentBlock::text(text));
+        }
+        _ => pending.push(Message::text(Role::User, text).into()),
+    }
+}
+
+fn drop_cut_thinking(pending: &mut history::History) {
     let mut end = pending.len();
     while end >= 2
         && pending[end - 2].role() == Role::Assistant
@@ -4840,13 +5520,13 @@ fn drop_cut_thinking(pending: &mut Vec<HistoryMessage>) {
                 .content
                 .retain(|block| !is_thinking(block));
             if pending[cut].view().content.is_empty() {
-                pending.remove(cut);
+                pending.vec_mut().remove(cut);
                 if let Some(previous) = pending[..cut]
                     .iter()
                     .rposition(|message| message.role() != Role::System)
                     .filter(|previous| pending[*previous].role() == Role::User)
                 {
-                    let continuation = pending.remove(cut);
+                    let continuation = pending.vec_mut().remove(cut);
                     pending[previous]
                         .make_mut()
                         .content
@@ -4865,8 +5545,13 @@ const fn tool_change(block: &ContentBlock) -> bool {
     )
 }
 
-fn strip_tool_changes(messages: &mut Vec<HistoryMessage>) {
-    messages.retain_mut(|message| {
+fn strip_tool_changes(messages: &mut history::History) {
+    if !messages.iter().any(|message| {
+        message.role() == Role::System && message.view().content.iter().any(tool_change)
+    }) {
+        return;
+    }
+    messages.vec_mut().retain_mut(|message| {
         if message.role() == Role::System && message.view().content.iter().any(tool_change) {
             message
                 .make_mut()
@@ -4889,6 +5574,158 @@ fn offered_tools(tools: &[ClaudeToolSpec]) -> std::collections::BTreeMap<String,
             Some((name, tool))
         })
         .collect()
+}
+
+pub(super) fn canonicalize_tool_schema(definition: &mut ToolDefinition) {
+    if crate::sim::mutated(crate::sim::Mutation::ToolSchemaKeysUncanonicalized) {
+        return;
+    }
+    let mut sorted = definition.input_schema.as_value().clone();
+    sorted.sort_all_objects();
+    definition.input_schema = sorted.into();
+}
+
+fn offered_tool_value(definition: &ToolDefinition) -> Value {
+    let mut value =
+        serde_json::to_value(ClaudeToolSpec::Client(definition.clone())).unwrap_or(Value::Null);
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove("cache_control");
+    }
+    value
+}
+
+fn effective_offered_tools(
+    template_tools: &[ClaudeToolSpec],
+    messages: &[HistoryMessage],
+) -> std::collections::BTreeMap<String, Value> {
+    let mut offered = offered_tools(template_tools);
+    for message in messages {
+        if message.role() != Role::System {
+            continue;
+        }
+        for block in &message.view().content {
+            match block {
+                ContentBlock::ToolAddition { tool, .. } => {
+                    if let Some(definition) = tool.get("definition")
+                        && let Some(name) = definition.get("name").and_then(Value::as_str)
+                    {
+                        offered.insert(name.to_owned(), definition.clone());
+                    }
+                }
+                ContentBlock::ToolRemoval { tool, .. } => {
+                    if let Some(name) = tool.get("name").and_then(Value::as_str) {
+                        offered.remove(name);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    offered
+}
+
+fn is_iso_date(date: &str) -> bool {
+    date.len() == 10
+        && date.as_bytes()[4] == b'-'
+        && date.as_bytes()[7] == b'-'
+        && date
+            .bytes()
+            .enumerate()
+            .all(|(i, byte)| i == 4 || i == 7 || byte.is_ascii_digit())
+}
+
+fn strip_cache_control(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.iter().map(strip_cache_control).collect()),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (key, val) in map {
+                if key != "cache_control" {
+                    out.insert(key.clone(), strip_cache_control(val));
+                }
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn value_has_cache_control(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(value_has_cache_control),
+        Value::Object(map) => {
+            map.contains_key("cache_control") || map.values().any(value_has_cache_control)
+        }
+        _ => false,
+    }
+}
+
+fn extract_folded_system_context(system: &Value) -> (Option<String>, Option<String>) {
+    match system {
+        Value::String(text) => {
+            let Some(tail) = text.split(crate::environment::DATE).nth(1) else {
+                return (None, None);
+            };
+            let date = tail
+                .lines()
+                .next()
+                .filter(|date| is_iso_date(date))
+                .map(str::to_owned);
+            let instructions = tail
+                .split_once(
+                    "
+
+",
+                )
+                .map(|(_, rest)| rest.trim())
+                .filter(|rest| !rest.is_empty())
+                .map(str::to_owned);
+            (date, instructions)
+        }
+        Value::Array(blocks) => {
+            let mut date = None;
+            let mut env_index = None;
+            for (index, block) in blocks.iter().enumerate() {
+                if let Some(text) = block.get("text").and_then(Value::as_str)
+                    && let Some(tail) = text.split(crate::environment::DATE).nth(1)
+                {
+                    let candidate = tail.lines().next().filter(|d| is_iso_date(d));
+                    if let Some(found) = candidate {
+                        date = Some(found.to_owned());
+                        env_index = Some(index);
+                        break;
+                    }
+                }
+            }
+            let instructions = env_index.and_then(|index| {
+                blocks
+                    .get(index + 1)
+                    .and_then(|block| block.get("text"))
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                    .map(str::to_owned)
+            });
+            (date, instructions)
+        }
+        _ => (None, None),
+    }
+}
+
+fn extract_upstream_date(messages: &[HistoryMessage]) -> Option<String> {
+    const MARKER: &str = "Today's date is ";
+    messages.iter().find_map(|message| {
+        if !message.mentions(MARKER) {
+            return None;
+        }
+        message.view().content.iter().find_map(|block| match block {
+            ContentBlock::Text { text, .. } => {
+                let tail = text.split(MARKER).nth(1)?;
+                let date = tail.get(..10)?;
+                is_iso_date(date).then(|| date.to_owned())
+            }
+            _ => None,
+        })
+    })
 }
 
 fn refused_tool_changes(error: &NanocodeError) -> bool {
@@ -4976,6 +5813,87 @@ impl State {
         )
     }
 
+    fn child_record(
+        &self,
+        child_id: &str,
+        lineage: &Lineage,
+    ) -> Option<crate::durability_rt::SessionRecord> {
+        if crate::sim::mutated(crate::sim::Mutation::FactsChildUnrecorded) {
+            return None;
+        }
+        let workspace = self.workspace();
+        Some(
+            crate::durability_rt::SessionRecord::root(
+                child_id,
+                claude_selection(&self.model()),
+                (!workspace.is_empty()).then(|| std::path::PathBuf::from(workspace)),
+            )
+            .with_lineage(lineage.clone()),
+        )
+    }
+
+    async fn facts_child(
+        &self,
+        recipe: ClaudeBuilder,
+        child_id: &str,
+        lineage: &Lineage,
+    ) -> Result<std::result::Result<ClaudeBuilder, ClaudeBuilder>> {
+        let Some(store) = self
+            .policy
+            .as_ref()
+            .and_then(|parent| parent.facts_store())
+            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::FactsChildInMemory))
+        else {
+            return Ok(Err(recipe));
+        };
+        let session = crate::durability_rt::DurableSession::open_shared_described(
+            store,
+            child_id.to_owned(),
+            None,
+            self.child_record(child_id, lineage),
+        )
+        .await
+        .map_err(crate::durability_rt::agent_error)?;
+        crate::durability_rt::DurableAgentExt::durability(recipe, session)
+            .await
+            .map(Ok)
+    }
+
+    async fn facts_fork(
+        &self,
+        recipe: ClaudeBuilder,
+        child_id: &str,
+        lineage: &Lineage,
+    ) -> Result<std::result::Result<ClaudeBuilder, ClaudeBuilder>> {
+        let Some(store) = self.policy.as_ref().and_then(|parent| parent.facts_store()) else {
+            return Ok(Err(recipe));
+        };
+        if crate::sim::mutated(crate::sim::Mutation::FactsForkInMemory) {
+            return Ok(Ok(recipe));
+        }
+        let session = crate::durability_rt::DurableSession::open_shared_described(
+            store,
+            child_id.to_owned(),
+            None,
+            self.child_record(child_id, lineage),
+        )
+        .await
+        .map_err(crate::durability_rt::agent_error)?;
+        let recipe = crate::durability_rt::DurableAgentExt::durability(recipe, session).await?;
+        if recipe.restored.is_some()
+            && !crate::sim::mutated(crate::sim::Mutation::FactsForkOverHistory)
+        {
+            return Err(NanocodeError::InvalidCheckpoint(
+                "a fork opened on a session that already holds history".into(),
+            ));
+        }
+        assert!(
+            recipe.policy.is_some(),
+            "a facts-only fork keeps its own policy"
+        );
+        Ok(Ok(recipe))
+    }
+
     fn durable_child(
         &self,
         recipe: &mut ClaudeBuilder,
@@ -5026,6 +5944,21 @@ impl State {
             .as_ref()
             .and_then(|resolve| resolve(&self.session_id))
     }
+    pub(super) fn explicit_git_status(&self) -> Option<String> {
+        self.hand()
+            .and_then(|hand| hand.git_status_block())
+            .or_else(|| {
+                self.environment
+                    .as_ref()
+                    .and_then(crate::ClaudeEnvironment::git_status_block)
+            })
+    }
+    pub(super) async fn git_status(&self) -> Option<String> {
+        if let Some(status) = self.explicit_git_status() {
+            return Some(status);
+        }
+        crate::environment::git_status(self.workspace()).await
+    }
     fn resolve_context(&self) -> SystemText {
         let (environment, instructions) = match (&self.given_context, &self.environment) {
             (Some(context), _) => context.clone(),
@@ -5058,7 +5991,7 @@ impl State {
         let Some(kept) = self.kept_context.as_ref().filter(|kept| {
             self.kept_prefix.read(Option::is_some) || self.cache_holds(kept.requested)
         }) else {
-            return current;
+            return self.folded_date(current);
         };
         let instructions = if current.key == kept.instructions {
             current.instructions.clone()
@@ -5084,14 +6017,70 @@ impl State {
             fresh_key: current.fresh_key,
         }
     }
+    fn folded_date(&self, current: SystemText) -> SystemText {
+        let Some(sent) = self.folded_system.as_deref().filter(|_| {
+            self.kept_context.is_none()
+                && !self.fixed_date
+                && !crate::sim::mutated(crate::sim::Mutation::FoldedDateRefreshed)
+        }) else {
+            return current;
+        };
+        let texts = match sent {
+            Value::String(text) => vec![text.as_str()],
+            Value::Array(blocks) => blocks
+                .iter()
+                .filter_map(|block| block["text"].as_str())
+                .collect(),
+            _ => Vec::new(),
+        };
+        let kept = texts
+            .iter()
+            .flat_map(|text| {
+                text.match_indices(crate::environment::DATE)
+                    .map(|(at, date)| {
+                        let rest = &text[at + date.len()..];
+                        &rest[..rest.find('\n').unwrap_or(rest.len())]
+                    })
+            })
+            .filter(|date| !date.is_empty() && *date != current.date)
+            .find(|date| {
+                let environment = crate::environment::dated(&current.environment, date);
+                self.build_system_from(&environment, current.instructions.as_deref())
+                    .is_some_and(|system| {
+                        if crate::sim::mutated(crate::sim::Mutation::FoldedDateStrictTtlMatch) {
+                            system == *sent
+                        } else {
+                            strip_cache_control(&system) == strip_cache_control(sent)
+                        }
+                    })
+            });
+        let Some(date) = kept.map(str::to_owned) else {
+            return current;
+        };
+        SystemText {
+            environment: crate::environment::dated(&current.environment, &date),
+            date,
+            ..current
+        }
+    }
     fn context_notices(&self, conversation: &Conversation) -> Vec<String> {
         let context = self.context.get_or_init(|| self.resolve_context());
+        let noticed = self.mentions_any(&conversation.messages, &[DEVELOPER_NOTICE_OPEN]);
+        let delivered = |prefix: &str| {
+            noticed
+                .then(|| delivered_notice(conversation, prefix))
+                .flatten()
+        };
         let mut notices = Vec::new();
-        let shown = context.date.as_str();
+        let upstream_date = self
+            .upstream_context
+            .then(|| extract_upstream_date(&conversation.messages))
+            .flatten();
+        let shown = upstream_date.as_deref().unwrap_or(context.date.as_str());
         if !self.fixed_date && !shown.is_empty() {
             let today = crate::environment::current_date();
-            let delivered = delivered_notice(conversation, DATE_CHANGED);
-            let told = delivered
+            let sent = delivered(DATE_CHANGED);
+            let told = sent
                 .as_deref()
                 .and_then(|rest| rest.strip_suffix(DATE_CHANGED_END))
                 .unwrap_or(shown);
@@ -5114,7 +6103,7 @@ impl State {
                     .filter(|text| !sent.iter().any(|sent| sent["text"].as_str() == Some(*text))),
             );
         }
-        let told = delivered_notice(conversation, INSTRUCTIONS_CHANGED);
+        let told = delivered(INSTRUCTIONS_CHANGED);
         if told.is_some() && sections.is_empty() {
             sections.push(context.fresh.as_deref().unwrap_or_default());
         }
@@ -5160,7 +6149,7 @@ impl State {
             requested,
             build: crate::environment::build(),
             template: None,
-            prefix: crate::environment::build().map(|_| self.sent_prefix()),
+            prefix: Some(self.sent_prefix()),
         })
     }
     fn sent_prefix(&self) -> Arc<crate::durability::Prefix> {
@@ -5279,6 +6268,9 @@ impl State {
     }
     fn build_system(&self) -> Option<Value> {
         let (environment, instructions) = self.system_context();
+        self.build_system_from(environment, instructions)
+    }
+    fn build_system_from(&self, environment: &str, instructions: Option<&str>) -> Option<Value> {
         if let Some(blocks) = &self.system_blocks
             && self.system_resolver.is_none()
         {
@@ -5305,8 +6297,38 @@ impl State {
         }))
     }
 
-    async fn publish_round_boundary(&self, conversation: &Conversation) -> Option<Arc<Snapshot>> {
-        match self.snapshot(conversation).await {
+    async fn boundary_snapshot(
+        &self,
+        conversation: &mut Conversation,
+        messages: Option<&history::History>,
+    ) -> Result<Snapshot> {
+        let mut spares = self.boundary_spare.take().unwrap_or_default();
+        let spare = spares.pop();
+        if !spares.is_empty() {
+            self.boundary_spare.put(spares);
+        }
+        let mut recycled = spare
+            .and_then(|spare| Arc::try_unwrap(spare).ok())
+            .map(|spare| spare.conversation.messages)
+            .unwrap_or_default();
+        let committed = std::mem::take(&mut conversation.messages);
+        let snapshot = self.snapshot(conversation).await;
+        conversation.messages = committed;
+        let mut snapshot = snapshot?;
+        assert!(
+            snapshot.conversation.messages.is_empty(),
+            "a boundary snapshot copies its messages once"
+        );
+        recycled.refill(messages.unwrap_or(&conversation.messages));
+        snapshot.conversation.messages = recycled;
+        Ok(snapshot)
+    }
+
+    async fn publish_round_boundary(
+        &self,
+        conversation: &mut Conversation,
+    ) -> Option<Arc<Snapshot>> {
+        match self.boundary_snapshot(conversation, None).await {
             Ok(boundary) => Some(self.publish_boundary(boundary)),
             Err(_) => {
                 self.boundary_stale.store(true, Ordering::SeqCst);
@@ -5354,11 +6376,45 @@ impl State {
             },
         );
     }
+    /// Publishes payload, whose JSON holds event::SPLICED once in place of a value whose bytes
+    /// shared holds, as a payload sharing shared's text rather than copying it. It publishes
+    /// nothing and returns false when the encoding holds no placeholder or does not splice.
+    fn emit_shared<T: Serialize>(
+        &self,
+        events: &AgentEventPublisher,
+        kind: AgentEventKind,
+        payload: T,
+        shared: &nanocode_sync::SharedStr,
+    ) -> bool {
+        let Ok(json) = nanocode_agent_core::events::exact_json(&event::InTurn {
+            payload,
+            turn_id: events.turn_id().unwrap_or(events.request_id()),
+        }) else {
+            return false;
+        };
+        let placeholder = event::spliced_placeholder();
+        let Some(at) = json.find(placeholder) else {
+            return false;
+        };
+        let tail: Box<str> = json[at + placeholder.len()..].into();
+        let mut head = json;
+        head.truncate(at);
+        let Ok(payload) = nanocode_agent_core::events::EventPayload::spliced(
+            head.into_boxed_str(),
+            shared.owner().clone(),
+            shared.range(),
+            tail,
+        ) else {
+            return false;
+        };
+        let _ = events.publish_next(kind, payload);
+        true
+    }
     fn publish<T: Serialize>(events: &AgentEventPublisher, kind: AgentEventKind, payload: &T) {
-        let Ok(payload) = serde_json::value::to_raw_value(payload) else {
+        let Ok(payload) = nanocode_agent_core::events::EventPayload::encode(payload) else {
             return;
         };
-        let _ = events.publish_next(kind, Arc::from(payload));
+        let _ = events.publish_next(kind, payload);
     }
     fn model(&self) -> String {
         self.model.clone()
@@ -5467,6 +6523,7 @@ impl State {
             },
         });
         let outlived = self.automatic_cache
+            && !self.cache_one_hour_explicit
             && self.cache_ttl().is_none()
             && self
                 .client
@@ -5504,8 +6561,11 @@ impl State {
     }
 
     fn speed(&self) -> Option<crate::Speed> {
-        let supported = self
-            .model()
+        self.speed_for(&self.model())
+    }
+
+    fn speed_for(&self, model: &str) -> Option<crate::Speed> {
+        let supported = model
             .parse::<nanocode_agent_core::ClaudeModel>()
             .is_ok_and(|model| ModelSelection::Claude(model).supports_fast_mode());
         (supported && self.fast_mode.load(Ordering::SeqCst)).then_some(crate::Speed::Fast)
@@ -5524,7 +6584,25 @@ impl State {
         })
     }
 
-    async fn compact_in_turn(
+    #[inline(never)]
+    fn compact_in_turn<'a>(
+        &'a self,
+        events: &'a AgentEventPublisher,
+        after_model_call_index: u32,
+        compaction: (&'a mut Conversation, &'a Cancellation, CompactionMode),
+        cursor: &'a Cursor,
+        step: &'a str,
+    ) -> AgentFuture<'a, Result<Usage>> {
+        Box::pin(self.compact_in_turn_inner(
+            events,
+            after_model_call_index,
+            compaction,
+            cursor,
+            step,
+        ))
+    }
+
+    async fn compact_in_turn_inner(
         &self,
         events: &AgentEventPublisher,
         after_model_call_index: u32,
@@ -5582,9 +6660,15 @@ impl State {
         (reasoning_mode, effort)
     }
     fn run_labels(&self) -> (&'static str, String) {
-        let reasoning_mode = if matches!(
+        let reasoning_mode = if self.thinking_mode.get().disabled() {
+            "disabled"
+        } else if matches!(
             self.model().as_str(),
-            "claude-opus-5-5"
+            "claude-opus-4-6"
+                | "claude-sonnet-4-6"
+                | "claude-opus-5-5"
+                | "claude-sonnet-5-5"
+                | "claude-haiku-5-5"
                 | "claude-fable-5-5"
                 | "claude-fable-5-2"
                 | "claude-mythos-5-2"
@@ -5666,7 +6750,9 @@ impl State {
                     .ok()
                     .and_then(|model| model.as_claude()),
                 Some(
-                    nanocode_agent_core::ClaudeModel::Opus55
+                    nanocode_agent_core::ClaudeModel::Opus46
+                        | nanocode_agent_core::ClaudeModel::Sonnet46
+                        | nanocode_agent_core::ClaudeModel::Opus55
                         | nanocode_agent_core::ClaudeModel::Sonnet55
                         | nanocode_agent_core::ClaudeModel::Haiku55
                         | nanocode_agent_core::ClaudeModel::Fable55
@@ -5677,34 +6763,188 @@ impl State {
                 )
             ))
         .then(|| {
+            let display = if self.headless {
+                "omitted"
+            } else {
+                "summarized"
+            };
             json!({
                 "type":"adaptive",
-                "display":"summarized",
+                "display":display,
                 "block_binding":{"prefix_mismatch_behavior":"drop_block"},
             })
         })
     }
     fn effort_updates_active(&self) -> bool {
+        self.effort_updates_for(&self.model())
+    }
+
+    fn effort_updates_for(&self, model: &str) -> bool {
         !self.client.uses_subscription()
             && !self.thinking_mode.get().disabled()
-            && self
-                .model()
+            && model
                 .parse::<nanocode_agent_core::ClaudeModel>()
                 .is_ok_and(nanocode_agent_core::ClaudeModel::supports_effort_updates)
+    }
+
+    pub(super) fn retarget_template_model(&self, template: &mut MessagesRequest, model: &str) {
+        model.clone_into(&mut template.model);
+        template.effort_updates = self.effort_updates_for(model);
+        template.speed = self.speed_for(model);
+        if self.max_tokens.is_none()
+            && let Some(cap) = model_max_tokens(model)
+        {
+            template.max_tokens = cap;
+        }
     }
     async fn wire_cleared(
         &self,
         messages: &[HistoryMessage],
+        source_stamp: Option<crate::WireStamp>,
         suffix: &[HistoryMessage],
         effort_updates: bool,
-    ) -> Result<(Vec<HistoryMessage>, [Option<usize>; 2])> {
-        let (mut sent, floors) = self.cleared(wire_messages(messages, suffix, effort_updates));
+        cache_control: Option<&crate::CacheControl>,
+    ) -> Result<WireScratch> {
+        let policy = self.render_policy();
+        let lineage = *self.wire_lineage.get();
+        let current_stamp = crate::WireStamp::new(lineage.list, lineage.edits);
+        let mut scratch = self.wire_scratch(current_stamp);
+        let prev_floor_edit = scratch.floor_edit_at;
+        let prev_sent_len_before = scratch.sent.len();
+        if scratch.floor_dirty {
+            crate::sim::wire_rebuilt();
+        }
+        let prev_stamp_matched =
+            !scratch.dirty && !scratch.floor_dirty && scratch.sent.wire_stamp() == current_stamp;
+        let prev_floor_shareable =
+            !scratch.dirty && scratch.floor_dirty && scratch.sent.wire_stamp() == current_stamp;
+        let incremental = !scratch.dirty
+            && !scratch.floor_dirty
+            && scratch.sent.wire_stamp() == current_stamp
+            && source_stamp.is_some()
+            && scratch.source_stamp == source_stamp
+            && scratch.source_len <= messages.len()
+            && suffix.is_empty()
+            && scratch.effort_updates == effort_updates
+            && policy.thinking != ThinkingRetention::Turn
+            && !(policy.omit_custom_model_thinking
+                && policy
+                    .model
+                    .parse::<nanocode_agent_core::ClaudeModel>()
+                    .is_err()
+                && !crate::openai_responses::is_openai_model(&policy.model))
+            && (!scratch.floor_edited || scratch.floor_control.as_ref() == cache_control);
+        let prepared_stamp = crate::WireStamp::new(lineage.list, lineage.edits);
+        if incremental {
+            let prev_sent_len = scratch.sent.len();
+            let prev_source_len = scratch.source_len;
+            let mut traits = self.wire_traits.take().unwrap_or_default();
+            let _ = traits.read_stamped(messages, source_stamp);
+            let mut first_placed = prev_sent_len;
+            scratch.sent.begin_edit_batch();
+            for (offset, message) in messages[prev_source_len..].iter().enumerate() {
+                let kind = traits.at(prev_source_len + offset);
+                if !effort_updates && kind & WireTraits::EFFORT_UPDATE != 0 {
+                    continue;
+                }
+                let separated = (kind & WireTraits::COMPANIONS != 0)
+                    .then(|| separated_result_companions(message));
+                let placed = separated.as_ref().unwrap_or(message);
+                scratch.any_paged |= placed.paged_original().is_some();
+                first_placed = first_placed.min(place_appended(&mut scratch.sent, placed.clone()));
+            }
+            self.wire_traits.put(traits);
+            if crate::sim::request_bodies_verified() {
+                let rebuilt = wire_messages(messages, suffix, effort_updates);
+                if !rebuilt
+                    .iter()
+                    .map(HistoryMessage::role)
+                    .eq(scratch.sent.iter().map(HistoryMessage::role))
+                {
+                    return Err(NanocodeError::InvalidRequest(
+                        "an appended wire list orders its messages unlike the rebuilt one".into(),
+                    ));
+                }
+            }
+            {
+                scratch.sent = policy.prepared(scratch.sent);
+                if scratch.any_paged {
+                    #[cfg(not(nanocode_gates_only))]
+                    let uncleared = scratch
+                        .sent
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, message)| message.reaches_wire_uncleared())
+                        .map(|(at, _)| at)
+                        .collect::<Vec<_>>();
+                    #[cfg(not(nanocode_gates_only))]
+                    if !uncleared.is_empty() {
+                        let policy = self.policy.as_deref().ok_or_else(|| {
+                            NanocodeError::InvalidRequest(
+                                "a paged message needs its session's execution policy".into(),
+                            )
+                        })?;
+                        let paged = uncleared
+                            .iter()
+                            .map(|&at| &scratch.sent[at])
+                            .collect::<Vec<_>>();
+                        let loaded = durable::load_paged(policy, &paged).await?;
+                        for (at, message) in uncleared.into_iter().zip(loaded) {
+                            scratch.sent.replace_at(at, message);
+                        }
+                        scratch.dirty = true;
+                    }
+                    for message in &scratch.sent {
+                        message.mark_wire_cleared();
+                    }
+                } else {
+                    for message in &scratch.sent[first_placed..] {
+                        message.mark_wire_cleared();
+                    }
+                }
+                scratch.source_len = messages.len();
+                self.wire_lineage.set(WireLineage {
+                    list: lineage.list,
+                    edits: scratch.sent.wire_stamp().edits,
+                    source_stamp,
+                    source_len: messages.len(),
+                    effort_updates,
+                    floor_edited: scratch.floor_edited,
+                });
+                return Ok(scratch);
+            }
+        }
+        let mut sent = scratch.sent.into_vec();
+        let mut traits = self.wire_traits.take().unwrap_or_default();
+        wire_messages_into(&mut sent, messages, suffix, effort_updates, &mut traits);
+        self.wire_traits.put(traits);
+        let changes_any = sent
+            .iter()
+            .any(|message| message.role() == Role::System && !message.is_effort_update());
+        let any_paged = sent
+            .iter()
+            .any(|message| message.paged_original().is_some());
+        let mut sent_history = history::History::from(sent);
+        if prev_stamp_matched
+            && !any_paged
+            && source_stamp == lineage.source_stamp
+            && messages.len() >= lineage.source_len
+            && effort_updates == lineage.effort_updates
+        {
+            sent_history.set_stamp(prepared_stamp);
+        }
+        let mut sent = policy.prepared(sent_history);
+        let mut checks = self.wire_checks.take().unwrap_or_default();
+        let known = checks.known_stamped(&sent);
         let uncleared = sent
             .iter()
             .enumerate()
+            .skip(known)
             .filter(|(_, message)| message.reaches_wire_uncleared())
             .map(|(at, _)| at)
             .collect::<Vec<_>>();
+        let clean = uncleared.first().copied().unwrap_or(sent.len());
+        #[cfg(not(nanocode_gates_only))]
         if !uncleared.is_empty() {
             let policy = self.policy.as_deref().ok_or_else(|| {
                 NanocodeError::InvalidRequest(
@@ -5714,36 +6954,154 @@ impl State {
             let paged = uncleared.iter().map(|&at| &sent[at]).collect::<Vec<_>>();
             let loaded = durable::load_paged(policy, &paged).await?;
             for (at, message) in uncleared.into_iter().zip(loaded) {
-                sent[at] = message;
+                sent.replace_at(at, message);
             }
         }
-        for message in &sent {
+        for message in &sent[known..] {
             message.mark_wire_cleared();
         }
-        Ok((sent, floors))
+        checks.checked_stamped(&sent, clean);
+        self.wire_checks.put(checks);
+        let reusable = suffix.is_empty()
+            && source_stamp.is_some()
+            && policy.thinking != ThinkingRetention::Turn
+            && !(policy.omit_custom_model_thinking
+                && policy
+                    .model
+                    .parse::<nanocode_agent_core::ClaudeModel>()
+                    .is_err()
+                && !crate::openai_responses::is_openai_model(&policy.model));
+        let extends_lineage = reusable
+            && !changes_any
+            && !any_paged
+            && !lineage.floor_edited
+            && source_stamp == lineage.source_stamp
+            && messages.len() >= lineage.source_len
+            && effort_updates == lineage.effort_updates;
+        let can_share = !extends_lineage
+            && (prev_stamp_matched || prev_floor_shareable)
+            && reusable
+            && !changes_any
+            && !any_paged
+            && source_stamp == lineage.source_stamp
+            && messages.len() >= lineage.source_len
+            && effort_updates == lineage.effort_updates;
+        let next_edits = if extends_lineage {
+            lineage.edits
+        } else if can_share {
+            sent.wire_stamp().edits.max(lineage.edits + 1)
+        } else {
+            lineage.edits + 1
+        };
+        let mut next_stamp = crate::WireStamp::new(lineage.list, next_edits);
+        if can_share {
+            let shared_floor = prev_floor_edit
+                .unwrap_or(prev_sent_len_before)
+                .min(prev_sent_len_before);
+            next_stamp.prev_edits = lineage.edits;
+            next_stamp.edit_floor = shared_floor;
+        }
+        sent.set_stamp(next_stamp);
+        self.wire_lineage.set(WireLineage {
+            list: lineage.list,
+            edits: next_edits,
+            source_stamp: reusable.then_some(source_stamp).flatten(),
+            source_len: if reusable { messages.len() } else { 0 },
+            effort_updates,
+            floor_edited: false,
+        });
+        let scratch = WireScratch {
+            sent,
+            source_stamp: reusable.then_some(source_stamp).flatten(),
+            source_len: if reusable { messages.len() } else { 0 },
+            effort_updates,
+            floor_edited: false,
+            floor_edit_at: None,
+            floor_control: None,
+            floor_marked: Vec::new(),
+            released_system: false,
+            floor_dirty: false,
+            any_paged,
+            dirty: !reusable,
+        };
+        Ok(scratch)
     }
-    fn cleared(
-        &self,
-        mut messages: Vec<HistoryMessage>,
-    ) -> (Vec<HistoryMessage>, [Option<usize>; 2]) {
-        let mut floors = [None; 2];
-        if self.message_thread.is_none() {
-            let boundaries = clearing::clear_tool_results(&mut messages, self.tool_result_clearing);
-            if self.clearing_cache_floors {
-                floors = boundaries;
+    fn wire_scratch(&self, current_stamp: crate::WireStamp) -> WireScratch {
+        let mut kept = self.wire_sent.take().unwrap_or_default();
+        let scratch = kept
+            .iter()
+            .rposition(|sent| {
+                Arc::strong_count(sent) == 1 && sent.sent.wire_stamp() == current_stamp
+            })
+            .map(|at| kept.swap_remove(at))
+            .and_then(|sent| Arc::try_unwrap(sent).ok())
+            .or_else(|| {
+                kept.iter()
+                    .rev()
+                    .find(|sent| sent.sent.wire_stamp() == current_stamp)
+                    .map(|sent| {
+                        let mut cloned = WireScratch::clone(sent);
+                        cloned.sent.set_stamp(sent.sent.wire_stamp());
+                        cloned
+                    })
+            })
+            .or_else(|| {
+                kept.iter()
+                    .rposition(|sent| Arc::strong_count(sent) == 1)
+                    .map(|at| kept.swap_remove(at))
+                    .and_then(|sent| Arc::try_unwrap(sent).ok())
+            })
+            .or_else(|| {
+                kept.last().map(|sent| {
+                    let mut cloned = WireScratch::clone(sent);
+                    cloned.sent.set_stamp(sent.sent.wire_stamp());
+                    cloned
+                })
+            })
+            .unwrap_or_default();
+        self.wire_sent.put(kept);
+        scratch
+    }
+
+    fn recycle_wire(&self, sent: &Arc<WireScratch>) {
+        let cap = if self.automatic_cache && nanocode_sync::external_store().is_none() {
+            Self::WIRE_LISTS_KEPT
+        } else {
+            1
+        };
+        let mut kept = self.wire_sent.take().unwrap_or_default();
+        kept.push(Arc::clone(sent));
+        while kept.len() > cap {
+            drop(kept.remove(0));
+        }
+        assert!(kept.len() <= cap, "the wire keeps its latest lists");
+        self.wire_sent.put(kept);
+    }
+
+    fn sync_wire_lineage(&self, scratch: &WireScratch) {
+        let stamp = scratch.sent.wire_stamp();
+        self.wire_lineage.update(|lineage| {
+            if stamp.list == lineage.list {
+                lineage.edits = lineage.edits.max(stamp.edits);
+                if scratch.floor_edited {
+                    lineage.floor_edited = true;
+                }
             }
+        });
+    }
+    fn render_policy(&self) -> request::RenderPolicy {
+        let model = self.model();
+        request::RenderPolicy {
+            total_tokens_reminder: self.upstream_context
+                && crate::environment::total_tokens_reminder(&model, self.codesign),
+            model,
+            context_window_tokens: self.context_window_tokens,
+            omit_custom_model_thinking: self.omit_custom_model_thinking,
+            thinking: self.thinking_retention,
         }
-        if self.omit_custom_model_thinking
-            && self
-                .model()
-                .parse::<nanocode_agent_core::ClaudeModel>()
-                .is_err()
-        {
-            history::strip_thinking(&mut messages);
-        }
-        (messages, floors)
     }
     fn request_template(&self, speed: Option<crate::Speed>, pin: EffortPin) -> MessagesRequest {
+        let openai = crate::openai_responses::is_openai_model(&self.model());
         let effort_updates = self.effort_updates_active();
         let effort = match pin {
             EffortPin::Pinned(pinned) if effort_updates => pinned,
@@ -5758,20 +7116,30 @@ impl State {
             max_tokens: self.max_tokens.unwrap_or_else(|| {
                 model_max_tokens(&self.model()).expect("model validated by builder")
             }),
-            cache_control: self.automatic_cache.then(|| crate::CacheControl {
+            cache_control: (self.automatic_cache
+                && (!openai || self.cache_ttl() == Some(crate::CacheTtl::OneHour)))
+            .then(|| crate::CacheControl {
                 kind: crate::CacheType::Ephemeral,
                 ttl: self.cache_ttl(),
             }),
-            output_config: effort.map(|effort| crate::OutputConfig { effort }),
+            output_config: effort.map(|effort| crate::OutputConfig {
+                effort: Some(effort),
+                format: None,
+            }),
             speed,
             tool_choice: None,
             thinking,
-            context_management: (self.keep_thinking && thinks)
+            context_management: (!openai
+                && self.keep_thinking
+                && self.thinking_retention == ThinkingRetention::Session
+                && thinks)
                 .then(|| json!({"edits":[{"type":"clear_thinking_20251015","keep":"all"}]})),
             compaction: None,
             diagnostics: self
                 .message_diagnostics
-                .then(|| json!({"previous_message_id":null})),
+                .then_some(!openai)
+                .filter(|enabled| *enabled)
+                .map(|_| json!({"previous_message_id":null})),
             system: self.current_system(),
             messages: Vec::new(),
             container: None,
@@ -5781,7 +7149,20 @@ impl State {
         request.apply_cache_ttl();
         request
     }
-    async fn response(
+    #[inline(never)]
+    fn response<'a>(
+        &'a self,
+        messages: &'a [HistoryMessage],
+        tools: Option<Vec<ClaudeToolSpec>>,
+        cancel: &'a Cancellation,
+        events: Option<&'a AgentEventPublisher>,
+        index: u32,
+        context: ResponseContext<'a>,
+    ) -> AgentFuture<'a, std::result::Result<ResponseOutcome, ResponseFailure>> {
+        Box::pin(self.response_inner(messages, tools, cancel, events, index, context))
+    }
+
+    async fn response_inner(
         &self,
         messages: &[HistoryMessage],
         tools: Option<Vec<ClaudeToolSpec>>,
@@ -5917,7 +7298,7 @@ impl State {
         let claimed = Arc::clone(&claim);
         let held = Arc::clone(&cancel);
         let turn = async move {
-            let mut conversation = self.conversation.lend().await?;
+            let mut conversation = self.lend_conversation().await?;
             if claimed.swap(true, Ordering::SeqCst) || (waits && held.is_cancelled()) {
                 return Err(NanocodeError::TurnCancelled);
             }
@@ -5950,19 +7331,37 @@ impl State {
         let (reasoning_mode, effort) = self.emit_run_started(&request);
         let notices_before = conversation.recovery_notices.len();
 
-        self.publish_round_boundary(conversation).await;
-        let body =
-            (!matches!(self.lineage.origin, Origin::Subagent)).then(|| self.wire_cache.keep_body());
+        let boundary_current = !self.boundary_stale.load(Ordering::SeqCst)
+            && self.round_boundary.read(|boundary| {
+                boundary.conversation.messages.mirrors()
+                    == Some((
+                        conversation.messages.wire_stamp(),
+                        conversation.messages.len(),
+                    ))
+                    && boundary.conversation.messages.len() == conversation.messages.len()
+                    && boundary.conversation.deferred.is_none()
+                    && conversation.deferred.is_none()
+                    && boundary.conversation.recovery_notices.len()
+                        == conversation.recovery_notices.len()
+                    && boundary.model.as_deref() == Some(self.model().as_str())
+                    && boundary.effort == self.effort()
+                    && boundary.thinking_disabled == self.thinking_mode.get().disabled()
+                    && boundary.fast_mode == self.fast_mode.load(Ordering::SeqCst)
+                    && boundary.developer_notices.len() == self.developer_notices.get().len()
+                    && boundary.discovered.len() == self.discovered.get().len()
+            });
+        if !boundary_current {
+            self.publish_round_boundary(conversation).await;
+        }
         let mut spent = Usage::default();
         let execution: AgentFuture<'_, Result<TurnResult>> =
             Box::pin(self.run_locked(conversation, &request, speed, cancel, &mut spent));
         let mut result = execution.await;
         let spent = turn_usage(&spent);
-        drop(body);
 
         let key = request.key;
         let model_call_index = match self
-            .steering
+            .steering()
             .call(move |turns| {
                 turns.get_mut(&key).map_or(0, |turn| {
                     turn.accepting = false;
@@ -6099,7 +7498,8 @@ impl State {
         }
     }
     fn prewarm(&self) {
-        if self.kept_context.is_some() {
+        if self.kept_context.is_some() || (self.hand_environment.is_some() && self.hand().is_none())
+        {
             return;
         }
         if let Some(system) = self.current_system() {
@@ -6132,80 +7532,141 @@ impl State {
             )
             .collect()
     }
-    fn refresh_dynamic_tools(&self, cursor: &mut Cursor) {
-        cursor.template.tools.retain(|tool| match tool {
-            ClaudeToolSpec::Client(tool) => !cursor.dynamic_tool_names.contains(&tool.name),
-            ClaudeToolSpec::Server(_) => true,
-        });
-        let mut names = cursor
-            .template
+    fn refresh_dynamic_tools(&self, cursor: &mut Cursor, pending: &mut history::History) -> bool {
+        let mutate_in_place = crate::sim::mutated(crate::sim::Mutation::DynamicToolsMutateTemplate)
+            || crate::openai_responses::is_openai_model(&cursor.template.model);
+        if mutate_in_place {
+            cursor.template.tools.retain(|tool| match tool {
+                ClaudeToolSpec::Client(tool) => !cursor.dynamic_tool_names.contains(&tool.name),
+                ClaudeToolSpec::Server(_) => true,
+            });
+            let mut names = cursor
+                .template
+                .tools
+                .iter()
+                .map(|tool| match tool {
+                    ClaudeToolSpec::Client(tool) => tool.name.clone(),
+                    ClaudeToolSpec::Server(tool) => tool.name.clone(),
+                })
+                .collect::<HashSet<_>>();
+            cursor.dynamic_tool_names.clear();
+            let mut dynamic = Vec::new();
+            for (definition, _) in self.dynamic_catalog() {
+                if names.insert(definition.name.clone()) {
+                    cursor.dynamic_tool_names.insert(definition.name.clone());
+                    dynamic.push(ClaudeToolSpec::Client(definition));
+                }
+            }
+            let at = cursor
+                .template
+                .tools
+                .iter()
+                .position(|tool| matches!(tool, ClaudeToolSpec::Server(_)))
+                .unwrap_or(cursor.template.tools.len());
+            cursor.template.tools.splice(at..at, dynamic);
+            return false;
+        }
+        let prev_dynamic = std::mem::take(&mut cursor.dynamic_tool_names);
+        let static_names = self
             .tools
             .iter()
-            .map(|tool| match tool {
-                ClaudeToolSpec::Client(tool) => tool.name.clone(),
-                ClaudeToolSpec::Server(tool) => tool.name.clone(),
-            })
+            .map(|tool| tool.name.as_str())
+            .chain(self.server_tools.iter().map(|tool| tool.name.as_str()))
             .collect::<HashSet<_>>();
-        cursor.dynamic_tool_names.clear();
-        let mut dynamic = Vec::new();
+        let mut current = std::collections::BTreeMap::new();
         for (definition, _) in self.dynamic_catalog() {
-            if names.insert(definition.name.clone()) {
-                cursor.dynamic_tool_names.insert(definition.name.clone());
-                dynamic.push(ClaudeToolSpec::Client(definition));
+            if static_names.contains(definition.name.as_str()) {
+                continue;
+            }
+            cursor.dynamic_tool_names.insert(definition.name.clone());
+            current.insert(definition.name.clone(), offered_tool_value(&definition));
+        }
+        let offered = effective_offered_tools(&cursor.template.tools, pending);
+        let mut content = Vec::new();
+        for (name, value) in &current {
+            if offered.get(name) != Some(value) {
+                content.push(ContentBlock::ToolAddition {
+                    tool: json!({
+                        "type": "tool_definition",
+                        "definition": value,
+                    }),
+                    extra: std::collections::BTreeMap::new(),
+                });
             }
         }
-        let at = cursor
-            .template
-            .tools
-            .iter()
-            .position(|tool| matches!(tool, ClaudeToolSpec::Server(_)))
-            .unwrap_or(cursor.template.tools.len());
-        cursor.template.tools.splice(at..at, dynamic);
+        let mut removed = prev_dynamic
+            .into_iter()
+            .filter(|name| !current.contains_key(name) && offered.contains_key(name))
+            .collect::<Vec<_>>();
+        removed.sort();
+        for name in removed {
+            content.push(ContentBlock::ToolRemoval {
+                tool: json!({ "name": name }),
+                extra: std::collections::BTreeMap::new(),
+            });
+        }
+        if content.is_empty() {
+            return false;
+        }
+        pending.push(
+            Message {
+                role: Role::System,
+                content,
+                output_config: None,
+            }
+            .into(),
+        );
+        true
     }
     fn dynamic_catalog(&self) -> Vec<(ToolDefinition, Handler)> {
+        self.dynamic_cells().0
+    }
+    fn dynamic_cells(&self) -> (Vec<(ToolDefinition, Handler)>, HashSet<String>) {
         let mut names = self
             .tools
             .iter()
             .map(|tool| tool.name.clone())
             .chain(self.server_tools.iter().map(|tool| tool.name.clone()))
             .collect::<HashSet<_>>();
-        self.dynamic_tools
-            .iter()
-            .flat_map(|factory| factory().tools)
-            .filter(|(definition, _)| {
-                !definition.name.is_empty()
-                    && definition.input_schema.is_object()
-                    && names.insert(definition.name.clone())
-            })
-            .map(|(mut definition, handler)| {
-                crate::instructions::upstream_tool(
-                    &self.model,
-                    self.codesign,
-                    self.headless,
-                    &mut definition,
-                );
+        let mut tools = Vec::new();
+        let mut cells = HashSet::new();
+        for factory in &self.dynamic_tools {
+            let catalog = factory();
+            for (definition, handler) in catalog.tools {
+                if definition.name.is_empty()
+                    || !definition.input_schema.is_object()
+                    || !names.insert(definition.name.clone())
+                {
+                    continue;
+                }
+                if catalog.cells.contains(&definition.name) {
+                    cells.insert(definition.name.clone());
+                }
+                let mut definition = definition;
+                canonicalize_tool_schema(&mut definition);
                 let mut handler = handler;
                 for hooks in self.tool_hooks.iter().rev() {
                     handler = hooked_handler(definition.name.clone(), handler, hooks.clone());
                 }
-                (definition, handler)
-            })
-            .collect()
+                tools.push((definition, handler));
+            }
+        }
+        (tools, cells)
     }
     fn compaction_threshold(&self) -> u64 {
-        if let Some(limit) = *self.auto_compact_token_limit.get() {
-            return limit.min(self.context_window_tokens);
-        }
-        let reserve = DEFAULT_COMPACTION_RESERVED_TOKENS;
-        let window = self
-            .auto_compact_window_tokens
-            .unwrap_or(self.context_window_tokens)
-            .min(self.context_window_tokens);
-
-        if window <= reserve {
-            return window.saturating_mul(95) / 100;
-        }
-        window - reserve
+        let model = self.model();
+        let output_reserve = u64::from(
+            self.max_tokens
+                .or_else(|| model_max_tokens(&model))
+                .unwrap_or(0),
+        );
+        compute_compaction_threshold_for_model(
+            &model,
+            self.context_window_tokens,
+            *self.auto_compact_token_limit.get(),
+            self.auto_compact_window_tokens,
+            output_reserve,
+        )
     }
     async fn compact_locked(
         &self,
@@ -6241,15 +7702,18 @@ impl State {
         telemetry::finish_compaction(&span, telemetry::elapsed_ns(started), result.as_ref().err());
         result
     }
-    async fn summarize_locked(
-        &self,
-        context: &mut Conversation,
-        cancel: &Cancellation,
+    #[inline(never)]
+    fn summarize_locked<'a>(
+        &'a self,
+        context: &'a mut Conversation,
+        cancel: &'a Cancellation,
         mode: CompactionMode,
-        cursor: &Cursor,
-        step: &str,
-    ) -> Result<Usage> {
-        turn::summarize_locked(self, context, cancel, mode, cursor, step).await
+        cursor: &'a Cursor,
+        step: &'a str,
+    ) -> AgentFuture<'a, Result<Usage>> {
+        Box::pin(turn::summarize_locked(
+            self, context, cancel, mode, cursor, step,
+        ))
     }
     #[allow(clippy::too_many_arguments)]
     async fn summarized_by_server(
@@ -6285,6 +7749,7 @@ impl State {
                     journal: None,
                     threaded: false,
                     preempt: None,
+                    stamp: None,
                 },
             )
             .await;
@@ -6321,10 +7786,11 @@ impl State {
             }
         })
     }
-    async fn recover_server_turn(
+    #[inline(never)]
+    fn recover_server_turn_sync(
         &self,
         conversation: &mut Conversation,
-        messages: &mut Vec<HistoryMessage>,
+        messages: &mut history::History,
     ) -> bool {
         if !conversation.recover_unfinished_server_turn(messages) {
             return false;
@@ -6335,8 +7801,89 @@ impl State {
         true
     }
 
+    fn recover_server_turn(
+        &self,
+        conversation: &mut Conversation,
+        messages: &mut history::History,
+    ) -> std::future::Ready<bool> {
+        std::future::ready(self.recover_server_turn_sync(conversation, messages))
+    }
+
+    fn mentions_any(&self, messages: &history::History, words: &[&str]) -> bool {
+        let bits = history::word_bits(words);
+        let mut seen = self.words.take().unwrap_or_default();
+        let mentioned = seen.mentioned_history(messages) & bits != 0;
+        self.words.put(seen);
+        let verified = crate::sim::word_summaries_verified();
+        let missed = (cfg!(debug_assertions) || verified)
+            && !mentioned
+            && messages
+                .iter()
+                .any(|message| words.iter().any(|word| message.mentions(word)));
+        if missed && verified {
+            crate::sim::word_summary_missed();
+        }
+        debug_assert!(
+            !missed || verified,
+            "the history's word summary misses a mention"
+        );
+        mentioned
+    }
+
+    fn output_config_in_effect(&self, messages: &[HistoryMessage]) -> Option<crate::OutputConfig> {
+        let mut seen = self.words.take().unwrap_or_default();
+        let configured = seen.configured(messages);
+        self.words.put(seen);
+        let found = configured.and_then(|at| messages[at].output_config());
+        debug_assert!(
+            found
+                == messages
+                    .iter()
+                    .rev()
+                    .find_map(HistoryMessage::output_config),
+            "the word summary finds the latest output config"
+        );
+        found
+    }
+
+    fn output_config_in_effect_history(
+        &self,
+        messages: &history::History,
+    ) -> Option<crate::OutputConfig> {
+        let mut seen = self.words.take().unwrap_or_default();
+        let configured = seen.configured_history(messages);
+        self.words.put(seen);
+        let found = configured.and_then(|at| messages[at].output_config());
+        debug_assert!(
+            found
+                == messages
+                    .iter()
+                    .rev()
+                    .find_map(HistoryMessage::output_config),
+            "the word summary finds the latest output config"
+        );
+        found
+    }
+
+    fn server_turn_start(&self, messages: &history::History) -> Option<usize> {
+        if !self.mentions_any(messages, &SERVER_TURN_WORDS) {
+            return None;
+        }
+        unfinished_server_turn_start(messages)
+    }
+
+    fn discovered_tools(&self, messages: &history::History) -> HashSet<String> {
+        if !self.mentions_any(messages, &DISCOVERY_WORDS) {
+            return HashSet::new();
+        }
+        client_discovered_tools(messages)
+    }
+
     async fn finalize_server_turn(&self, conversation: &mut Conversation) {
-        if unfinished_server_turn_start(&conversation.messages).is_none() {
+        if self.server_turn_start(&conversation.messages).is_none() {
+            return;
+        }
+        if self.load_all(&[&conversation.messages]).await.is_err() {
             return;
         }
         let mut messages = conversation.packed_messages();
@@ -6353,7 +7900,7 @@ impl State {
         self.images
             .store_prompt(&mut prompt.instruction)
             .await
-            .map_err(nanocode_durability::agent_store_error)
+            .map_err(crate::durability_rt::agent_store_error)
     }
 
     async fn accept_steer(
@@ -6395,16 +7942,43 @@ impl State {
         }
     }
 
-    async fn hold_turn(&self, key: &BackendTurnKey, cancel: &Cancellation) -> Result<bool> {
-        let holds = self.turn_hold.iter().map(|hold| hold()).collect::<Vec<_>>();
+    #[inline(never)]
+    fn hold_turn<'a>(
+        &'a self,
+        key: &'a BackendTurnKey,
+        cancel: &'a Cancellation,
+    ) -> AgentFuture<'a, Result<bool>> {
+        Box::pin(self.hold_turn_inner(key, cancel))
+    }
+
+    async fn hold_turn_inner(&self, key: &BackendTurnKey, cancel: &Cancellation) -> Result<bool> {
         let key = *key;
         let waiting = || {
-            self.steering
+            self.steering()
                 .call(move |turns| turns.get(&key).is_some_and(|turn| turn.pending.is_empty()))
         };
-        if holds.is_empty() || !waiting().await? {
+        if self.turn_hold.is_empty()
+            && !crate::sim::mutated(crate::sim::Mutation::HoldSubscribesFirst)
+        {
             return Ok(!waiting().await?);
         }
+        let steered = self
+            .steering()
+            .call(move |turns| {
+                turns
+                    .get(&key)
+                    .filter(|turn| turn.pending.is_empty())
+                    .map(|turn| turn.preempt.subscribe())
+            })
+            .await?;
+        let Some(steered) = steered.filter(|_| !self.turn_hold.is_empty()) else {
+            return Ok(!waiting().await?);
+        };
+        let holds = self
+            .turn_hold
+            .iter()
+            .map(|hold| hold(steered.clone()))
+            .collect::<Vec<_>>();
         let left = self.deadline.as_ref().map(crate::deadline::Reminders::left);
         for hold in holds {
             let expired = async {
@@ -6422,11 +7996,22 @@ impl State {
         Ok(!waiting().await?)
     }
 
-    async fn consume_steering(
+    #[inline(never)]
+    fn consume_steering<'a>(
+        &'a self,
+        request: &'a BackendPrompt,
+        cursor: &'a mut Cursor,
+        pending: &'a mut history::History,
+        replaying_boundary: bool,
+    ) -> AgentFuture<'a, Result<bool>> {
+        Box::pin(self.consume_steering_inner(request, cursor, pending, replaying_boundary))
+    }
+
+    async fn consume_steering_inner(
         &self,
         request: &BackendPrompt,
         cursor: &mut Cursor,
-        pending: &mut Vec<HistoryMessage>,
+        pending: &mut history::History,
         replaying_boundary: bool,
     ) -> Result<bool> {
         let boundary = cursor.index.saturating_add(cursor.model_step_offset);
@@ -6449,7 +8034,7 @@ impl State {
         let state = self.shared();
         let key = request.key;
         let events = request.events.clone();
-        self.steering
+        self.steering()
             .run(move |turns| {
                 Box::pin(async move {
                     state
@@ -6473,7 +8058,7 @@ impl State {
         Ok(())
     }
 
-    fn read_steers(cursor: &mut Cursor, pending: &mut Vec<HistoryMessage>, steered: Steered) {
+    fn read_steers(cursor: &mut Cursor, pending: &mut history::History, steered: Steered) {
         cursor.instruction_revision = steered.revision;
         cursor.steers = cursor.steers.max(steered.through);
         pending.extend(steered.messages);
@@ -6579,6 +8164,7 @@ impl State {
             instruction_revision: cursor.instruction_revision,
             host_context: cursor.host_context(self),
             progress: None,
+            recorded_input: None,
         }
     }
 
@@ -6586,8 +8172,6 @@ impl State {
         &self,
         id: &str,
         name: &str,
-        input: &Value,
-        handler: &Handler,
         events: &AgentEventPublisher,
         control: (&Cursor, &Cancellation),
     ) -> Result<Recovered> {
@@ -6601,34 +8185,39 @@ impl State {
             () = cancel.cancelled() => return Ok(Recovered::Unknown),
         };
         match reply {
-            Ok(reply) => self
-                .call_tool(
-                    id,
-                    name,
-                    input,
-                    handler,
-                    events,
-                    (cursor, cancel, Some(reply)),
-                )
-                .await
-                .map(Recovered::Reply),
+            Ok(reply) => Ok(Recovered::Reply(reply)),
             Err(message) if message == NOT_DISPATCHED => Ok(Recovered::NotDispatched),
             Err(_) => Ok(Recovered::Unknown),
         }
     }
 
-    async fn call_tool(
-        &self,
-        id: &str,
-        name: &str,
-        input: &Value,
-        handler: &Handler,
-        events: &AgentEventPublisher,
-        control: (&Cursor, &Cancellation, Option<ClaudeToolReply>),
-    ) -> Result<ContentBlock> {
-        turn::call_tool(self, id, name, input, handler, events, control).await
+    #[inline(never)]
+    fn call_tool<'a>(
+        &'a self,
+        id: &'a str,
+        name: &'a str,
+        input: (Value, Option<nanocode_sync::SharedStr>),
+        handler: &'a Handler,
+        events: &'a AgentEventPublisher,
+        control: (&'a Cursor, &'a Cancellation, Option<ClaudeToolReply>, bool),
+    ) -> AgentFuture<'a, Result<ContentBlock>> {
+        Box::pin(turn::call_tool(
+            self, id, name, input, handler, events, control,
+        ))
     }
-    async fn lifecycle(
+
+    #[inline(never)]
+    fn lifecycle<'a>(
+        &'a self,
+        cursor: &'a Cursor,
+        cancel: &'a Cancellation,
+        event_id: &'a str,
+        event: crate::ClaudeLifecycleEvent,
+    ) -> AgentFuture<'a, Result<crate::ClaudeLifecycleOutcome>> {
+        Box::pin(self.lifecycle_inner(cursor, cancel, event_id, event))
+    }
+
+    async fn lifecycle_inner(
         &self,
         cursor: &Cursor,
         cancel: &Cancellation,
@@ -6773,7 +8362,7 @@ impl Driver {
             };
             let owner = Arc::clone(&state);
             let steered = state
-                .steering
+                .steering()
                 .run(move |turns| {
                     Box::pin(async move {
                         let turn = turns.get_mut(&key).ok_or(NanocodeError::TurnNotSteerable)?;
@@ -6789,12 +8378,11 @@ impl Driver {
 
 impl LifecycleBackend for Driver {
     fn decode_durable_prompt(&self, input: Value) -> Result<Prompt> {
-        serde_json::from_value(input.get("prompt").cloned().ok_or_else(|| {
-            NanocodeError::InvalidCheckpoint(
-                "durable Claude prompt envelope is missing its prompt".into(),
-            )
-        })?)
-        .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))
+        decode_claude_durable_prompt(input)
+    }
+
+    fn encode_durable_prompt(&self, prompt: &Prompt) -> Result<Value> {
+        Ok(serde_json::json!({ "prompt": prompt }))
     }
 
     fn harness_family(&self) -> HarnessFamily {
@@ -6978,7 +8566,7 @@ impl LifecycleBackend for Driver {
         let owner = Arc::clone(&state);
         Box::pin(async move {
             owner
-                .steering
+                .steering()
                 .run(move |turns| {
                     Box::pin(async move {
                         let Some(turn) = turns.get_mut(&key) else {
@@ -7131,6 +8719,10 @@ impl LifecycleBackend for Driver {
         let state = self.state.clone();
         Box::pin(async move { state.side_question(question).await })
     }
+    fn generate_title(&self, prompt: String) -> BackendFuture<Result<Option<String>>> {
+        let state = self.state.clone();
+        Box::pin(async move { state.generate_title(prompt).await })
+    }
     fn transcript(&self) -> BackendFuture<Result<Vec<nanocode_agent_core::input::PromptMessage>>> {
         let state = self.state.clone();
         Box::pin(async move { state.transcript().await })
@@ -7200,6 +8792,10 @@ impl LifecycleBackend for Driver {
     fn shutdown(&self) -> BackendFuture<Result<()>> {
         driver::shutdown(self)
     }
+    fn snapshot(&self, gates: u64, bytes: u64) -> BackendFuture<Result<bool>> {
+        let state = self.state.clone();
+        Box::pin(async move { state.keep_snapshot(gates, bytes).await })
+    }
 }
 
 impl State {
@@ -7212,7 +8808,7 @@ impl State {
         F: FnOnce(&Self) -> R + Send + 'static,
     {
         let state = Arc::clone(self);
-        self.session
+        self.session()
             .admit(move || Box::pin(async move { work(&state) }))
     }
 
@@ -7228,14 +8824,65 @@ impl State {
         }
     }
 
+    async fn keep_snapshot(&self, gates: u64, bytes: u64) -> Result<bool> {
+        if self.life.stopped() {
+            return Err(NanocodeError::AgentStopped);
+        }
+        let Some(policy) = &self.policy else {
+            return Ok(false);
+        };
+        if !policy.snapshot_due(gates, bytes).await? {
+            return Ok(false);
+        }
+        if crate::sim::mutated(crate::sim::Mutation::SnapshotNowUnwritten) {
+            return Ok(true);
+        }
+        self.harvest_wire();
+        policy.snapshot().await
+    }
+
     async fn release_local(&self) -> Result<()> {
         for shutdown in &self.adapter_shutdown {
             shutdown().await;
+        }
+        if let Some(facts) = self.facts() {
+            let budget = facts.close_wire_budget().await.ok().flatten();
+            if budget == Some(0) {
+                facts.mark_skip_close_snapshot();
+            } else if let Some(limit) = budget {
+                let unverified = crate::sim::mutated(crate::sim::Mutation::WireSeedUnverified);
+                if !crate::sim::mutated(crate::sim::Mutation::WireBodyUnkept)
+                    && let Some(section) = self
+                        .wire_cache
+                        .harvest_wire_body_within(unverified, Some(limit))
+                {
+                    facts.keep_wire_body(section);
+                }
+                if let Some(seed) = self.wire_cache.harvest_seed(unverified) {
+                    facts.seed_wire(seed);
+                }
+            } else {
+                self.harvest_wire();
+            }
         }
         if let Some(policy) = &self.policy {
             policy.shutdown().await?;
         }
         Ok(())
+    }
+
+    fn harvest_wire(&self) {
+        let unverified = crate::sim::mutated(crate::sim::Mutation::WireSeedUnverified);
+        if let Some(facts) = self.facts()
+            && !crate::sim::mutated(crate::sim::Mutation::WireBodyUnkept)
+            && let Some(section) = self.wire_cache.harvest_wire_body(unverified)
+        {
+            facts.keep_wire_body(section);
+        }
+        if let (Some(facts), Some(seed)) = (self.facts(), self.wire_cache.harvest_seed(unverified))
+        {
+            facts.seed_wire(seed);
+        }
     }
 }
 
@@ -7364,13 +9011,763 @@ fn upstream_tool_defaults(content: &mut [ContentBlock]) {
     for block in content {
         if let ContentBlock::ToolUse { name, input, .. } = block
             && name == "Edit"
-            && let Value::Object(fields) = input
-            && !fields.contains_key("replace_all")
         {
-            let mut filled = serde_json::Map::new();
-            filled.insert("replace_all".to_owned(), Value::Bool(false));
-            filled.extend(std::mem::take(fields));
-            *fields = filled;
+            let mut value = input.to_value();
+            if let Value::Object(fields) = &mut value
+                && !fields.contains_key("replace_all")
+            {
+                let mut filled = serde_json::Map::new();
+                filled.insert("replace_all".to_owned(), Value::Bool(false));
+                filled.extend(std::mem::take(fields));
+                *fields = filled;
+                *input = RawInput::from_value(&value);
+            }
         }
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[doc(hidden)]
+pub fn check_cache_ttl(elapsed_secs: u64) -> std::result::Result<(bool, bool), String> {
+    let api_client = nanocode_backend_claude_client::ClaudeClient::messages_api(
+        "https://api.anthropic.com",
+        "sk-ant-sim",
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    )
+    .map_err(|error| error.to_string())?;
+    let sub_client = api_client.clone().subscription_compatibility();
+
+    let now_secs = nanocode_platform::unix_millis() / 1000;
+    let recorded = now_secs.saturating_sub(elapsed_secs);
+
+    let explicit_5m = assemble::build_inner(
+        ClaudeBuilder::new(Claude::new(sub_client.clone(), "claude-sonnet-4-6"))
+            .cache_five_minutes(),
+    )
+    .map_err(|error| error.to_string())?
+    .0;
+    explicit_5m.requested_at.store(recorded, Ordering::SeqCst);
+    let explicit_5m_outlived = explicit_5m.outlived_cache();
+
+    let auto_sub = assemble::build_inner(ClaudeBuilder::new(Claude::new(
+        sub_client,
+        "claude-sonnet-4-6",
+    )))
+    .map_err(|error| error.to_string())?
+    .0;
+    if !auto_sub.cache_one_hour.load(Ordering::Acquire) {
+        return Err("subscription Claude main session must default to 1h cache TTL".to_owned());
+    }
+
+    let auto_api = assemble::build_inner(ClaudeBuilder::new(Claude::new(
+        api_client,
+        "claude-sonnet-4-6",
+    )))
+    .map_err(|error| error.to_string())?
+    .0;
+    if auto_api.cache_one_hour.load(Ordering::Acquire) {
+        return Err("API-key Claude main session must default to 5m cache TTL".to_owned());
+    }
+    auto_api.requested_at.store(recorded, Ordering::SeqCst);
+    let cold_resume_outlived = auto_api.outlived_cache();
+
+    Ok((explicit_5m_outlived, cold_resume_outlived))
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct ClaudeParityProbe {
+    pub headless_display: Option<String>,
+    pub interactive_display: Option<String>,
+    pub binding_refused_detected: bool,
+    pub binding_stripped: bool,
+    pub fable_finish_check: bool,
+    pub fable_has_finishing_prompt: bool,
+    pub fable_has_games_prompt: bool,
+    pub sonnet_55_adaptive_label: bool,
+    pub float_timeout_returns_within_ms: Option<u64>,
+    pub default_bash_returns_within_ms: Option<u64>,
+    pub code_mode_20k_preserved: bool,
+    pub code_mode_30k_truncated: bool,
+    pub code_mode_limit_tokens: u64,
+    pub api_outlived_cache_upgrades: bool,
+    pub opus_48_max_tokens: Option<u32>,
+    pub retarget_clears_unsupported: bool,
+    pub compaction_threshold_1m: u64,
+    pub bash_first_covers_models: bool,
+    pub image_block_wire_forwarded: bool,
+    pub tool_result_event_redacts_base64: bool,
+    pub cold_max_thinking_wire_ok: bool,
+    pub code_mode_docs_read_image: bool,
+    pub folded_effort_restored: bool,
+    pub headless_idle_keepalive_stopped: bool,
+    pub upstream_prompts_preserved: bool,
+    pub code_mode_bash_verbatim: bool,
+    pub single_turn_compact_retains_tail: bool,
+    pub recovery_notice_appends_tail: bool,
+    pub total_tokens_2_1_337_parity: bool,
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[doc(hidden)]
+pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudeParityProbe, String> {
+    let client = nanocode_backend_claude_client::ClaudeClient::messages_api(
+        "https://api.anthropic.com",
+        "sk-ant-sim",
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    )
+    .map_err(|error| error.to_string())?;
+    let headless_state = assemble::build_inner(
+        ClaudeBuilder::new(Claude::new(client.clone(), "claude-opus-5-5")).headless(true),
+    )
+    .map_err(|error| error.to_string())?
+    .0;
+    let interactive_state = assemble::build_inner(
+        ClaudeBuilder::new(Claude::new(client.clone(), "claude-opus-5-5")).headless(false),
+    )
+    .map_err(|error| error.to_string())?
+    .0;
+    let fable_state = assemble::build_inner(
+        ClaudeBuilder::new(Claude::new(client.clone(), "claude-fable-5-2")).headless(true),
+    )
+    .map_err(|error| error.to_string())?
+    .0;
+    let sonnet_state = assemble::build_inner(
+        ClaudeBuilder::new(Claude::new(client.clone(), "claude-sonnet-5-5")).headless(true),
+    )
+    .map_err(|error| error.to_string())?
+    .0;
+    let mut thinking = headless_state.thinking_config();
+    let headless_display = thinking
+        .as_ref()
+        .and_then(|v| v.get("display"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let interactive_display = interactive_state
+        .thinking_config()
+        .as_ref()
+        .and_then(|v| v.get("display"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let sample_err = NanocodeError::Response(nanocode_agent_core::BackendError(Box::new(
+        crate::ClaudeError::Protocol(
+            "thinking.adaptive.block_binding.prefix_mismatch_behavior: Extra inputs are not permitted"
+                .into(),
+        ),
+    )));
+    let binding_refused_detected = refused_thinking_binding(&sample_err);
+    let binding_stripped = strip_thinking_binding(&mut thinking)
+        && thinking
+            .as_ref()
+            .and_then(|v| v.get("block_binding"))
+            .is_none();
+    let fable_sys = fable_state
+        .current_system()
+        .as_deref()
+        .and_then(Value::as_array)
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    let policy = crate::code_mode_policy::claude_tool_policy();
+    let float_timeout_returns_within_ms = policy
+        .returns_within(
+            "Bash",
+            &json!({"command": "echo ok", "timeout": timeout_float}),
+        )
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let default_bash_returns_within_ms = policy
+        .returns_within("Bash", &json!({"command": "echo ok"}))
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let text_20k = "x".repeat(20_000 * 4);
+    let (_, dropped_20k) =
+        bound_tool_result(ToolResultContent::Text(text_20k), TOOL_RESULT_TOKEN_LIMIT);
+    let text_30k = "x".repeat(30_000 * 4);
+    let (bounded_30k, dropped_30k) =
+        bound_tool_result(ToolResultContent::Text(text_30k), TOOL_RESULT_TOKEN_LIMIT);
+    let code_mode_30k_truncated = dropped_30k.is_some()
+        && matches!(bounded_30k, ToolResultContent::Text(ref s) if s.contains("tokens truncated"));
+    let now_secs = nanocode_platform::unix_millis() / 1000;
+    let api_cache_state = assemble::build_inner(ClaudeBuilder::new(Claude::new(
+        client.clone(),
+        "claude-opus-5-5",
+    )))
+    .map_err(|error| error.to_string())?
+    .0;
+    api_cache_state
+        .requested_at
+        .store(now_secs.saturating_sub(420), Ordering::SeqCst);
+    let api_outlived_cache_upgrades = api_cache_state.outlived_cache();
+    let opus_48_max_tokens = model_max_tokens("claude-opus-4-8");
+    let mut retarget_req =
+        headless_state.request_template(Some(crate::Speed::Fast), EffortPin::Unpinned);
+    headless_state.retarget_template_model(&mut retarget_req, "claude-opus-4-8");
+    let retarget_clears_unsupported = retarget_req.model == "claude-opus-4-8"
+        && !retarget_req.effort_updates
+        && retarget_req.speed.is_none()
+        && retarget_req.max_tokens == 128_000;
+    let compaction_threshold_1m = headless_state.compaction_threshold();
+    let bf = crate::upstream::bash_first();
+    let bash_first_covers_models = bf
+        .models
+        .iter()
+        .map(|entry| entry.model.as_str())
+        .eq(["claude-fable-5-1", "claude-opus-5-5"]);
+    let image_reply = crate::claude_tools::reply(
+        nanocode_tools::ToolOutputBody::Content(vec![
+            nanocode_tools::ToolOutputContent::InputImage {
+                image_url: "data:image/png;base64,iVBORw0KGgo=".into(),
+                detail: nanocode_agent_core::input::ImageDetail::Auto,
+            },
+        ]),
+        true,
+        None,
+        None,
+    );
+    let image_block_wire_forwarded = match &image_reply.content {
+        ToolResultContent::Blocks(blocks) => blocks.first().is_some_and(|block| {
+            block.get("type").and_then(Value::as_str) == Some("image")
+                && block.pointer("/source/type").and_then(Value::as_str) == Some("base64")
+                && block.pointer("/source/media_type").and_then(Value::as_str) == Some("image/png")
+                && block.pointer("/source/data").and_then(Value::as_str) == Some("iVBORw0KGgo=")
+        }),
+        ToolResultContent::Text(_) => false,
+    };
+    let large_b64 = "B".repeat(200_000);
+    let large_image_reply = crate::claude_tools::reply(
+        nanocode_tools::ToolOutputBody::Content(vec![
+            nanocode_tools::ToolOutputContent::InputImage {
+                image_url: format!("data:image/png;base64,{large_b64}"),
+                detail: nanocode_agent_core::input::ImageDetail::Auto,
+            },
+        ]),
+        true,
+        None,
+        None,
+    );
+    let wire_keeps_full_b64 = match &large_image_reply.content {
+        ToolResultContent::Blocks(blocks) => blocks
+            .first()
+            .and_then(|b| b.pointer("/source/data"))
+            .and_then(Value::as_str)
+            .is_some_and(|d| d.len() == 200_000),
+        ToolResultContent::Text(_) => false,
+    };
+    let sanitized_blocks = match large_image_reply.content {
+        ToolResultContent::Blocks(blocks) => event::sanitize_event_blocks(&blocks),
+        ToolResultContent::Text(_) => Vec::new(),
+    };
+    let sanitized_json = serde_json::to_string(&sanitized_blocks).unwrap_or_default();
+    let tool_result_event_redacts_base64 = wire_keeps_full_b64
+        && sanitized_json.len() < 1024
+        && !sanitized_json.contains("BBBBBBBBBBBB")
+        && sanitized_json.contains(r#""encoded_bytes":200000"#);
+
+    let cold_max_thinking_wire_ok = ["claude-opus-5-5", "claude-sonnet-5-5"]
+        .iter()
+        .all(|model| {
+            let Ok(builder) = ClaudeBuilder::new(Claude::new(client.clone(), *model))
+                .headless(true)
+                .thinking(Thinking::Max)
+            else {
+                return false;
+            };
+            let Ok((state, _, _)) = assemble::build_inner(builder) else {
+                return false;
+            };
+            let req = state.request_template(None, EffortPin::Unpinned);
+            let thinking_ok = req
+                .thinking
+                .as_ref()
+                .and_then(|v| v.get("type"))
+                .and_then(Value::as_str)
+                == Some("adaptive");
+            let effort_ok =
+                req.output_config.as_ref().and_then(|v| v.effort) == Some(crate::Effort::Max);
+            let profile = crate::FrozenWireProfile::for_sim(false, "sim-cold-max".to_owned());
+            let Ok(prepared) = profile
+                .view()
+                .prepare_cached_wire_stamped::<crate::Message>(&req, &[], false, None, None)
+            else {
+                return false;
+            };
+            let sub_id = nanocode_backend_claude_client::SubscriptionIdentity::default();
+            let headers = nanocode_backend_claude_client::messages_headers(
+                nanocode_http::types::header::HeaderMap::new(),
+                &prepared,
+                Some(&sub_id),
+                "sim-cold-max",
+                false,
+            );
+            let beta_ok = headers.ok().and_then(|h| {
+                h.get("anthropic-beta")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|b| {
+                        b.contains("effort-2025-11-24")
+                            && b.contains("interleaved-thinking-2025-05-14")
+                    })
+            }) == Some(true);
+            thinking_ok && effort_ok && beta_ok
+        });
+
+    let code_mode_docs_read_image = include_str!("../prompts/code_mode.md")
+        .contains("tools.Read({ file_path })")
+        && include_str!("../prompts/code_mode.md").contains("surfaces the image");
+
+    let make_restored = |with_message: bool| crate::durability::Restored {
+        messages: if with_message {
+            vec![crate::durability::RestoredMessage::Typed(Message::text(
+                Role::User,
+                "hi",
+            ))]
+        } else {
+            Vec::new()
+        },
+        words: if with_message { vec![None] } else { Vec::new() },
+        records: if with_message { vec![None] } else { Vec::new() },
+        round: Vec::new(),
+        previous_message_id: None,
+        container: None,
+        open: None,
+        steers: Vec::new(),
+        model: Some("claude-opus-5-5".into()),
+        effort: Some(crate::Effort::Max),
+        summary: None,
+        tokens: 0,
+        open_usage: None,
+        answer_usage: None,
+        settled: false,
+        answer: None,
+        wire_seed: None,
+        wire_body: None,
+        system: None,
+        cache_one_hour: false,
+        automatic_cache: false,
+        requested_at: 0,
+        prefix: None,
+    };
+    let (restored_builder, _, _) =
+        ClaudeBuilder::new(Claude::new(client.clone(), "claude-opus-5-5"))
+            .apply_folded_restored(make_restored(true))
+            .map_err(|error| error.to_string())?;
+    let restored_state = assemble::build_inner(restored_builder)
+        .map_err(|error| error.to_string())?
+        .0;
+    let (empty_builder, _, _) = ClaudeBuilder::new(Claude::new(client.clone(), "claude-opus-5-5"))
+        .apply_folded_restored(make_restored(false))
+        .map_err(|error| error.to_string())?;
+    let empty_state = assemble::build_inner(empty_builder)
+        .map_err(|error| error.to_string())?
+        .0;
+    let (override_builder, _, _) =
+        ClaudeBuilder::new(Claude::new(client.clone(), "claude-opus-5-5"))
+            .thinking(Thinking::Low)
+            .map_err(|error| error.to_string())?
+            .apply_folded_restored(make_restored(true))
+            .map_err(|error| error.to_string())?;
+    let override_state = assemble::build_inner(override_builder)
+        .map_err(|error| error.to_string())?
+        .0;
+    let folded_effort_restored = *restored_state.effort.get() == Some(crate::Effort::Max)
+        && *empty_state.effort.get() == Some(crate::Effort::Max)
+        && *override_state.effort.get() == Some(crate::Effort::Low);
+    let mut keep_msg = headless_state.request_template(None, EffortPin::Unpinned);
+    keep_msg.cache_control = Some(crate::CacheControl::ephemeral());
+    let keep_req = keep::KeptRequest {
+        at: nanocode_platform::now(),
+        events: headless_state.session_events.downgrade(),
+        request: Arc::new(keep_msg),
+        sent: Arc::new(WireScratch::default()),
+        wire_profile: None,
+        origin: None,
+        reach: Duration::from_millis(10),
+    };
+    let now = nanocode_platform::now();
+    headless_state.requested.set(Some(now));
+    interactive_state.requested.set(Some(now));
+    let headless_idle_keepalive_stopped = headless_state.refresh_due(&keep_req).is_none()
+        && interactive_state.refresh_due(&keep_req).is_some();
+    let upstream_blocks = crate::upstream::system_blocks();
+    let system_preserved = [false, true].into_iter().all(|code_only| {
+        [false, true].into_iter().all(|codesign| {
+            [false, true].into_iter().all(|headless| {
+                [
+                    "claude-opus-5-5",
+                    "claude-fable-5-2",
+                    "claude-sonnet-5-5",
+                    "claude-haiku-5-5",
+                ]
+                .into_iter()
+                .all(|model| {
+                    let rendered = crate::instructions::default_system_blocks(
+                        code_only, model, codesign, false, headless,
+                    );
+                    rendered.len() >= upstream_blocks.len()
+                        && rendered[..upstream_blocks.len()] == upstream_blocks[..]
+                })
+            })
+        })
+    });
+    let bash_preserved = crate::upstream::tool_definition("Bash").is_some();
+    let upstream_prompts_preserved = system_preserved && bash_preserved;
+    let code_mode_bash_verbatim = crate::defaults::hand_tools(std::env::temp_dir())
+        .ok()
+        .and_then(|tools| {
+            tools.registered_tools().find_map(|tool| {
+                let def = tool.definition();
+                (def.name() == "Bash").then(|| def.description().to_owned())
+            })
+        })
+        .is_some_and(|desc| {
+            desc.as_str() == &*nanocode_backend_claude_tools::upstream::tool("Bash").description
+        })
+        && crate::instructions::CODE_MODE.contains("7200000")
+        && crate::instructions::CODE_MODE.contains("run_in_background");
+    let tool_res = |id: &str, text: &str| -> HistoryMessage {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: id.to_owned(),
+                content: ToolResultContent::Text(text.to_owned()),
+                is_error: None,
+                extra: std::collections::BTreeMap::new(),
+            }],
+            output_config: None,
+        }
+        .into()
+    };
+    let single_turn_mid = vec![
+        Message::text(Role::User, "u0").into(),
+        Message::text(Role::Assistant, "a1").into(),
+        tool_res("t1", "r1"),
+        Message::text(Role::Assistant, "a3").into(),
+        tool_res("t2", "r2"),
+        Message::text(Role::Assistant, "a5").into(),
+        tool_res("t3", "r3"),
+    ];
+    let single_turn_compact_retains_tail = turn::auto_compact_retain_start(&single_turn_mid)
+        == Some(5)
+        && turn::auto_compact_retain_start(&single_turn_mid[..5]).is_none();
+    let mut conv = Conversation::default();
+    conv.messages.push(Message::text(Role::User, "u0").into());
+    conv.messages
+        .push(Message::text(Role::Assistant, "a1").into());
+    conv.recovery_notices
+        .push("Harness recovery notice: test".to_owned());
+    let packed = conv.packed_into(history::History::default());
+    let recovery_notice_appends_tail = packed.len() == 3
+        && packed[0].role() == Role::User
+        && packed[1].role() == Role::Assistant
+        && packed[2].view().content.iter().any(|block| {
+            matches!(
+                block,
+                ContentBlock::Text { text, .. } if text == "Harness recovery notice: test"
+            )
+        });
+    let total_tokens_2_1_337_parity =
+        crate::environment::total_tokens_reminder("claude-haiku-5-5", true)
+            && !crate::environment::total_tokens_reminder("claude-opus-5-5", true)
+            && !crate::environment::total_tokens_reminder("claude-sonnet-5-5", true)
+            && !crate::environment::total_tokens_reminder("claude-fable-5-2", true);
+    Ok(ClaudeParityProbe {
+        headless_display,
+        interactive_display,
+        binding_refused_detected,
+        binding_stripped,
+        fable_finish_check: fable_state.finish_check,
+        fable_has_finishing_prompt: fable_sys.contains("# Finishing work")
+            && fable_sys.contains("Edit works there without a prior Read"),
+        fable_has_games_prompt: fable_sys.contains("Do build original games,"),
+        sonnet_55_adaptive_label: sonnet_state.run_labels().0 == "adaptive",
+        float_timeout_returns_within_ms,
+        default_bash_returns_within_ms,
+        code_mode_20k_preserved: dropped_20k.is_none(),
+        code_mode_30k_truncated,
+        code_mode_limit_tokens: TOOL_RESULT_TOKEN_LIMIT,
+        api_outlived_cache_upgrades,
+        opus_48_max_tokens,
+        retarget_clears_unsupported,
+        compaction_threshold_1m,
+        bash_first_covers_models,
+        image_block_wire_forwarded,
+        tool_result_event_redacts_base64,
+        cold_max_thinking_wire_ok,
+        code_mode_docs_read_image,
+        folded_effort_restored,
+        headless_idle_keepalive_stopped,
+        upstream_prompts_preserved,
+        code_mode_bash_verbatim,
+        single_turn_compact_retains_tail,
+        recovery_notice_appends_tail,
+        total_tokens_2_1_337_parity,
+    })
+}
+
+fn decode_claude_durable_prompt(input: Value) -> Result<Prompt> {
+    let value = match input.get("prompt").cloned() {
+        Some(prompt) => prompt,
+        None if input.get("instruction").is_some() => input,
+        None => {
+            return Err(NanocodeError::InvalidCheckpoint(
+                "durable Claude prompt envelope is missing its prompt".into(),
+            ));
+        }
+    };
+    serde_json::from_value(value)
+        .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))
+}
+
+#[cfg(test)]
+mod durable_prompt_tests {
+    use super::*;
+
+    #[test]
+    fn appended_wire_messages_match_the_rebuilt_order() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        for _ in 0..200 {
+            let mut messages = Vec::new();
+            let mut sent = history::History::default();
+            for at in 0..24 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let role = match seed % 4 {
+                    0 | 1 => Role::User,
+                    2 => Role::Assistant,
+                    _ => Role::System,
+                };
+                let message = HistoryMessage::from(Message::text(role, at.to_string()));
+                messages.push(message.clone());
+                place_appended(&mut sent, message);
+                let rebuilt = wire_messages(&messages, &[], true);
+                let text = |message: &HistoryMessage| {
+                    (
+                        message.role(),
+                        serde_json::to_string(&*message.view()).unwrap(),
+                    )
+                };
+                assert!(
+                    rebuilt.iter().map(text).eq(sent.iter().map(text)),
+                    "an appended wire list keeps the rebuilt order"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn decode_claude_durable_prompt_accepts_envelope_and_raw_prompt() {
+        let prompt = Prompt::new("hello child");
+        let envelope = serde_json::json!({ "prompt": prompt });
+        let decoded_env = decode_claude_durable_prompt(envelope).unwrap();
+        assert_eq!(
+            serde_json::to_value(&decoded_env).unwrap(),
+            serde_json::to_value(&prompt).unwrap()
+        );
+
+        let raw = serde_json::to_value(&prompt).unwrap();
+        let decoded_raw = decode_claude_durable_prompt(raw).unwrap();
+        assert_eq!(
+            serde_json::to_value(&decoded_raw).unwrap(),
+            serde_json::to_value(&prompt).unwrap()
+        );
+
+        let err = decode_claude_durable_prompt(serde_json::json!({})).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("durable Claude prompt envelope is missing its prompt")
+        );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn compaction_threshold_matches_upstream_window_and_respects_overrides() {
+        assert_eq!(
+            compute_compaction_threshold(1_000_000, None, None, 128_000),
+            1_000_000 - (128_000 + 13_000)
+        );
+        assert_eq!(
+            compute_compaction_threshold(1_000_000, None, Some(500_000), 128_000),
+            500_000 - (128_000 + 13_000)
+        );
+        assert_eq!(
+            compute_compaction_threshold(1_000_000, Some(400_000), None, 128_000),
+            400_000
+        );
+        assert_eq!(
+            compute_compaction_threshold(STANDARD_CONTEXT_WINDOW_TOKENS, None, None, 64_000),
+            STANDARD_CONTEXT_WINDOW_TOKENS - DEFAULT_COMPACTION_RESERVED_TOKENS
+        );
+        assert_eq!(
+            compute_compaction_threshold_for_model("gpt-6.2-sol", 500_000, None, None, 128_000),
+            500_000 - (128_000 + 13_000)
+        );
+        assert_eq!(
+            compute_compaction_threshold_for_model("gpt-6.2-astra", 500_000, None, None, 128_000),
+            500_000 - (128_000 + 13_000)
+        );
+        assert_eq!(
+            compute_compaction_threshold_for_model(
+                "claude-opus-5-5",
+                1_000_000,
+                None,
+                None,
+                128_000
+            ),
+            1_000_000 - (128_000 + 13_000)
+        );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn effort_matrix_emits_wire_parameters_for_all_five_models() {
+        let runtime = nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let client = crate::ClaudeClient::new(
+                nanocode_http::Client::new(),
+                "https://api.anthropic.com/v1/messages",
+                "test-key",
+            );
+            let levels = [
+                (Thinking::Medium, crate::Effort::Medium, "medium"),
+                (Thinking::High, crate::Effort::High, "high"),
+                (Thinking::Xhigh, crate::Effort::Xhigh, "xhigh"),
+            ];
+            let user = vec![crate::Message::text(crate::Role::User, "solve the task")];
+
+            for model in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"] {
+                for (thinking, expected_effort, expected_str) in levels {
+                    let builder = ClaudeBuilder::new(Claude::new(client.clone(), model))
+                        .headless(true)
+                        .thinking(thinking)
+                        .expect("thinking supported for Claude model");
+                    let (state, _, _) = assemble::build_inner(builder).expect("state builds");
+                    assert_eq!(state.run_labels().1, expected_str);
+                    let req = state.request_template(None, EffortPin::Unpinned);
+                    assert_eq!(
+                        req.output_config.as_ref().and_then(|c| c.effort),
+                        Some(expected_effort)
+                    );
+                    assert_eq!(
+                        req.thinking.as_ref().and_then(|t| t["type"].as_str()),
+                        Some("adaptive")
+                    );
+                    assert_eq!(
+                        req.thinking.as_ref().and_then(|t| t["display"].as_str()),
+                        Some("omitted")
+                    );
+                    for subscription in [false, true] {
+                        let profile =
+                            crate::FrozenWireProfile::for_sim(subscription, "sess".into());
+                        let prepared = profile
+                            .view()
+                            .prepare_cached_wire_stamped(&req, &user, true, None, None)
+                            .expect("wire prepares");
+                        let body: Value =
+                            serde_json::from_str(prepared.sent_body()).expect("valid json");
+                        assert_eq!(body["output_config"]["effort"], expected_str);
+                        assert_eq!(body["thinking"]["type"], "adaptive");
+                        assert_eq!(body["thinking"]["display"], "omitted");
+                        let sub_id =
+                            nanocode_backend_claude_client::SubscriptionIdentity::default();
+                        let headers = nanocode_backend_claude_client::messages_headers(
+                            nanocode_http::types::header::HeaderMap::new(),
+                            &prepared,
+                            subscription.then_some(&sub_id),
+                            "sess",
+                            false,
+                        )
+                        .expect("headers build");
+                        let beta = headers
+                            .get("anthropic-beta")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default();
+                        assert!(beta.contains("effort-2025-11-24"));
+                    }
+                }
+            }
+
+            for model in ["gpt-6.2-astra", "gpt-6.2-sol"] {
+                for (thinking, expected_effort, expected_str) in levels {
+                    let builder = ClaudeBuilder::new(Claude::new(client.clone(), model))
+                        .headless(true)
+                        .thinking(thinking)
+                        .expect("thinking supported for GPT-6.2 model on Claude backend");
+                    let (state, _, _) = assemble::build_inner(builder).expect("state builds");
+                    assert_eq!(state.run_labels().1, expected_str);
+                    let req = state.request_template(None, EffortPin::Unpinned);
+                    assert_eq!(
+                        req.output_config.as_ref().and_then(|c| c.effort),
+                        Some(expected_effort)
+                    );
+                    let profile = crate::FrozenWireProfile::for_sim(false, "sess".into());
+                    let prepared = profile
+                        .view()
+                        .prepare_cached_wire_stamped(&req, &user, true, None, None)
+                        .expect("wire prepares");
+                    let translated =
+                        nanocode_backend_claude_client::openai_responses::build_request_body(
+                            prepared.sent_body().as_bytes(),
+                            "sess",
+                            true,
+                        )
+                        .expect("openai body builds");
+                    let body: Value = serde_json::from_slice(&translated).expect("valid json");
+                    assert_eq!(body["model"], model);
+                    assert_eq!(body["reasoning"]["effort"], expected_str);
+                    assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+                }
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn compute_compaction_threshold(
+    context_window_tokens: u64,
+    auto_compact_token_limit: Option<u64>,
+    auto_compact_window_tokens: Option<u64>,
+    output_reserve: u64,
+) -> u64 {
+    compute_compaction_threshold_for_model(
+        "claude-opus-5-5",
+        context_window_tokens,
+        auto_compact_token_limit,
+        auto_compact_window_tokens,
+        output_reserve,
+    )
+}
+
+pub(crate) fn compute_compaction_threshold_for_model(
+    model: &str,
+    context_window_tokens: u64,
+    auto_compact_token_limit: Option<u64>,
+    auto_compact_window_tokens: Option<u64>,
+    output_reserve: u64,
+) -> u64 {
+    if let Some(limit) = auto_compact_token_limit {
+        return limit.min(context_window_tokens);
+    }
+    let _ = model;
+    let window = auto_compact_window_tokens
+        .unwrap_or(context_window_tokens)
+        .min(context_window_tokens);
+    let reserve = if window > STANDARD_CONTEXT_WINDOW_TOKENS {
+        DEFAULT_COMPACTION_RESERVED_TOKENS.max(output_reserve.saturating_add(13_000))
+    } else {
+        DEFAULT_COMPACTION_RESERVED_TOKENS
+    };
+    if window <= reserve {
+        return window.saturating_mul(95) / 100;
+    }
+    window - reserve
 }

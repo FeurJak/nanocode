@@ -32,7 +32,7 @@ pub enum Step {
 pub struct EncodedState {
     pub json: Box<RawValue>,
 
-    pub records: Vec<nanocode_durability::EncodedPayload>,
+    pub records: Vec<crate::durability_rt::EncodedPayload>,
 }
 
 #[doc(hidden)]
@@ -42,7 +42,7 @@ pub enum JournalWrite {
     Complete {
         step_id: String,
         output: Box<RawValue>,
-        records: Vec<nanocode_durability::EncodedPayload>,
+        records: Vec<crate::durability_rt::EncodedPayload>,
     },
 }
 
@@ -67,7 +67,7 @@ pub struct BeginRequest<'a> {
 
     pub wire: Option<&'a crate::PreparedWire>,
 
-    pub recovery: nanocode_durability::StepRecovery,
+    pub recovery: crate::durability_rt::StepRecovery,
 }
 
 pub struct ClaudeSteer {
@@ -84,6 +84,7 @@ pub struct ClaudeSteer {
 
 pub struct ClaudeContinuation {
     pub(crate) head: Value,
+    #[cfg(not(nanocode_gates_only))]
     pub(crate) pages: Option<crate::agent::ContinuationPages>,
 }
 
@@ -92,6 +93,7 @@ impl ClaudeContinuation {
     pub const fn whole(cursor: Value) -> Self {
         Self {
             head: cursor,
+            #[cfg(not(nanocode_gates_only))]
             pages: None,
         }
     }
@@ -286,9 +288,7 @@ pub trait ClaudeExecutionPolicy: Send + Sync {
                 return Ok(None);
             };
             let input = match begin.wire {
-                Some(wire) => wire
-                    .legacy_durable_input()
-                    .map_err(crate::agent::provider_error)?,
+                Some(wire) => wire.durable_input().map_err(crate::agent::provider_error)?,
                 None => begin.input,
             };
             self.begin_step_encoded(id, begin.step_id, begin.kind, input)
@@ -313,10 +313,28 @@ pub trait ClaudeExecutionPolicy: Send + Sync {
         false
     }
 
+    #[doc(hidden)]
+    fn resumed(&self, _id: &str) -> Option<u32> {
+        None
+    }
+
+    #[doc(hidden)]
+    fn passed(&self, _id: &str, _round: u32) {}
+
+    #[doc(hidden)]
+    fn journals_continuation(&self) -> bool {
+        true
+    }
+
     /// Record keys the last load read from the store, taken once.
     #[doc(hidden)]
     fn take_stored_records(&self) -> Option<std::collections::HashSet<String>> {
         None
+    }
+
+    #[doc(hidden)]
+    fn restored_conversation(&self) -> PolicyFuture<'_, Option<ClaudeContinuation>> {
+        Box::pin(async { Ok(None) })
     }
 
     #[doc(hidden)]
@@ -325,10 +343,16 @@ pub trait ClaudeExecutionPolicy: Send + Sync {
     }
 
     #[doc(hidden)]
+    fn memory_budget(&self) -> Option<nanocode_sync::Budget> {
+        None
+    }
+
+    #[cfg(not(nanocode_gates_only))]
+    #[doc(hidden)]
     fn load_sequence(
         &self,
-        _sequence: nanocode_durability::Sequence,
-    ) -> PolicyFuture<'_, Vec<nanocode_durability::EncodedPayload>> {
+        _sequence: crate::durability_rt::Sequence,
+    ) -> PolicyFuture<'_, Vec<crate::durability_rt::EncodedPayload>> {
         Box::pin(async {
             Err(NanocodeError::UnsupportedCapability {
                 capability: "load_sequence",
@@ -336,11 +360,25 @@ pub trait ClaudeExecutionPolicy: Send + Sync {
         })
     }
 
+    #[cfg(not(nanocode_gates_only))]
+    #[doc(hidden)]
+    fn sequence_references(
+        &self,
+        _sequence: crate::durability_rt::Sequence,
+        _from: usize,
+    ) -> PolicyFuture<'_, Vec<crate::durability_rt::EncodedPayload>> {
+        Box::pin(async {
+            Err(NanocodeError::UnsupportedCapability {
+                capability: "sequence_references",
+            })
+        })
+    }
+
     #[doc(hidden)]
     fn load_records(
         &self,
-        _records: Vec<nanocode_durability::EncodedPayload>,
-    ) -> PolicyFuture<'_, Vec<nanocode_durability::EncodedPayload>> {
+        _records: Vec<crate::durability_rt::EncodedPayload>,
+    ) -> PolicyFuture<'_, Vec<crate::durability_rt::EncodedPayload>> {
         Box::pin(async {
             Err(NanocodeError::UnsupportedCapability {
                 capability: "load_records",
@@ -349,7 +387,7 @@ pub trait ClaudeExecutionPolicy: Send + Sync {
     }
 
     #[doc(hidden)]
-    fn pool(&self, _payload: nanocode_durability::EncodedPayload) -> PolicyFuture<'_, bool> {
+    fn pool(&self, _payload: crate::durability_rt::EncodedPayload) -> PolicyFuture<'_, bool> {
         Box::pin(async { Ok(false) })
     }
 
@@ -382,6 +420,14 @@ pub trait ClaudeExecutionPolicy: Send + Sync {
     fn release(&self, id: String) -> PolicyFuture<'_, ()>;
     fn shutdown(&self) -> PolicyFuture<'_, ()>;
     fn checkpoint(&self, state: Value) -> PolicyFuture<'_, ()>;
+
+    fn snapshot_due(&self, _gates: u64, _bytes: u64) -> PolicyFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
+
+    fn snapshot(&self) -> PolicyFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
 
     fn developer_notices(&self, _id: String) -> PolicyFuture<'_, Vec<(String, String)>> {
         Box::pin(async { Ok(Vec::new()) })
@@ -422,5 +468,10 @@ pub trait ClaudeExecutionPolicy: Send + Sync {
 
     fn branch(&self, _child: &SessionInfo) -> Result<Option<Arc<dyn ClaudeExecutionPolicy>>> {
         Ok(None)
+    }
+
+    #[doc(hidden)]
+    fn facts_store(&self) -> Option<crate::durability_rt::SharedStore> {
+        None
     }
 }

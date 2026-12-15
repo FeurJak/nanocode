@@ -1,4 +1,5 @@
 pub mod identity;
+pub mod turn_types;
 pub use identity::BackendId;
 
 use serde::{Deserialize, Serialize};
@@ -8,6 +9,8 @@ mod fields;
 pub mod preview;
 pub mod pricing;
 pub mod responses;
+#[doc(hidden)]
+pub mod sim;
 pub mod tools;
 pub use responses::{ContentItem, FunctionOutputContent, ResponseEvent, ResponseItem};
 
@@ -28,6 +31,9 @@ pub enum Model {
     Terra,
 
     Luna,
+
+    #[serde(rename = "gpt-6.3-astra")]
+    Astra63,
 
     #[default]
     #[serde(rename = "gpt-6.2-astra")]
@@ -126,7 +132,8 @@ impl<'de> Deserialize<'de> for CustomModel {
 }
 
 impl Model {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
+        Self::Astra63,
         Self::Astra62,
         Self::Sol62,
         Self::Astra,
@@ -138,7 +145,8 @@ impl Model {
     #[must_use]
     pub const fn default_thinking(self) -> Thinking {
         match self {
-            Self::Astra62
+            Self::Astra63
+            | Self::Astra62
             | Self::Sol62
             | Self::Astra
             | Self::Sol
@@ -159,6 +167,7 @@ impl Model {
             Self::Sol => "gpt-6.1-sol",
             Self::Terra => "gpt-6.1-terra",
             Self::Luna => "gpt-6-luna",
+            Self::Astra63 => "gpt-6.3-astra",
             Self::Astra62 => "gpt-6.2-astra",
             Self::Astra => "gpt-6-astra",
             Self::Glm53 => "@cf/zai-org/glm-5.3",
@@ -181,10 +190,13 @@ impl Model {
             Self::Glm53 | Self::Mimo => {
                 matches!(thinking, Thinking::Low | Thinking::Medium | Thinking::High)
             }
-            Self::Luna | Self::Custom(_) => !matches!(thinking, Thinking::Ultra),
-            Self::Terra => true,
+            Self::Luna | Self::Custom(_) => {
+                !matches!(thinking, Thinking::Ultra | Thinking::Persistent)
+            }
+            Self::Terra => !matches!(thinking, Thinking::Persistent),
+            Self::Astra63 => !matches!(thinking, Thinking::None),
             Self::Astra62 | Self::Sol62 | Self::Astra | Self::Sol | Self::DaybreakBlue => {
-                !matches!(thinking, Thinking::None)
+                !matches!(thinking, Thinking::None | Thinking::Persistent)
             }
         }
     }
@@ -192,7 +204,7 @@ impl Model {
     #[must_use]
     pub const fn multi_agent_thinking(self) -> Option<Thinking> {
         match self {
-            Self::Astra62 | Self::Sol62 | Self::Astra | Self::Sol | Self::Terra => {
+            Self::Astra63 | Self::Astra62 | Self::Sol62 | Self::Astra | Self::Sol | Self::Terra => {
                 Some(Thinking::Xhigh)
             }
             _ => None,
@@ -210,7 +222,7 @@ impl Model {
         if self.supports_thinking(Thinking::Max) {
             return Thinking::Max;
         }
-        let mut index = Thinking::ALL.len() - 1;
+        let mut index = Thinking::Ultra as usize;
         while index > 0 {
             index -= 1;
             if self.supports_thinking(Thinking::ALL[index]) {
@@ -247,7 +259,8 @@ impl Model {
     pub const fn requests_reasoning_summary(self) -> bool {
         !matches!(
             self,
-            Self::Astra62
+            Self::Astra63
+                | Self::Astra62
                 | Self::Sol62
                 | Self::Astra
                 | Self::Sol
@@ -261,7 +274,8 @@ impl Model {
     pub const fn supports_reasoning_effort_updates(self) -> bool {
         matches!(
             self,
-            Self::Astra62
+            Self::Astra63
+                | Self::Astra62
                 | Self::Sol62
                 | Self::Astra
                 | Self::Sol
@@ -292,6 +306,17 @@ impl Model {
     }
 
     #[must_use]
+    pub const fn default_context_window_tokens(self) -> u64 {
+        match self {
+            Self::Sol62 | Self::Sol | Self::Terra | Self::Astra63 | Self::Astra62 | Self::Astra => {
+                SOL_CONTEXT_WINDOW_TOKENS
+            }
+            Self::Custom(model) => custom_context_window_tokens(model.as_str().as_bytes()),
+            _ => CONTEXT_WINDOW_TOKENS,
+        }
+    }
+
+    #[must_use]
     pub const fn context_window_limit(self) -> Option<u64> {
         match self {
             Self::Custom(_) => None,
@@ -314,6 +339,7 @@ impl Model {
             "gpt-6.1-sol" => Some(Self::Sol),
             "gpt-6.1-terra" | "terra" => Some(Self::Terra),
             "gpt-6-luna" | "luna" => Some(Self::Luna),
+            "gpt-6.3-astra" => Some(Self::Astra63),
             "gpt-6.2-astra" | "astra" => Some(Self::Astra62),
             "gpt-6-astra" => Some(Self::Astra),
             "@cf/zai-org/glm-5.3" | "glm-5.3" | "glm53" => Some(Self::Glm53),
@@ -336,7 +362,50 @@ impl FromStr for Model {
     }
 }
 
+const fn starts_with_ignore_ascii_case(haystack: &[u8], prefix: &[u8]) -> bool {
+    if haystack.len() < prefix.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < prefix.len() {
+        if !haystack[index].eq_ignore_ascii_case(&prefix[index]) {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+const fn strip_prefix_ignore_ascii_case<'a>(haystack: &'a [u8], prefix: &[u8]) -> &'a [u8] {
+    if starts_with_ignore_ascii_case(haystack, prefix) {
+        haystack.split_at(prefix.len()).1
+    } else {
+        haystack
+    }
+}
+
+const fn custom_context_window_tokens(raw: &[u8]) -> u64 {
+    let model = strip_prefix_ignore_ascii_case(raw, b"anthropic/");
+    if !starts_with_ignore_ascii_case(model, b"claude-") {
+        return CONTEXT_WINDOW_TOKENS;
+    }
+    if starts_with_ignore_ascii_case(model, b"claude-opus-5")
+        || starts_with_ignore_ascii_case(model, b"claude-sonnet-5")
+        || starts_with_ignore_ascii_case(model, b"claude-fable-5")
+        || starts_with_ignore_ascii_case(model, b"claude-haiku-5")
+        || starts_with_ignore_ascii_case(model, b"claude-mythos-5")
+        || starts_with_ignore_ascii_case(model, b"claude-opus-4-8")
+        || starts_with_ignore_ascii_case(model, b"claude-opus-4-7")
+    {
+        1_000_000
+    } else {
+        200_000
+    }
+}
+
 pub const CONTEXT_WINDOW_TOKENS: u64 = 272_000;
+
+pub const SOL_CONTEXT_WINDOW_TOKENS: u64 = 500_000;
 
 pub const MAX_CONTEXT_WINDOW_TOKENS: u64 = 872_000;
 
@@ -727,10 +796,12 @@ pub enum Thinking {
     Max,
 
     Ultra,
+
+    Persistent,
 }
 
 impl Thinking {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::None,
         Self::Low,
         Self::Medium,
@@ -738,6 +809,7 @@ impl Thinking {
         Self::Xhigh,
         Self::Max,
         Self::Ultra,
+        Self::Persistent,
     ];
 
     #[must_use]
@@ -750,6 +822,22 @@ impl Thinking {
             Self::Xhigh => "xhigh",
             Self::Max => "max",
             Self::Ultra => "ultra",
+            Self::Persistent => "persistent",
+        }
+    }
+
+    #[must_use]
+    pub const fn request_value(self) -> &'static str {
+        match self {
+            Self::Persistent => "disabled",
+            _ => self.as_str(),
+        }
+    }
+
+    pub fn from_request_value(value: &str) -> Result<Self, String> {
+        match value {
+            "disabled" => Ok(Self::Persistent),
+            _ => value.parse(),
         }
     }
 }
@@ -772,8 +860,9 @@ impl FromStr for Thinking {
             "xhigh" => Ok(Self::Xhigh),
             "max" => Ok(Self::Max),
             "ultra" => Ok(Self::Ultra),
+            "persistent" => Ok(Self::Persistent),
             _ => Err(format!(
-                "invalid reasoning effort {value:?}; expected none, low, medium, high, xhigh, max, or ultra"
+                "invalid reasoning effort {value:?}; expected none, low, medium, high, xhigh, max, ultra, or persistent"
             )),
         }
     }

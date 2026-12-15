@@ -80,7 +80,9 @@ fn declares_custom(tool: &ToolDefinition) -> bool {
     match tool {
         ToolDefinition::Custom { .. } => true,
         ToolDefinition::Namespace { tools, .. } => tools.iter().any(declares_custom),
-        ToolDefinition::Function { .. } | ToolDefinition::ToolSearch { .. } => false,
+        ToolDefinition::Function { .. }
+        | ToolDefinition::ToolSearch { .. }
+        | ToolDefinition::WebSearch { .. } => false,
     }
 }
 
@@ -120,7 +122,9 @@ fn function_tool(tool: &ToolDefinition) -> ToolDefinition {
             description: description.clone(),
             tools: tools.iter().map(function_tool).collect(),
         },
-        ToolDefinition::Function { .. } | ToolDefinition::ToolSearch { .. } => tool.clone(),
+        ToolDefinition::Function { .. }
+        | ToolDefinition::ToolSearch { .. }
+        | ToolDefinition::WebSearch { .. } => tool.clone(),
     }
 }
 
@@ -163,7 +167,9 @@ impl FreeformCalls {
                         collect(tools, Some(name), child);
                     }
                 }
-                ToolDefinition::Function { .. } | ToolDefinition::ToolSearch { .. } => {}
+                ToolDefinition::Function { .. }
+                | ToolDefinition::ToolSearch { .. }
+                | ToolDefinition::WebSearch { .. } => {}
             }
         }
         let mut tools = HashSet::new();
@@ -358,7 +364,7 @@ fn escape(text: &str) -> Option<(String, usize)> {
     Some((decoded, length))
 }
 
-fn final_input(arguments: &str) -> Option<String> {
+pub(crate) fn final_input(arguments: &str) -> Option<String> {
     match serde_json::from_str::<Value>(arguments) {
         Ok(Value::Object(mut arguments)) => match arguments.remove("input") {
             Some(Value::String(input)) => Some(input),

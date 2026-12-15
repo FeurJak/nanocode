@@ -18,6 +18,7 @@ pub mod crc32;
 mod decimal;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub mod entry;
+pub mod environment;
 mod exclusive;
 mod grow;
 mod inline;
@@ -39,8 +40,10 @@ pub mod sha1;
 pub mod sha256;
 pub mod sha512;
 mod stack;
+pub mod steal;
 mod swap;
 pub mod teddy;
+mod tip;
 #[cfg(target_os = "macos")]
 pub mod trust_settings;
 #[cfg(unix)]
@@ -72,12 +75,19 @@ pub use pin::{Scope, Scoped};
 pub use random::fill_random;
 pub use stack::current_thread_stack_remaining_bytes;
 pub use swap::{AsRaw, Enclosed, Guard, Pointer, Swap, SwapOption, Swapped};
+pub use tip::TipVec;
 pub use waker::AtomicWaker;
 pub use zero::{zero, zero_vec};
 
 #[macro_export]
 macro_rules! main {
     ($run:path) => {
+        $crate::main!($run, take = []);
+    };
+    ($run:path, take = [$($name:expr),* $(,)?]) => {
+        $crate::main!($run, take = [$($name),*], split = $crate::entry::split_read_only_segments);
+    };
+    ($run:path, take = [$($name:expr),* $(,)?], split = $split:path) => {
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         #[unsafe(no_mangle)]
         extern "C" fn main(
@@ -85,11 +95,14 @@ macro_rules! main {
             arguments: *const *const $crate::libc::c_char,
         ) -> $crate::libc::c_int {
             $crate::entry::prepare(count, arguments);
+            $crate::environment::take_before_threads(&[$($name),*]);
+            $split();
             $crate::entry::exit($run())
         }
 
         #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
         fn main() -> ::std::process::ExitCode {
+            $crate::environment::take_before_threads(&[$($name),*]);
             $run()
         }
     };

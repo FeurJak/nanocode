@@ -104,8 +104,18 @@ pub trait ExecutionPolicy: Send + Sync {
         None
     }
 
+    #[doc(hidden)]
+    fn facts_store(&self) -> Option<nanocode_durability::SharedStore> {
+        None
+    }
+
     fn commits_initial(&self) -> bool {
         false
+    }
+
+    #[doc(hidden)]
+    fn logical_turn(&self) -> Option<(u64, Option<String>)> {
+        None
     }
 
     fn branch(&self, _child: &crate::SessionInfo) -> Result<Option<Arc<dyn ExecutionPolicy>>> {
@@ -226,6 +236,7 @@ pub trait ExecutionPolicy: Send + Sync {
         })
     }
 
+    #[allow(clippy::type_complexity)]
     fn carry_steers<'a>(
         &'a self,
         _operation_id: String,
@@ -424,6 +435,13 @@ impl ExecutionConfig {
         self.policy = Some(ExecutionPolicyRecipe::PerAgent(factory));
     }
 
+    pub(crate) const fn for_facts_child(&self) -> Self {
+        Self {
+            platform: self.platform.for_new_thread(),
+            policy: None,
+        }
+    }
+
     pub(crate) fn for_new_thread(
         &self,
         operation: &'static str,
@@ -579,15 +597,21 @@ impl Execution {
             .and_then(|policy| policy.durable_state_id())
     }
 
+    pub(crate) fn facts_store(&self) -> Option<nanocode_durability::SharedStore> {
+        self.policy.as_ref().and_then(|policy| policy.facts_store())
+    }
+
     pub(crate) async fn admit<T: Serialize + ?Sized>(
         &self,
         operation_id: &str,
         input: &T,
     ) -> Result<AdmittedExecution> {
-        let policy = self
-            .policy
-            .as_ref()
-            .ok_or(NanocodeError::ExecutionPolicyNotConfigured)?;
+        let Some(policy) = &self.policy else {
+            if crate::sim::mutated(crate::sim::Mutation::IdentifiedRefused) {
+                return Err(NanocodeError::ExecutionPolicyNotConfigured);
+            }
+            return Ok(AdmittedExecution::Execute);
+        };
         let input = encode(input)?;
         Ok(map_admission(
             policy.admit(operation_id.to_owned(), input).await?,
@@ -638,10 +662,9 @@ impl Execution {
         candidate_operation_id: String,
         input: &T,
     ) -> Result<(String, AdmittedExecution)> {
-        let policy = self
-            .policy
-            .as_ref()
-            .ok_or(NanocodeError::ExecutionPolicyNotConfigured)?;
+        let Some(policy) = &self.policy else {
+            return Ok((candidate_operation_id, AdmittedExecution::Execute));
+        };
         let (operation_id, admission) = policy
             .admit_automatic(candidate_operation_id, encode(input)?)
             .await?;
@@ -666,10 +689,9 @@ impl Execution {
         operation_id: &str,
         input: &T,
     ) -> Result<()> {
-        let policy = self
-            .policy
-            .as_ref()
-            .ok_or(NanocodeError::ExecutionPolicyNotConfigured)?;
+        let Some(policy) = &self.policy else {
+            return Ok(());
+        };
         cancel_with_reclaim(policy, operation_id.to_owned(), Some(encode(input)?), None).await
     }
 
@@ -801,6 +823,12 @@ impl Execution {
         self.policy
             .as_ref()
             .is_some_and(|policy| policy.commits_initial())
+    }
+
+    pub(crate) fn logical_turn(&self) -> Option<(u64, Option<String>)> {
+        self.policy
+            .as_ref()
+            .and_then(|policy| policy.logical_turn())
     }
 
     pub(crate) async fn commit_initial_checkpoint(
@@ -986,6 +1014,14 @@ impl ExecutionSteps {
 
     pub(crate) fn facts(&self) -> Option<&crate::durability::CodexFacts> {
         self.policy.facts()
+    }
+
+    pub(crate) async fn resumes_from_facts(&self) -> Result<bool> {
+        Ok(self
+            .policy
+            .continuation(self.operation_id.clone())
+            .await?
+            .is_some())
     }
 
     pub(crate) async fn continuation<T: DeserializeOwned>(

@@ -128,6 +128,10 @@ pub trait Files {
         Err(io::ErrorKind::Unsupported.into())
     }
 
+    fn has_links(&self) -> bool {
+        false
+    }
+
     /// The hard-link group of the file at `path` and how many names it has, or
     /// `None` when it has only its own.
     fn links(&self, _path: &[u8], _follow: bool) -> Option<(u64, u64)> {
@@ -281,44 +285,100 @@ enum Program {
     Version,
 }
 
+#[derive(Default)]
+struct Flags {
+    unbuffered: bool,
+    isolated: bool,
+    no_site: bool,
+    no_env: bool,
+    safe_path: bool,
+}
+
 struct Invocation {
     program: Program,
     argv: Vec<String>,
-    /// -u: stdout written through, not held until it fills or the program ends.
-    unbuffered: bool,
+    flags: Flags,
+}
+
+fn parse_short_flags(
+    option: &str,
+    rest: &mut std::slice::Iter<'_, String>,
+    flags: &mut Flags,
+) -> Result<Option<Program>, String> {
+    let chars = option[1..].char_indices();
+    for (offset, flag) in chars {
+        let tail = &option[1 + offset + flag.len_utf8()..];
+        match flag {
+            'c' => {
+                let code = if !tail.is_empty() {
+                    tail.to_owned()
+                } else {
+                    rest.next()
+                        .ok_or("Argument expected for the -c option")?
+                        .clone()
+                };
+                return Ok(Some(Program::Command(code)));
+            }
+            'm' => {
+                let module = if !tail.is_empty() {
+                    tail.to_owned()
+                } else {
+                    rest.next()
+                        .ok_or("Argument expected for the -m option")?
+                        .clone()
+                };
+                return Ok(Some(Program::Module(module)));
+            }
+            'W' | 'X' => {
+                if tail.is_empty() {
+                    rest.next();
+                }
+                return Ok(None);
+            }
+            'u' => flags.unbuffered = true,
+            'I' => {
+                flags.isolated = true;
+                flags.no_env = true;
+                flags.safe_path = true;
+            }
+            'S' => flags.no_site = true,
+            'E' => flags.no_env = true,
+            'P' => flags.safe_path = true,
+            'B' | 's' | 'O' | 'q' | 'b' | 'd' | 'R' => {}
+            'V' => return Ok(Some(Program::Version)),
+            _ => return Err(format!("Unknown option: {option}")),
+        }
+    }
+    Ok(None)
 }
 
 fn invocation(args: &[String]) -> Result<Invocation, String> {
     let mut rest = args.iter();
-    let mut unbuffered = false;
+    let mut flags = Flags::default();
     while let Some(arg) = rest.next() {
         let program = match arg.as_str() {
-            "-c" => {
-                let code = rest.next().ok_or("Argument expected for the -c option")?;
-                Program::Command(code.clone())
-            }
-            "-m" => {
-                let module = rest.next().ok_or("Argument expected for the -m option")?;
-                Program::Module(module.clone())
-            }
+            "--" => match rest.next() {
+                Some(path) if path == "-" => Program::Stdin,
+                Some(path) => Program::File(path.clone()),
+                None => break,
+            },
             "-" => Program::Stdin,
             "-V" | "--version" => Program::Version,
-            "-W" | "-X" => {
-                rest.next();
-                continue;
+            option if option.starts_with("--") => return Err(format!("Unknown option: {option}")),
+            option if option.starts_with('-') => {
+                let Some(program) = parse_short_flags(option, &mut rest, &mut flags)? else {
+                    continue;
+                };
+                program
             }
-            "-u" => {
-                unbuffered = true;
-                continue;
-            }
-            "-B" | "-E" | "-s" | "-S" | "-I" | "-O" | "-OO" | "-q" | "-b" | "-P" => continue,
-            option if option.starts_with('-') => return Err(format!("Unknown option: {option}")),
             path => Program::File(path.to_owned()),
         };
         let first = match &program {
             Program::Command(_) => "-c",
-            Program::Module(module) => module,
-            Program::Stdin | Program::File(_) | Program::Version => arg,
+            Program::Module(module) => module.as_str(),
+            Program::File(path) => path.as_str(),
+            Program::Stdin => "-",
+            Program::Version => arg.as_str(),
         };
         let argv = std::iter::once(first.to_owned())
             .chain(rest.cloned())
@@ -326,13 +386,13 @@ fn invocation(args: &[String]) -> Result<Invocation, String> {
         return Ok(Invocation {
             program,
             argv,
-            unbuffered,
+            flags,
         });
     }
     Ok(Invocation {
         program: Program::Stdin,
         argv: vec![String::new()],
-        unbuffered,
+        flags,
     })
 }
 
@@ -424,15 +484,29 @@ impl Python {
     }
 
     pub fn run(&self, run: Run, files: Rc<dyn Files>) -> Ran {
-        let refused = |message: String| Ran {
-            ended: Ended::Exited(2),
-            stdout: Vec::new(),
-            stderr: format!("python3: {message}\n").into_bytes(),
-            order: Vec::new(),
-            changes: Changes::default(),
-            steps: 0,
-            held: Held::default(),
-            kept: Kept::default(),
+        self.run_inner(run, files, false).0
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn run_recoverable(&self, run: Run, files: Rc<dyn Files>) -> (Ran, Option<Run>) {
+        self.run_inner(run, files, true)
+    }
+
+    fn run_inner(&self, run: Run, files: Rc<dyn Files>, recover: bool) -> (Ran, Option<Run>) {
+        let refused = |message: String| {
+            (
+                Ran {
+                    ended: Ended::Exited(2),
+                    stdout: Vec::new(),
+                    stderr: format!("python3: {message}\n").into_bytes(),
+                    order: Vec::new(),
+                    changes: Changes::default(),
+                    steps: 0,
+                    held: Held::default(),
+                    kept: Kept::default(),
+                },
+                None,
+            )
         };
         if !run.cwd.starts_with(b"/") {
             return refused("the working directory is not an absolute path".to_owned());
@@ -463,25 +537,36 @@ impl Python {
                 (ended, left)
             });
         let kept = region::leave();
-        let state = entered.leave();
+        let mut state = entered.leave();
         let steps = state.spent(left);
-        Ran {
+        let ran = Ran {
             ended: match state.refused {
                 _ if state.cancelled => Ended::Cancelled,
                 Some(limit) => Ended::Refused(limit),
-                // A process's status is one byte, as in exit() below.
                 None => state
                     .exited
                     .map_or(ended, |code| Ended::Exited(code & 0xff)),
             },
-            stdout: state.stdout,
-            stderr: state.stderr,
-            order: state.order,
-            changes: state.changes,
+            stdout: std::mem::take(&mut state.stdout),
+            stderr: std::mem::take(&mut state.stderr),
+            order: std::mem::take(&mut state.order),
+            changes: std::mem::take(&mut state.changes),
             steps,
             held: state.held_at_refusal,
             kept,
-        }
+        };
+        #[cfg(not(target_family = "wasm"))]
+        let recovered = if recover && capi::take_extension_blocked() {
+            Some(state.into_run())
+        } else {
+            None
+        };
+        #[cfg(target_family = "wasm")]
+        let recovered = {
+            let _ = recover;
+            None
+        };
+        (ran, recovered)
     }
 
     fn execute(&self, vm: &VirtualMachine, invocation: &Invocation) -> Ended {
@@ -529,19 +614,22 @@ impl Python {
             }
             Prepared::Exited(code) => return Ended::Exited(code),
         };
-        let names = imports::top_level(&source)
-            .into_iter()
-            .map(|name| vm.ctx.new_str(name).into())
-            .collect();
-        let missing = self.missing(vm, "_missing", vm.ctx.new_list(names).into());
-        // A budget that stopped while looking for the imports (a file the host has
-        // yet to fetch, a cancel, a limit) ends the run here: the script must not
-        // start on a machine that refuses every step.
-        if vm.stopped.borrow().is_some() {
-            return Ended::Exited(1);
-        }
-        if !missing.is_empty() {
-            return Ended::Needs(missing);
+        let top_level = imports::top_level(&source);
+        if !top_level.is_empty() {
+            let names = top_level
+                .into_iter()
+                .map(|name| vm.ctx.new_str(name).into())
+                .collect();
+            let missing = self.missing(vm, "_missing", vm.ctx.new_list(names).into());
+            // A budget that stopped while looking for the imports (a file the host has
+            // yet to fetch, a cancel, a limit) ends the run here: the script must not
+            // start on a machine that refuses every step.
+            if vm.stopped.borrow().is_some() {
+                return Ended::Exited(1);
+            }
+            if !missing.is_empty() {
+                return Ended::Needs(missing);
+            }
         }
         let result = vm.new_scope_with_main().and_then(|scope| {
             if let Program::File(_) = &invocation.program {
@@ -605,13 +693,14 @@ impl Python {
         }
         // CPython 3.12 runs a directory by its __main__.py with the directory
         // first on sys.path, and a module from -m with the working directory there.
-        let directory = match &invocation.program {
-            Program::File(path) => matches!(
-                host::source(path),
-                Err(error) if error.kind() == io::ErrorKind::IsADirectory
-            ),
-            _ => false,
+        let initial_source = match &invocation.program {
+            Program::File(path) => Some(host::source(path)),
+            _ => None,
         };
+        let directory = matches!(
+            &initial_source,
+            Some(Err(error)) if error.kind() == io::ErrorKind::IsADirectory
+        );
         let first = match &invocation.program {
             Program::File(path) if directory => path.as_str(),
             Program::File(path) => path.rfind('/').map_or(".", |cut| &path[..cut.max(1)]),
@@ -624,11 +713,12 @@ impl Python {
             .map(|arg| vm.ctx.new_str(arg.as_str()).into())
             .collect();
         let first = vm.ctx.new_str(first);
-        self.call(
-            vm,
-            "_start",
-            (vm.ctx.new_list(argv), first, invocation.unbuffered),
-        )?;
+        let flags = u8::from(invocation.flags.unbuffered)
+            | (u8::from(invocation.flags.isolated) << 1)
+            | (u8::from(invocation.flags.no_site) << 2)
+            | (u8::from(invocation.flags.no_env) << 3)
+            | (u8::from(invocation.flags.safe_path) << 4);
+        self.call(vm, "_start", (vm.ctx.new_list(argv), first, flags))?;
         let decoded = |source: Vec<u8>, name: &str| match String::from_utf8(source) {
             Ok(source) => Prepared::Source(source, name.to_owned()),
             Err(_) => {
@@ -659,7 +749,7 @@ impl Python {
                     }
                 }
             }
-            Program::File(path) => match host::source(path) {
+            Program::File(path) => match initial_source.unwrap_or_else(|| host::source(path)) {
                 // A zip archive runs its __main__ with the archive first on sys.path.
                 Ok(source) if source.starts_with(b"PK\x03\x04") => Prepared::Source(
                     format!(

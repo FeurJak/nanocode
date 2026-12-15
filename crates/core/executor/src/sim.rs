@@ -12,6 +12,11 @@ pub enum Mutation {
     StaleWaiters,
     StrandsRefused,
     RefusesServed,
+    UnchainedSearch,
+    StrayWake,
+    ForeignDrive,
+    Unroused,
+    StrandsBlocked,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -36,6 +41,10 @@ pub(crate) fn pause() {
     if nanos > 0 {
         std::thread::sleep(Duration::from_nanos(nanos));
     }
+}
+
+pub fn rescue() {
+    crate::reactor::rescue();
 }
 
 pub fn refuse_threads(count: u64) {

@@ -137,6 +137,7 @@ impl ClaudeModel {
             Self::Opus55
                 | Self::Sonnet55
                 | Self::Haiku55
+                | Self::Fable55
                 | Self::Fable52
                 | Self::Mythos52
                 | Self::Fable51
@@ -227,6 +228,14 @@ impl ModelSelection {
         &self.model
     }
 
+    pub fn is_openai_model(&self) -> bool {
+        is_openai_model(&self.model)
+    }
+
+    pub fn is_anthropic_model(&self) -> bool {
+        is_anthropic_model(&self.model)
+    }
+
     pub fn default_thinking(&self) -> Thinking {
         self.capabilities(ModelTransport::Native).default_thinking()
     }
@@ -256,13 +265,23 @@ impl ModelSelection {
             }
             bits
         }
+        let known_codex = self
+            .as_codex()
+            .filter(|model| !model.is_custom())
+            .or_else(|| Model::known(&self.model));
+        let known_claude = self
+            .as_claude()
+            .or_else(|| self.model.parse::<ClaudeModel>().ok());
         let (thinking, default_thinking, fast_mode, ultrafast, pro) =
-            match (self.as_codex(), self.as_claude(), transport) {
-                (Some(model), _, _) => {
+            match (known_codex, known_claude, self.as_codex(), transport) {
+                (Some(model), _, _, _) | (Option::None, Option::None, Some(model), _) => {
                     let mut bits = 0;
                     let mut index = 0;
                     while index < Thinking::ALL.len() {
-                        if model.supports_thinking(Thinking::ALL[index]) {
+                        if model.supports_thinking(Thinking::ALL[index])
+                            && (Thinking::ALL[index] != Thinking::Persistent
+                                || self.backend == BackendId::Codex)
+                        {
                             bits |= thinking_bit(Thinking::ALL[index]);
                         }
                         index += 1;
@@ -272,7 +291,8 @@ impl ModelSelection {
                         model.default_thinking(),
                         matches!(
                             model,
-                            Model::Astra62
+                            Model::Astra63
+                                | Model::Astra62
                                 | Model::Sol62
                                 | Model::Astra
                                 | Model::Sol
@@ -288,9 +308,10 @@ impl ModelSelection {
                         model.supports_reasoning_mode(ReasoningMode::Pro),
                     )
                 }
-                (_, Some(ClaudeModel::Haiku45), _) => (set(&[None]), None, false, false, false),
-
-                (_, Some(model), ModelTransport::Native) => (
+                (Option::None, Some(ClaudeModel::Haiku45), _, _) => {
+                    (set(&[None]), None, false, false, false)
+                }
+                (Option::None, Some(model), _, ModelTransport::Native) => (
                     match model {
                         ClaudeModel::Opus46 | ClaudeModel::Sonnet46 => {
                             set(&[None, Low, Medium, High, Max])
@@ -299,7 +320,10 @@ impl ModelSelection {
                         _ => set(&[Low, Medium, High, Xhigh, Max]),
                     },
                     match model {
-                        ClaudeModel::Opus55 | ClaudeModel::Haiku55 => Medium,
+                        ClaudeModel::Opus55
+                        | ClaudeModel::Sonnet55
+                        | ClaudeModel::Fable52
+                        | ClaudeModel::Haiku55 => Medium,
                         _ => High,
                     },
                     matches!(
@@ -309,8 +333,7 @@ impl ModelSelection {
                     false,
                     false,
                 ),
-
-                (_, Some(_), ModelTransport::Managed) => {
+                (Option::None, Some(_), _, ModelTransport::Managed) => {
                     (set(&[Low, Medium, High]), Medium, false, false, false)
                 }
                 _ if self.backend.as_str() == "antigravity" => {
@@ -343,7 +366,13 @@ impl ModelSelection {
                     };
                     (thinking, default_thinking, false, false, false)
                 }
-                _ => (set(&Thinking::ALL), Medium, false, false, false),
+                _ => (
+                    set(&Thinking::ALL) & !thinking_bit(Thinking::Persistent),
+                    Medium,
+                    false,
+                    false,
+                    false,
+                ),
             };
         ModelCapabilities {
             model: self.clone(),
@@ -358,6 +387,25 @@ impl ModelSelection {
 
     pub fn display_name(&self) -> &'static str {
         display_name(self)
+    }
+
+    pub fn description(&self) -> Option<&'static str> {
+        match self.as_codex()? {
+            Model::Astra63 => Some("Our most capable and intuitive model."),
+            Model::Sol62 => Some("Fast, go-to model for coding and everyday work."),
+            Model::Astra62 | Model::Astra => {
+                Some("Previous generation model for complex coding and professional work.")
+            }
+            Model::Sol => Some("Previous generation model for coding and everyday work."),
+            Model::Terra => {
+                Some("Efficient model that excels at visual understanding and computer use.")
+            }
+            Model::Luna => Some("Fast and affordable model for easier tasks."),
+            Model::DaybreakBlue => {
+                Some("Latest frontier agentic coding model for broad defensive cybersecurity work.")
+            }
+            _ => None,
+        }
     }
 
     pub fn for_family(family: HarnessFamily) -> impl Iterator<Item = Self> {
@@ -606,30 +654,67 @@ pub fn model_catalog(transport: ModelTransport) -> impl Iterator<Item = ModelInf
         .map(move |model| ModelInfo::new(&model.capabilities(transport)))
 }
 
+pub fn is_openai_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let name = lower.strip_prefix("openai/").unwrap_or(lower.as_str());
+    name.starts_with("gpt")
+        || name.starts_with("o1")
+        || name.starts_with("o3")
+        || name.starts_with("o4")
+        || name.starts_with("codex")
+        || name.starts_with("chatgpt-")
+        || matches!(name, "sol" | "terra" | "luna" | "astra" | "daybreak-blue")
+}
+
+pub fn is_anthropic_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let name = lower.strip_prefix("anthropic/").unwrap_or(lower.as_str());
+    name.starts_with("claude")
+        || lower.contains("/claude")
+        || name == "opus"
+        || name.starts_with("opus-")
+        || name == "sonnet"
+        || name.starts_with("sonnet-")
+        || name == "haiku"
+        || name.starts_with("haiku-")
+        || name == "fable"
+        || name.starts_with("fable-")
+        || name == "mythos"
+        || name.starts_with("mythos-")
+}
+
 fn display_name(model: &ModelSelection) -> &'static str {
-    match (model.as_codex(), model.as_claude()) {
-        (Some(Model::Sol62), _) => "GPT-6.2 Sol",
-        (Some(Model::Sol), _) => "GPT-6.1 Sol",
-        (Some(Model::Terra), _) => "GPT-6.1 Terra",
-        (Some(Model::Luna), _) => "GPT-6 Luna",
-        (Some(Model::Astra62), _) => "GPT-6.2 Astra",
-        (Some(Model::Astra), _) => "GPT-6 Astra",
-        (Some(Model::Glm53), _) => "GLM-5.3",
-        (Some(Model::Kimi), _) => "Kimi K3",
-        (Some(Model::Mimo), _) => "MiMo V2.6 Pro",
-        (Some(Model::DaybreakBlue), _) => "GPT Daybreak Blue",
-        (Some(Model::Custom(model)), _) => model.as_str(),
-        (_, Some(ClaudeModel::Opus55)) => "Claude Opus 5.5",
-        (_, Some(ClaudeModel::Sonnet55)) => "Claude Sonnet 5.5",
-        (_, Some(ClaudeModel::Haiku55)) => "Claude Haiku 5.5",
-        (_, Some(ClaudeModel::Fable55)) => "Claude Fable 5.5",
-        (_, Some(ClaudeModel::Fable52)) => "Claude Fable 5.2",
-        (_, Some(ClaudeModel::Mythos52)) => "Claude Mythos 5.2",
-        (_, Some(ClaudeModel::Fable51)) => "Claude Fable 5.1",
-        (_, Some(ClaudeModel::Mythos51)) => "Claude Mythos 5.1",
-        (_, Some(ClaudeModel::Opus46)) => "Claude Opus 4.6",
-        (_, Some(ClaudeModel::Sonnet46)) => "Claude Sonnet 4.6",
-        (_, Some(ClaudeModel::Haiku45)) => "Claude Haiku 4.5",
+    let known_codex = model
+        .as_codex()
+        .filter(|known| !known.is_custom())
+        .or_else(|| Model::known(&model.model));
+    let known_claude = model
+        .as_claude()
+        .or_else(|| model.model.parse::<ClaudeModel>().ok());
+    match (known_codex, known_claude, model.as_codex()) {
+        (Some(Model::Sol62), _, _) => "GPT-6.2 Sol",
+        (Some(Model::Sol), _, _) => "GPT-6.1 Sol",
+        (Some(Model::Terra), _, _) => "GPT-6.1 Terra",
+        (Some(Model::Luna), _, _) => "GPT-6 Luna",
+        (Some(Model::Astra63), _, _) => "GPT-6.3 Astra",
+        (Some(Model::Astra62), _, _) => "GPT-6.2 Astra",
+        (Some(Model::Astra), _, _) => "GPT-6 Astra",
+        (Some(Model::Glm53), _, _) => "GLM-5.3",
+        (Some(Model::Kimi), _, _) => "Kimi K3",
+        (Some(Model::Mimo), _, _) => "MiMo V2.6 Pro",
+        (Some(Model::DaybreakBlue), _, _) => "GPT Daybreak Blue",
+        (_, Some(ClaudeModel::Opus55), _) => "Claude Opus 5.5",
+        (_, Some(ClaudeModel::Sonnet55), _) => "Claude Sonnet 5.5",
+        (_, Some(ClaudeModel::Haiku55), _) => "Claude Haiku 5.5",
+        (_, Some(ClaudeModel::Fable55), _) => "Claude Fable 5.5",
+        (_, Some(ClaudeModel::Fable52), _) => "Claude Fable 5.2",
+        (_, Some(ClaudeModel::Mythos52), _) => "Claude Mythos 5.2",
+        (_, Some(ClaudeModel::Fable51), _) => "Claude Fable 5.1",
+        (_, Some(ClaudeModel::Mythos51), _) => "Claude Mythos 5.1",
+        (_, Some(ClaudeModel::Opus46), _) => "Claude Opus 4.6",
+        (_, Some(ClaudeModel::Sonnet46), _) => "Claude Sonnet 4.6",
+        (_, Some(ClaudeModel::Haiku45), _) => "Claude Haiku 4.5",
+        (_, _, Some(Model::Custom(model))) => model.as_str(),
         _ => "The selected model",
     }
 }
@@ -686,13 +771,15 @@ impl FromStr for ModelSelection {
 
 impl Serialize for ModelSelection {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if self
+        let bare_codex = self
             .as_codex()
             .is_some_and(|model| model.as_str() == self.as_str())
-            || self
-                .as_claude()
-                .is_some_and(|model| model.as_str() == self.as_str())
-        {
+            && self.as_str().parse::<ClaudeModel>().is_err()
+            && !self.as_str().starts_with("gemini-");
+        let bare_claude = self
+            .as_claude()
+            .is_some_and(|model| model.as_str() == self.as_str());
+        if bare_codex || bare_claude {
             serializer.serialize_str(self.as_str())
         } else {
             QualifiedModel {
@@ -726,4 +813,25 @@ impl<'de> Deserialize<'de> for ModelSelection {
 struct QualifiedModel {
     backend: BackendId,
     model: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn astra63_supports_fast_but_not_ultrafast() {
+        let caps = ModelSelection::Codex(Model::Astra63).capabilities(ModelTransport::Native);
+        assert!(caps.supports_service_tier(ServiceTier::Standard));
+        assert!(caps.supports_service_tier(ServiceTier::Fast));
+        assert!(!caps.supports_service_tier(ServiceTier::Ultrafast));
+        assert_eq!(
+            caps.service_tiers().collect::<Vec<_>>(),
+            vec![ServiceTier::Standard, ServiceTier::Fast]
+        );
+        assert!(caps.check_service_tier(ServiceTier::Ultrafast).is_err());
+
+        let astra62 = ModelSelection::Codex(Model::Astra62).capabilities(ModelTransport::Native);
+        assert!(astra62.supports_service_tier(ServiceTier::Ultrafast));
+    }
 }

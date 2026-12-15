@@ -6,9 +6,10 @@ use crate::{
     agent::TOOL_RESULT_TOKEN_LIMIT,
     prompt::{AUDIO_UNSUPPORTED, IMAGE_FILE_UNSUPPORTED, IMAGE_UNPROCESSABLE},
 };
-use nanocode_agent_core::{AgentHandle, NanocodeError, Result};
+use nanocode_agent_core::{AgentHandle, NanocodeError, Origin, Result};
 use nanocode_tool_host::{
-    ToolContext, ToolDefinition as RuntimeDefinition, ToolInput, ToolOutput, Tools,
+    SessionEnvironment, ToolContext, ToolDefinition as RuntimeDefinition, ToolInput, ToolOutput,
+    Tools,
     contract::{ToolOutputBody, ToolOutputContent},
     embedded::{
         CodeModeExecution, CodeModeObserver, CodeModeUpdate, NestedToolCall, OwnedToolContext,
@@ -18,6 +19,25 @@ use nanocode_tool_host::{
 use serde_json::{Value, json};
 
 const SURFACED_DOCUMENTS: usize = 4;
+const SURFACED_IMAGES: usize = 20;
+const HELD_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+const MAX_HELD_ERRORS: u32 = 15;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct InstallMode {
+    pub(crate) headless: bool,
+    pub(crate) host_reinvokes_root: bool,
+}
+
+pub(crate) fn calling_session(
+    fixed: Option<&SessionEnvironment>,
+    context: ToolContext<'_>,
+) -> Option<SessionEnvironment> {
+    fixed.cloned().or_else(|| {
+        (!crate::sim::mutated(crate::sim::Mutation::HandEnvironmentIgnored))
+            .then(|| SessionEnvironment::new(context.session_id(), context.root_session_id()))
+    })
+}
 
 fn exec_schema(cell_yield: Option<std::time::Duration>) -> Arc<Value> {
     type Schema = (std::time::Duration, Arc<Value>);
@@ -108,19 +128,20 @@ pub fn install_shared_tools(
     handle: &AgentHandle,
     selected: Tools,
 ) -> Result<ClaudeTools> {
-    install(&selected, workspace, handle, false)
+    install(&selected, workspace, handle, InstallMode::default())
 }
 
 pub(super) fn install(
     tools: &Tools,
     workspace: PathBuf,
     handle: &AgentHandle,
-    headless: bool,
+    mode: InstallMode,
 ) -> Result<ClaudeTools> {
     let tools = tools
         .clone()
         .for_session(&handle.session_environment())
         .for_backend(handle.session_id(), "claude")
+        .headless_exec_description(mode.headless)
         .with_code_mode_policy(crate::code_mode_policy::claude_tool_policy());
     let runtime = Arc::new(ToolRuntime::new_with_tools(
         workspace.clone(),
@@ -180,22 +201,30 @@ pub(super) fn install(
         })
     }));
     let cell_yield = tools.cell_yield();
-    let held =
-        (headless && tools.has_code_mode_host() && handle.root_session_id() == handle.session_id())
-            .then(Arc::<Watches>::default);
-    if tools.exposure() != nanocode_tool_host::ToolExposure::DirectOnly
-        || !tools.has_code_mode_host()
-    {
+    let subagent = handle.origin() == Origin::Subagent;
+    let subagent_hold = mode.host_reinvokes_root && subagent;
+    let held = (tools.has_code_mode_host() && ((mode.headless && !subagent) || subagent_hold))
+        .then(Arc::<Watches>::default);
+    if !tools.has_code_mode_host() {
         native = catalog(native, &runtime, handle.session_id(), cell_yield, None)?;
     } else {
         let dynamic = Arc::clone(&runtime);
         let session_id = handle.session_id().to_owned();
         let watches = held.clone();
+        let direct = tools.exposure() == nanocode_tool_host::ToolExposure::DirectOnly;
         native = native.dynamic_tools(move || {
-            catalog(ClaudeTools::new(), &dynamic, &session_id, cell_yield, Some(watches.as_ref())).unwrap_or_else(|error| {
+            catalog(ClaudeTools::new(), &dynamic, &session_id, cell_yield, direct.then_some(watches.as_ref())).unwrap_or_else(|error| {
                 nanocode_trace::warn!(target: "nanocode_claude", %error, "direct hand tools are unavailable");
                 ClaudeTools::new()
             })
+        });
+        let ready_runtime = Arc::clone(&runtime);
+        let ready_session_id = handle.session_id().to_owned();
+        native = native.tools_ready(move || {
+            ready_runtime
+                .try_model_specs(&ready_session_id)
+                .map(|_| ())
+                .map_err(NanocodeError::InvalidRequest)
         });
     }
     if let Some(watches) = held {
@@ -205,9 +234,10 @@ pub(super) fn install(
             handle.session_id(),
             cell_yield.unwrap_or(nanocode_tool_host::code_mode_spec::DEFAULT_YIELD),
             watches,
+            subagent_hold,
         );
     }
-    native.shared_catalog = Some((tools, workspace, handle.clone()));
+    native.shared_catalog = Some((tools, workspace, handle.clone(), mode));
     Ok(native)
 }
 
@@ -217,6 +247,7 @@ fn hold_hand_jobs(
     session_id: &str,
     wait: std::time::Duration,
     watches: Arc<Watches>,
+    subagent_hold: bool,
 ) -> ClaudeTools {
     let steer: Arc<nanocode_sync::Atom<Option<crate::agent::Steer>>> = Arc::default();
     let bound = Arc::clone(&steer);
@@ -226,19 +257,36 @@ fn hold_hand_jobs(
         .agent_bound(move |_, steer| {
             bound.set(Some(Arc::clone(steer)));
         })
-        .turn_hold(move || {
+        .turn_hold(move |steered| {
             let runtime = Arc::clone(&runtime);
             let session_id = Arc::clone(&session_id);
             let steer = Option::clone(&steer.get());
             let watches = Arc::clone(&watches);
             async move {
+                let mut errors = 0_u32;
                 loop {
-                    let wait = watches.left().map_or(wait, |left| left.min(wait));
+                    let mut wait = watches.left().map_or(wait, |left| left.min(wait));
+                    if subagent_hold {
+                        wait = wait.min(HELD_POLL);
+                    }
                     let jobs = match runtime.hand_notices(&session_id, wait).await {
-                        Ok(jobs) => jobs,
+                        Ok(jobs) => {
+                            errors = 0;
+                            jobs
+                        }
                         Err(error) => {
                             nanocode_trace::warn!(target: "nanocode_claude", %error, "background job notices from the hand are unavailable");
-                            return;
+                            if !subagent_hold {
+                                errors += 1;
+                                if errors >= MAX_HELD_ERRORS {
+                                    return;
+                                }
+                            }
+                            nanocode_platform::sleep(HELD_POLL).await;
+                            if steered.has_changed().unwrap_or(true) {
+                                return;
+                            }
+                            continue;
                         }
                     };
                     let notices = watches.notices(&runtime, &session_id, jobs.notices).await;
@@ -247,6 +295,9 @@ fn hold_hand_jobs(
                         false => None,
                     };
                     if notices.is_empty() && prompt.is_none() {
+                        if subagent_hold && steered.has_changed().unwrap_or(true) {
+                            return;
+                        }
                         if jobs.busy {
                             continue;
                         }
@@ -417,7 +468,13 @@ async fn start_monitor(
     let timeout_ms = match input.get("timeout_ms") {
         Some(timeout) => timeout
             .as_u64()
-            .ok_or("`timeout_ms` must be a whole number of milliseconds.")?,
+            .or_else(|| {
+                timeout
+                    .as_f64()
+                    .filter(|number| number.is_finite() && *number >= 1.0)
+                    .map(|number| number.round().min(u64::MAX as f64) as u64)
+            })
+            .ok_or("`timeout_ms` must be a positive number of milliseconds.")?,
         None => {
             let schema = nanocode_backend_claude_tools::upstream::tool("Monitor").input_schema();
             schema
@@ -652,7 +709,6 @@ fn catalog(
     cell_yield: Option<std::time::Duration>,
     watches: Option<Option<&Arc<Watches>>>,
 ) -> Result<ClaudeTools> {
-    let direct = watches.is_some();
     for definition in flatten(runtime.model_specs(session_id)) {
         let strict = match &definition {
             RuntimeDefinition::Function {
@@ -684,12 +740,6 @@ fn catalog(
                 ..
             } => {
                 let call = Call::Function(Arc::from(name.as_ref()));
-                let description = match direct && &*name == "Bash" {
-                    true => nanocode_backend_claude_tools::upstream::tool("Bash")
-                        .description
-                        .clone(),
-                    false => description,
-                };
                 (name, description, parameters, call)
             }
             RuntimeDefinition::ToolSearch {
@@ -711,6 +761,9 @@ fn catalog(
         };
         let tool_name = name.to_string();
         native.shared_tool_names.insert(tool_name.clone());
+        if matches!(call, Call::Exec) {
+            native.cells.insert(tool_name.clone());
+        }
         let definition = ToolDefinition {
             description,
             name: tool_name,
@@ -800,10 +853,26 @@ impl Call {
                     )),
                     _ => context,
                 };
-                let raw =
-                    serde_json::value::to_raw_value(&input).map_err(|error| error.to_string())?;
+                // The tool decodes its input from the response record's own bytes when they are
+                // the input, and else from one copy: either way the value goes first, so a large
+                // input is held at most once beside its record while the tool decodes and runs.
+                let recorded = invocation.recorded_input.as_ref().and_then(|recorded| {
+                    nanocode_tools::SharedJson::new(recorded.owner().clone(), recorded.range()).ok()
+                });
+                let input = match recorded {
+                    Some(recorded) => {
+                        drop(input);
+                        ToolInput::SharedFunction(recorded)
+                    }
+                    None => {
+                        let raw = nanocode_agent_core::events::exact_raw_value(&input)
+                            .map_err(|error| error.to_string())?;
+                        drop(input);
+                        ToolInput::Function(raw)
+                    }
+                };
                 let output = runtime
-                    .execute_tool(&name, ToolInput::Function(raw), context)
+                    .execute_tool(&name, input, context)
                     .await
                     .map_err(|error| error.to_string())?;
                 return tool_reply(output);
@@ -846,6 +915,7 @@ fn tool_context_as<'a>(invocation: &'a ClaudeToolInvocation, call_id: &'a str) -
         &[],
         usize::MAX,
     )
+    .with_root_session_id(Some(&invocation.root_session_id))
     .with_turn_id(Some(&invocation.turn_id))
     .with_host_context(invocation.host_context.as_deref())
     .with_instruction_revision(invocation.instruction_revision)
@@ -919,6 +989,34 @@ fn nested_call(call: &NestedToolCall, input: Value, structured_result: Value) ->
 }
 
 fn code_reply(mut execution: CodeModeExecution, call_id: &str) -> ClaudeToolReply {
+    let emitted_images = match &execution.output {
+        ToolOutputBody::Content(items) => items
+            .iter()
+            .filter_map(|item| match item {
+                ToolOutputContent::InputImage { image_url, .. } => Some(image_url.clone()),
+                _ => None,
+            })
+            .collect::<std::collections::HashSet<_>>(),
+        ToolOutputBody::Text(_) => std::collections::HashSet::new(),
+    };
+    let mut seen_images = emitted_images;
+    let images = execution
+        .nested_calls
+        .iter()
+        .filter(|call| call.name == "Read")
+        .filter_map(|call| match &call.output {
+            ToolOutputBody::Content(items) => Some(items),
+            ToolOutputBody::Text(_) => None,
+        })
+        .flatten()
+        .filter(|item| match item {
+            ToolOutputContent::InputImage { image_url, .. } => {
+                seen_images.insert(image_url.clone())
+            }
+            _ => false,
+        })
+        .cloned()
+        .collect::<Vec<_>>();
     let documents = execution
         .nested_calls
         .iter()
@@ -958,6 +1056,9 @@ fn code_reply(mut execution: CodeModeExecution, call_id: &str) -> ClaudeToolRepl
             .is_some_and(|cell| cell.running)
             .into(),
     );
+    if execution.truncated {
+        code.insert("truncated".into(), Value::Bool(true));
+    }
     let mut metadata = serde_json::Map::new();
     metadata.insert("_nanocode_code".into(), Value::Object(code));
     let mut reply = reply(
@@ -969,8 +1070,13 @@ fn code_reply(mut execution: CodeModeExecution, call_id: &str) -> ClaudeToolRepl
     if !execution.notifications.is_empty()
         && let ToolResultContent::Text(text) = &mut reply.content
     {
-        reply.content =
-            ToolResultContent::Blocks(vec![json!({"type": "text", "text": std::mem::take(text)})]);
+        let body = std::mem::take(text);
+        let initial = if body.is_empty() {
+            Vec::new()
+        } else {
+            vec![json!({"type": "text", "text": body})]
+        };
+        reply.content = ToolResultContent::Blocks(initial);
     }
     if let ToolResultContent::Blocks(blocks) = &mut reply.content {
         blocks.extend(
@@ -979,6 +1085,22 @@ fn code_reply(mut execution: CodeModeExecution, call_id: &str) -> ClaudeToolRepl
                 .into_iter()
                 .map(|notification| json!({"type": "text", "text": notification.text})),
         );
+    }
+    if !images.is_empty() {
+        if let ToolResultContent::Text(text) = &mut reply.content {
+            let text = match std::mem::take(text) {
+                text if text.is_empty() => "(no text output)".to_owned(),
+                text => text,
+            };
+            reply.content = ToolResultContent::Blocks(vec![json!({"type": "text", "text": text})]);
+        }
+        if let ToolResultContent::Blocks(blocks) = &mut reply.content {
+            let omitted = images.len().saturating_sub(SURFACED_IMAGES);
+            blocks.extend(images.into_iter().take(SURFACED_IMAGES).map(block));
+            if omitted > 0 {
+                blocks.push(json!({"type": "text", "text": format!("[{omitted} more image(s) from inner Read calls not shown — an exec result surfaces at most {SURFACED_IMAGES} images; read fewer images per call]")}));
+            }
+        }
     }
     if !documents.is_empty() {
         if let ToolResultContent::Text(text) = &mut reply.content {
@@ -1025,7 +1147,7 @@ fn flatten(definitions: Vec<RuntimeDefinition>) -> Vec<RuntimeDefinition> {
     flat
 }
 
-fn reply(
+pub(crate) fn reply(
     output: ToolOutputBody,
     success: bool,
     metadata: Option<Value>,
@@ -1071,6 +1193,19 @@ fn block(item: ToolOutputContent) -> Value {
                 .strip_prefix("data:")
                 .and_then(|rest| rest.split_once(";base64,"))
             {
+                Some((media_type, data)) if media_type == "text/plain" => {
+                    match nanocode_sys::base64::STANDARD.decode(data) {
+                        Ok(bytes) => json!({
+                            "type": "document",
+                            "source": {
+                                "type": "text",
+                                "media_type": "text/plain",
+                                "data": String::from_utf8_lossy(&bytes),
+                            },
+                        }),
+                        Err(_) => json!({"type": "text", "text": file_data}),
+                    }
+                }
                 Some((media_type, data)) => json!({
                     "type": "document",
                     "source": {"type": "base64", "media_type": media_type, "data": data},

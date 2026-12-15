@@ -5,8 +5,9 @@ use std::{
 
 use nanocode_durability_core::{Settle, SqlAccess, SqlRow, SqlStatement, StoreError};
 use nanocode_store_sql::{
-    Answering, Lending, Lent, PgBounds, PgError, PgLimits, answer_within,
+    Answering, Lending, Lent, PgBounds, PgError, PgLimits, PgOptions, answer_within,
     sim::{self as pool_sim, Mutation as Rule},
+    unacquired,
 };
 
 use crate::{
@@ -21,22 +22,50 @@ const REFUSED_PPM: u64 = 100_000;
 const CALLS_MAX: u64 = 8;
 const NEVER_PPM: u64 = 500_000;
 const ACCESSES: [SqlAccess; 3] = [SqlAccess::Read, SqlAccess::Write, SqlAccess::Schema];
+const SETTINGS_MAX: u64 = 4;
+const WORD_LETTERS_MAX: u64 = 8;
+const LETTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyz";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PgPoolMutation {
     None,
     WaitsUnbounded,
     CallBoundSkipsCancel,
+    UnacquiredReadBusy,
+    UnacquiredWriteBusy,
+    StartupDropsSettings,
+    PartialTipSkipsGate,
+    StaleRootSnapshotTrusted,
+    StaleSnapshotFence,
+    SqlChunksOrdInt4,
 }
 
 impl PgPoolMutation {
-    const ALL: [Self; 3] = [Self::None, Self::WaitsUnbounded, Self::CallBoundSkipsCancel];
+    const ALL: [Self; 10] = [
+        Self::None,
+        Self::WaitsUnbounded,
+        Self::CallBoundSkipsCancel,
+        Self::UnacquiredReadBusy,
+        Self::UnacquiredWriteBusy,
+        Self::StartupDropsSettings,
+        Self::PartialTipSkipsGate,
+        Self::StaleRootSnapshotTrusted,
+        Self::StaleSnapshotFence,
+        Self::SqlChunksOrdInt4,
+    ];
 
     const fn rule(self) -> Rule {
         match self {
             Self::None => Rule::None,
             Self::WaitsUnbounded => Rule::WaitsUnbounded,
             Self::CallBoundSkipsCancel => Rule::CallBoundSkipsCancel,
+            Self::UnacquiredReadBusy => Rule::UnacquiredReadBusy,
+            Self::UnacquiredWriteBusy => Rule::UnacquiredWriteBusy,
+            Self::StartupDropsSettings => Rule::StartupDropsSettings,
+            Self::PartialTipSkipsGate => Rule::PartialTipSkipsGate,
+            Self::StaleRootSnapshotTrusted => Rule::StaleRootSnapshotTrusted,
+            Self::StaleSnapshotFence => Rule::StaleSnapshotFence,
+            Self::SqlChunksOrdInt4 => Rule::SqlChunksOrdInt4,
         }
     }
 
@@ -124,12 +153,128 @@ fn run_seed(seed: u64, mutation: PgPoolMutation) -> Outcome {
     let mut outcome = crate::host::entered(seed, &clock, || callers(seed, &clock));
     let clock = Clock::new();
     let calls = crate::host::entered(seed, &clock, || bound_calls(seed, &clock));
+    let startup = startup_settings(seed);
+    let snap_defect = match mutation {
+        PgPoolMutation::PartialTipSkipsGate => {
+            crate::plog::gatelog_snap::SnapDefect::PartialTipSkipsGate
+        }
+        PgPoolMutation::StaleRootSnapshotTrusted => {
+            crate::plog::gatelog_snap::SnapDefect::StaleRootSnapshotTrusted
+        }
+        PgPoolMutation::StaleSnapshotFence => {
+            crate::plog::gatelog_snap::SnapDefect::StaleSnapshotFence
+        }
+        _ => crate::plog::gatelog_snap::SnapDefect::None,
+    };
+    if mutation == PgPoolMutation::SqlChunksOrdInt4 {
+        nanocode_gatelog::sim::mutate(nanocode_gatelog::sim::Mutation::SqlChunksOrdInt4);
+    }
+    let snap = match crate::plog::gatelog_snap::check(seed, snap_defect) {
+        Ok(shape) => Outcome {
+            digest: fnv(FNV_OFFSET, shape.as_bytes()),
+            wrong: None,
+            stats: PgPoolStats::default(),
+            shape: format!(" {shape}"),
+        },
+        Err(wrong) => Outcome {
+            digest: 0,
+            wrong: Some(wrong),
+            stats: PgPoolStats::default(),
+            shape: String::new(),
+        },
+    };
+    nanocode_gatelog::sim::mutate(nanocode_gatelog::sim::Mutation::None);
     pool_sim::mutate(Rule::None);
-    outcome.digest = fnv(outcome.digest, calls.shape.as_bytes());
-    outcome.wrong = outcome.wrong.or(calls.wrong);
-    outcome.stats.add(&calls.stats);
-    outcome.shape.push_str(&calls.shape);
+    for part in [calls, startup, snap] {
+        outcome.digest = fnv(outcome.digest, part.shape.as_bytes());
+        outcome.wrong = outcome.wrong.or(part.wrong);
+        outcome.stats.add(&part.stats);
+        outcome.shape.push_str(&part.shape);
+    }
     outcome
+}
+
+fn word(rng: &mut Rng) -> String {
+    (0..rng.range(1, WORD_LETTERS_MAX + 1))
+        .map(|_| {
+            char::from(
+                LETTERS[usize::try_from(rng.below(LETTERS.len() as u64))
+                    .expect("a letter index fits in usize")],
+            )
+        })
+        .collect()
+}
+
+fn percent(text: &str) -> String {
+    text.bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() {
+                char::from(byte).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
+        .collect()
+}
+
+fn startup_settings(seed: u64) -> Outcome {
+    let mut rng = Rng::derive(seed, "pg pool startup settings");
+    let settings: Vec<(String, String)> = (0..rng.range(1, SETTINGS_MAX + 1))
+        .map(|index| {
+            (
+                format!("nanocode.s{index}_{}", word(&mut rng)),
+                format!("{} {}", word(&mut rng), word(&mut rng)),
+            )
+        })
+        .collect();
+    let options = settings
+        .iter()
+        .map(|(name, value)| format!("-c {name}={}", value.replace(' ', "\\ ")))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let url = format!("postgres://sim@localhost/sim?options={}", percent(&options));
+    let shape = format!(" settings={}", settings.len());
+    let wrong = match PgOptions::parse(&url) {
+        Err(error) => Some(format!(
+            "{url} naming startup settings didn't parse: {error}"
+        )),
+        Ok(parsed) if parsed.settings != settings => Some(format!(
+            "{url} parsed its settings as {:?}, not {settings:?}",
+            parsed.settings
+        )),
+        Ok(parsed) => match parsed.startup() {
+            Err(error) => Some(format!(
+                "settings {settings:?} were refused at startup: {error}"
+            )),
+            Ok(parameters) => settings
+                .iter()
+                .find(|setting| {
+                    parameters
+                        .iter()
+                        .filter(|(name, value)| {
+                            (*name, *value) == (setting.0.as_str(), setting.1.as_str())
+                        })
+                        .count()
+                        != 1
+                })
+                .map(|(name, _)| {
+                    format!("startup parameters {parameters:?} don't carry setting {name} once")
+                })
+                .or_else(|| {
+                    let mut clashing = parsed.clone();
+                    clashing.settings.push(("user".to_owned(), word(&mut rng)));
+                    clashing.startup().is_ok().then(|| {
+                        "a startup setting named user replaced the connection's own".to_owned()
+                    })
+                }),
+        },
+    };
+    Outcome {
+        digest: fnv(FNV_OFFSET, shape.as_bytes()),
+        wrong,
+        stats: PgPoolStats::default(),
+        shape,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,6 +299,9 @@ enum Called {
     Busy,
     Unknown,
     Refused,
+    Unlent,
+    Unadmitted { capacity: u32, admit_ms: u64 },
+    Unstarted,
 }
 
 struct Statement(Call);
@@ -234,8 +382,8 @@ fn bound_calls(seed: u64, clock: &Arc<Clock>) -> Outcome {
     let bound_ns = u64::try_from(limits.call_bound().as_nanos())
         .expect("a call bound fits in u64 nanoseconds");
     let connections = rng.range(1, CONNECTIONS_MAX + 1);
-    let lending: Lending<Statement> =
-        Lending::new(usize::try_from(connections).expect("a connection count fits in usize"));
+    let pooled = usize::try_from(connections).expect("a connection count fits in usize");
+    let lending: Lending<Statement> = Lending::new(pooled);
     let plan: Vec<Call> = (0..rng.range(1, CALLS_MAX + 1))
         .map(|_| Call {
             delay_ms: rng.below(acquire_ms),
@@ -264,7 +412,14 @@ fn bound_calls(seed: u64, clock: &Arc<Clock>) -> Outcome {
                 nanocode_platform::sleep(Duration::from_millis(call.delay_ms)).await;
                 let started = clock.now_ns();
                 let called = match lending.lend(limits.acquire, |_| false, || made(call)).await {
-                    Err(_) => Called::Busy,
+                    Err(_) => match unacquired(call.access, pooled, limits, PgError::Busy) {
+                        StoreError::Unadmitted { capacity, admit_ms } => {
+                            Called::Unadmitted { capacity, admit_ms }
+                        }
+                        StoreError::Busy => Called::Unlent,
+                        StoreError::NotCommitted(_) => Called::Unstarted,
+                        _ => Called::Unknown,
+                    },
                     Ok(Err(Refusal)) => Called::Refused,
                     Ok(Ok(lent)) => {
                         match answer_within(
@@ -294,10 +449,14 @@ fn bound_calls(seed: u64, clock: &Arc<Clock>) -> Outcome {
     .run(tasks, None);
     let mut stats = PgPoolStats::default();
     let mut shape = format!(" calls={} bound_ms={} ", plan.len(), bound_ns / 1_000_000);
+    let pool = (
+        u32::try_from(connections).expect("a connection count fits in u32"),
+        acquire_ms,
+    );
     let wrong = called(
         &plan,
         &ended.borrow(),
-        run,
+        (run, pool),
         bound_ns,
         &mut stats,
         &mut shape,
@@ -313,7 +472,7 @@ fn bound_calls(seed: u64, clock: &Arc<Clock>) -> Outcome {
 fn called(
     plan: &[Call],
     ended: &[Option<(u64, u64, Called)>],
-    run: Ended,
+    (run, pool): (Ended, (u32, u64)),
     bound_ns: u64,
     stats: &mut PgPoolStats,
     shape: &mut String,
@@ -333,6 +492,9 @@ fn called(
             Called::Busy => 'b',
             Called::Unknown => 'u',
             Called::Refused => 'r',
+            Called::Unlent => 'l',
+            Called::Unadmitted { .. } => 'n',
+            Called::Unstarted => 's',
         });
         if answer == Called::Unknown {
             stats.unknown += 1;
@@ -351,8 +513,14 @@ fn called(
             }
             Called::Refused => call.store != Store::Refuses,
             Called::Busy => false,
+            Called::Unlent => true,
+            Called::Unadmitted { capacity, admit_ms } => {
+                call.access != SqlAccess::Read || (capacity, admit_ms) != pool
+            }
+            Called::Unstarted => call.access == SqlAccess::Read,
         };
-        if wrong || (call.store == Store::Unanswered && answer != Called::Busy) {
+        let unlent = matches!(answer, Called::Unadmitted { .. } | Called::Unstarted);
+        if wrong || (call.store == Store::Unanswered && !unlent) {
             return Some(format!("bound call {index} ({call:?}) answered {answer:?}"));
         }
     }

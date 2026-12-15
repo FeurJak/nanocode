@@ -70,6 +70,33 @@ impl ContextManager {
         context
     }
 
+    pub(super) fn try_resume_history(loaded: &ResponseHistory) -> Option<Self> {
+        let token_limit = TOOL_OUTPUT_TOKEN_LIMIT;
+        let mut calls = CallIds::default();
+        for item in loaded {
+            if !is_api_item(item) || item_needs_truncation(item, token_limit) {
+                return None;
+            }
+            if let ResponseItem::CustomToolCallOutput {
+                call_id,
+                name: Some(_),
+                ..
+            } = item
+                && !calls.custom_calls.contains(call_id.as_ref())
+            {
+                return None;
+            }
+            calls.track(item);
+        }
+        Some(Self {
+            items: loaded.clone(),
+            last_token_usage: None,
+            token_usage_is_estimate: false,
+            tool_output_token_limit: token_limit,
+            calls,
+        })
+    }
+
     #[must_use]
     pub fn flattened_items(&self) -> Vec<ResponseItem> {
         self.items.iter().cloned().collect()
@@ -134,6 +161,34 @@ impl ContextManager {
         truncated
     }
 
+    pub fn trailing(&self, run: impl Fn(&ResponseItem) -> bool) -> usize {
+        self.items.iter_rev().take_while(|item| run(item)).count()
+    }
+
+    pub fn retain_from(&mut self, start: usize, keep: impl Fn(&ResponseItem) -> bool) {
+        let kept = self
+            .items
+            .iter_from(start)
+            .filter(|item| keep(item))
+            .cloned()
+            .collect::<Vec<_>>();
+        if kept.len() == self.items.len() - start {
+            return;
+        }
+        if self.token_usage_is_estimate
+            && let Some(usage) = &mut self.last_token_usage
+        {
+            let removed = self
+                .items
+                .iter_from(start)
+                .filter(|item| !keep(item))
+                .map(compaction::estimate_item_tokens)
+                .fold(0, u64::saturating_add);
+            usage.total_tokens = usage.total_tokens.saturating_sub(removed);
+        }
+        self.items.replace_suffix(start, kept);
+    }
+
     pub fn commit_tail(&mut self) {
         self.items.commit_tail();
         if self.calls.is_balanced() {
@@ -142,6 +197,29 @@ impl ContextManager {
     }
 
     pub(super) fn replace_invalid_tool_images(&mut self) -> usize {
+        let has_invalid = self.items.iter().any(|item| {
+            let (ResponseItem::FunctionCallOutput { output, .. }
+            | ResponseItem::CustomToolCallOutput { output, .. }) = item
+            else {
+                return false;
+            };
+            let FunctionOutputBody::Content(content) = output else {
+                return false;
+            };
+            content.iter().any(|part| match part {
+                FunctionOutputContent::InputImage { image_url, .. } => {
+                    !valid_tool_image_data_url(image_url)
+                        && !image_url.starts_with("nanocode-blob:")
+                }
+                FunctionOutputContent::InputImageFile { file_id, .. } => {
+                    !crate::client::responses::valid_image_file_id(file_id)
+                }
+                _ => false,
+            })
+        });
+        if !has_invalid {
+            return 0;
+        }
         let mut replaced = 0;
         let mut items = self.flattened_items();
         for item in &mut items {
@@ -182,6 +260,32 @@ impl ContextManager {
     }
 
     pub fn replace_rejected_images(&mut self) -> usize {
+        let has_images = self.items.iter().any(|item| match item {
+            ResponseItem::Message { content, .. } => content.iter().any(|part| {
+                matches!(
+                    part,
+                    ContentItem::InputImage { .. } | ContentItem::InputImageFile { .. }
+                )
+            }),
+            ResponseItem::FunctionCallOutput {
+                output: FunctionOutputBody::Content(content),
+                ..
+            }
+            | ResponseItem::CustomToolCallOutput {
+                output: FunctionOutputBody::Content(content),
+                ..
+            } => content.iter().any(|part| {
+                matches!(
+                    part,
+                    FunctionOutputContent::InputImage { .. }
+                        | FunctionOutputContent::InputImageFile { .. }
+                )
+            }),
+            _ => false,
+        });
+        if !has_images {
+            return 0;
+        }
         let mut replaced = 0;
         let mut items = self.flattened_items();
         for item in &mut items {
@@ -227,6 +331,12 @@ impl ContextManager {
     }
 
     pub fn remove_tool_definition(&mut self, definition: &serde_json::Value) -> usize {
+        let has_search_outputs = self.items.iter().any(|item| {
+            matches!(item, ResponseItem::ToolSearchOutput { tools, .. } if !tools.is_empty())
+        });
+        if !has_search_outputs {
+            return 0;
+        }
         let mut removed = 0;
         let mut items = self.flattened_items();
         for item in &mut items {
@@ -429,13 +539,7 @@ impl CallIds {
     }
 
     fn clear(&mut self) {
-        self.function_calls.clear();
-        self.function_outputs.clear();
-        self.custom_calls.clear();
-        self.custom_outputs.clear();
-        self.tool_search_calls.clear();
-        self.tool_search_outputs.clear();
-        self.non_server_tool_search_outputs.clear();
+        *self = Self::default();
     }
 
     fn track(&mut self, item: &ResponseItem) {
@@ -519,7 +623,10 @@ pub fn shared_request_prefix(
 ) -> Result<std::sync::Arc<[ResponseItem]>, serde_json::Error> {
     static LAST: nanocode_sync::SwapOption<RequestPrefix> =
         nanocode_sync::SwapOption::const_empty();
-    if let Some(last) = LAST.load().as_deref()
+    let canonicalized = crate::client::responses::tool_schemas_canonicalized();
+    let tools = crate::client::responses::canonicalize_tool_definitions(tools);
+    if canonicalized
+        && let Some(last) = LAST.load().as_deref()
         && *last.cache_lineage == *cache_lineage
         && matches!(
             last.items.get(1),
@@ -538,10 +645,12 @@ pub fn shared_request_prefix(
         tools,
         instructions,
     )?);
-    LAST.store(Some(std::sync::Arc::new(RequestPrefix {
-        cache_lineage: cache_lineage.into(),
-        items: std::sync::Arc::clone(&items),
-    })));
+    if canonicalized {
+        LAST.store(Some(std::sync::Arc::new(RequestPrefix {
+            cache_lineage: cache_lineage.into(),
+            items: std::sync::Arc::clone(&items),
+        })));
+    }
     Ok(items)
 }
 
@@ -550,6 +659,7 @@ fn build_request_prefix(
     tools: Vec<crate::client::ToolDefinition>,
     instructions: &str,
 ) -> Result<[ResponseItem; 2], serde_json::Error> {
+    let tools = crate::client::responses::canonicalize_tool_definitions(tools);
     let prefix_namespace =
         nanocode_platform::Uuid::new_v5(&REQUEST_PREFIX_ID_NAMESPACE, cache_lineage.as_bytes());
     let tools_id = crate::client::ResponseItemId::with_suffix(
@@ -628,6 +738,12 @@ pub fn folded_item(mut item: ResponseItem, token_limit: usize, name: &str) -> Op
 
 #[must_use]
 pub fn has_well_formed_tool_calls(items: &[ResponseItem]) -> bool {
+    has_well_formed_tool_calls_iter(items.iter())
+}
+
+pub(super) fn has_well_formed_tool_calls_iter<'a>(
+    items: impl IntoIterator<Item = &'a ResponseItem>,
+) -> bool {
     let mut function_calls = HashSet::new();
     let mut function_outputs = HashSet::new();
     let mut custom_calls = HashSet::new();
@@ -815,6 +931,41 @@ const fn is_api_item(item: &ResponseItem) -> bool {
     )
 }
 
+fn item_needs_truncation(item: &ResponseItem, token_limit: usize) -> bool {
+    let (ResponseItem::FunctionCallOutput { output, .. }
+    | ResponseItem::CustomToolCallOutput { output, .. }) = item
+    else {
+        return false;
+    };
+    match output {
+        FunctionOutputBody::Text(text) => {
+            !text.is_empty() && (token_limit == 0 || text.len() > token_limit.saturating_mul(4))
+        }
+        FunctionOutputBody::Content(content) => {
+            let mut remaining = token_limit;
+            for part in content {
+                match part {
+                    FunctionOutputContent::InputText { text } => {
+                        if remaining == 0 {
+                            return true;
+                        }
+                        let tokens = text.len().div_ceil(4);
+                        if tokens > remaining {
+                            return true;
+                        }
+                        remaining -= tokens;
+                    }
+                    FunctionOutputContent::InputAudio { .. } => return true,
+                    FunctionOutputContent::InputImage { .. }
+                    | FunctionOutputContent::InputImageFile { .. }
+                    | FunctionOutputContent::EncryptedContent { .. } => {}
+                }
+            }
+            false
+        }
+    }
+}
+
 fn truncate_tool_output(item: &mut ResponseItem, token_limit: usize) -> bool {
     let (ResponseItem::FunctionCallOutput { output, .. }
     | ResponseItem::CustomToolCallOutput { output, .. }) = item
@@ -823,16 +974,61 @@ fn truncate_tool_output(item: &mut ResponseItem, token_limit: usize) -> bool {
     };
     match output {
         FunctionOutputBody::Text(text) => {
+            if text.is_empty() || (token_limit > 0 && text.len() <= token_limit.saturating_mul(4)) {
+                return false;
+            }
             let truncated = compaction::truncate_middle_with_token_budget(text, token_limit);
             let changed = *truncated != **text;
-            *text = truncated.into_boxed_str();
+            if changed {
+                *text = std::sync::Arc::from(truncated);
+            }
             changed
         }
         FunctionOutputBody::Content(content) => truncate_output_content(content, token_limit),
     }
 }
 
+fn omitted_marker(omitted: usize) -> String {
+    format!("[omitted {omitted} text items ...]")
+}
+
+fn omitted_before(items: &mut Vec<FunctionOutputContent>) -> usize {
+    let Some(FunctionOutputContent::InputText { text }) = items.last() else {
+        return 0;
+    };
+    let Some(omitted) = text
+        .strip_prefix("[omitted ")
+        .and_then(|rest| rest.strip_suffix(" text items ...]"))
+        .and_then(|count| count.parse::<usize>().ok())
+        .filter(|omitted| *omitted > 0 && **text == *omitted_marker(*omitted))
+    else {
+        return 0;
+    };
+    items.pop();
+    omitted
+}
+
+#[must_use]
+pub fn truncated_output(
+    output: &FunctionOutputBody,
+    token_limit: usize,
+) -> Option<FunctionOutputBody> {
+    let mut item = ResponseItem::function_call_output(String::new(), output.clone());
+    if !truncate_tool_output(&mut item, token_limit) {
+        return None;
+    }
+    let mut again = item.clone();
+    if truncate_tool_output(&mut again, token_limit) {
+        return None;
+    }
+    match item {
+        ResponseItem::FunctionCallOutput { output, .. } => Some(output),
+        _ => None,
+    }
+}
+
 fn truncate_output_content(items: &mut Vec<FunctionOutputContent>, token_limit: usize) -> bool {
+    let earlier = omitted_before(items);
     let mut remaining = token_limit;
     let mut omitted_text_items = 0usize;
     let mut truncated = false;
@@ -852,7 +1048,7 @@ fn truncate_output_content(items: &mut Vec<FunctionOutputContent>, token_limit: 
                     *text = compaction::truncate_middle_with_token_budget(text, remaining)
                         .into_boxed_str();
                     truncated = true;
-                    if text.is_empty() {
+                    if text.is_empty() || text.len().div_ceil(4) > remaining {
                         omitted_text_items += 1;
                     } else {
                         output.push(item);
@@ -866,9 +1062,10 @@ fn truncate_output_content(items: &mut Vec<FunctionOutputContent>, token_limit: 
             FunctionOutputContent::InputAudio { .. } => truncated = true,
         }
     }
-    if omitted_text_items > 0 {
+    let omitted = earlier + omitted_text_items;
+    if omitted > 0 {
         output.push(FunctionOutputContent::InputText {
-            text: format!("[omitted {omitted_text_items} text items ...]").into_boxed_str(),
+            text: omitted_marker(omitted).into_boxed_str(),
         });
     }
     *items = output;

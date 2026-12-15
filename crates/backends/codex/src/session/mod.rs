@@ -168,6 +168,8 @@ impl CommittedSession {
             thinking: Some(self.thinking),
             service_tier: Some(self.service_tier),
             reasoning_mode: Some(self.reasoning_mode),
+            continuation: None,
+            continuation_policy: None,
         }
     }
 }
@@ -212,6 +214,12 @@ pub struct SessionSnapshot {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reasoning_mode: Option<crate::ReasoningMode>,
+
+    #[serde(skip)]
+    continuation: Option<(String, usize)>,
+
+    #[serde(skip)]
+    continuation_policy: Option<crate::model::run::ContinuationPolicy>,
 }
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
@@ -223,7 +231,8 @@ fn content_text(content: &[crate::client::ContentItem]) -> String {
         .iter()
         .map(|item| match item {
             crate::client::ContentItem::InputText { text }
-            | crate::client::ContentItem::OutputText { text, .. } => text.to_string(),
+            | crate::client::ContentItem::OutputText { text, .. }
+            | crate::client::ContentItem::Refusal { refusal: text } => text.to_string(),
             crate::client::ContentItem::InputImage { .. }
             | crate::client::ContentItem::InputImageFile { .. } => "[image]".to_owned(),
             crate::client::ContentItem::InputAudio { .. } => "[audio]".to_owned(),
@@ -358,8 +367,135 @@ impl fmt::Debug for SessionSnapshot {
 }
 
 impl SessionSnapshot {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "a facts-only session names each field its fold holds"
+    )]
+    pub(crate) fn from_facts(
+        model: String,
+        lineage_id: String,
+        prompt_cache_key: String,
+        workspace: String,
+        request_prefix: Option<Arc<[ResponseItem]>>,
+        canonical_context: ResponseItem,
+        history: ResponseHistory,
+        client_authored: std::collections::BTreeSet<String>,
+        settings: Option<crate::durability::Settings>,
+        reasoning: crate::reasoning::ReasoningState,
+    ) -> Self {
+        Self {
+            version: SESSION_SNAPSHOT_VERSION,
+            model,
+            lineage_id,
+            prompt_cache_key,
+            workspace,
+            base_instructions: None,
+            request_prefix,
+            canonical_context,
+            history,
+            client_authored,
+            context_snapshot: None,
+            context_usage: None,
+            reasoning,
+            thinking: settings.map(|settings| settings.thinking),
+            service_tier: settings.map(|settings| settings.service_tier),
+            reasoning_mode: settings.map(|settings| settings.reasoning_mode),
+            continuation: None,
+            continuation_policy: None,
+        }
+    }
+
+    pub(crate) fn continuing(mut self, continuation: Option<(String, usize)>) -> Self {
+        self.continuation = continuation;
+        self
+    }
+
+    pub(crate) const fn with_continuation_policy(
+        mut self,
+        continuation_policy: Option<crate::model::run::ContinuationPolicy>,
+    ) -> Self {
+        self.continuation_policy = continuation_policy;
+        self
+    }
+
     pub(crate) const fn shared_history(&self) -> &ResponseHistory {
         &self.history
+    }
+
+    pub(crate) fn seeded(&self) -> Vec<crate::durability::CodexDecision> {
+        use crate::durability::CodexDecision;
+        let mut seeded = vec![
+            CodexDecision::Template {
+                request: serde_json::value::to_raw_value(&serde_json::json!({
+                    "model": self.model,
+                    "prompt_cache_key": self.prompt_cache_key,
+                    "client_metadata": {"session_id": self.lineage_id},
+                }))
+                .expect("a model name and cache key encode as JSON"),
+                tool_output_tokens: self.model.parse::<crate::client::Model>().map_or(
+                    crate::client::session::TOOL_OUTPUT_TOKEN_LIMIT,
+                    crate::model::run::spawned_tool_output_tokens,
+                ),
+            },
+            CodexDecision::Context {
+                workspace: self.workspace.clone(),
+                item: self.canonical_context.clone(),
+            },
+        ];
+        if let Some(prefix) = self
+            .request_prefix
+            .as_ref()
+            .filter(|prefix| !prefix.is_empty())
+        {
+            seeded.push(CodexDecision::Prefix(prefix.to_vec()));
+        }
+        if let Some(thinking) = self.thinking {
+            seeded.push(CodexDecision::Settings(crate::durability::Settings::new(
+                thinking,
+                self.service_tier.unwrap_or_default(),
+                self.reasoning_mode.unwrap_or_default(),
+            )));
+        }
+        if self.reasoning != crate::reasoning::ReasoningState::default() {
+            seeded.push(CodexDecision::Reasoning(self.reasoning.clone()));
+        }
+        let mut run: Vec<ResponseItem> = Vec::new();
+        let mut client = false;
+        let mut at: u32 = 0;
+        let mut flush =
+            |run: &mut Vec<ResponseItem>, client: bool, seeded: &mut Vec<CodexDecision>| {
+                if run.is_empty() {
+                    return;
+                }
+                let items = std::mem::take(run);
+                let width = u32::try_from(items.len()).expect("a Codex history fits u32 items");
+                seeded.push(if client {
+                    CodexDecision::ClientItems(items)
+                } else {
+                    CodexDecision::Splice {
+                        from: at,
+                        to: at,
+                        items,
+                    }
+                });
+                at += width;
+            };
+        for item in self.history.iter() {
+            let authored = item
+                .id()
+                .is_some_and(|id| self.client_authored.contains(id.as_str()));
+            if authored != client {
+                flush(&mut run, client, &mut seeded);
+                client = authored;
+            }
+            run.push(item.clone());
+        }
+        flush(&mut run, client, &mut seeded);
+        assert!(
+            seeded.len() >= 2,
+            "a Codex seed holds its template and context"
+        );
+        seeded
     }
 
     pub(crate) fn history_from(&self, start: usize) -> impl Iterator<Item = &ResponseItem> {
@@ -468,34 +604,36 @@ impl SessionSnapshot {
                 "request prefix does not match the supported model contract".to_owned(),
             ));
         }
-        let mut history = self.history.iter().cloned().collect::<Vec<_>>();
-        self.reasoning.validate(&history)?;
+        self.reasoning.validate_history(&self.history)?;
         let lineage_id = Arc::<str>::from(self.lineage_id);
         let prompt_cache_key = Arc::<str>::from(self.prompt_cache_key);
-        let checkpoint = self
-            .request_prefix
-            .map(|request_prefix| {
-                let mut checkpoint = ModelCheckpoint::resume(
+        let (checkpoint, history) = match self.request_prefix {
+            Some(request_prefix) => {
+                let mut checkpoint = ModelCheckpoint::resume_history(
                     self.workspace.clone(),
                     Arc::clone(&lineage_id),
                     request_prefix,
                     Arc::clone(&prompt_cache_key),
                     self.canonical_context.clone(),
-                    // The exact checkpoint owns the history; the history-only
-                    // resume below reads it only when there is no checkpoint.
-                    std::mem::take(&mut history),
-                    Some(self.history.clone()),
+                    self.history,
                     self.client_authored.clone(),
                     None,
                     self.context_snapshot.clone(),
+                    self.continuation
+                        .as_ref()
+                        .map(|(previous_response_id, delta_start)| {
+                            (previous_response_id.as_str(), *delta_start)
+                        }),
+                    self.continuation_policy,
                 )?;
                 checkpoint.restore_reasoning(self.reasoning.clone());
                 if let Some(usage) = self.context_usage.as_ref() {
                     checkpoint.restore_context_usage(usage);
                 }
-                Ok::<_, NanocodeError>(checkpoint)
-            })
-            .transpose()?;
+                (Some(checkpoint), Vec::new())
+            }
+            None => (None, self.history.iter().cloned().collect::<Vec<_>>()),
+        };
         Ok(SessionResume {
             model,
             lineage_id,

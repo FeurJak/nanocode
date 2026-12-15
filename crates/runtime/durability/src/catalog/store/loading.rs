@@ -1,6 +1,133 @@
 use super::*;
 use crate::format::FormatFuture;
 
+pub(super) async fn facts_answers_after(
+    this: &SessionStore,
+    id: &str,
+    request_id: &str,
+) -> Result<Option<Vec<(String, String)>>> {
+    if !this.store.facts_only() {
+        return Ok(None);
+    }
+    let Some(facts) = this.store.facts() else {
+        return Ok(None);
+    };
+    Ok(facts
+        .answers_after(id.to_owned(), request_id.to_owned())
+        .await?)
+}
+
+async fn facts_history(
+    this: &SessionStore,
+    id: &str,
+) -> Result<Option<(Vec<TranscriptItem>, Vec<StoredTurn>)>> {
+    if !this.store.facts_only() {
+        return Ok(None);
+    }
+    let Some(facts) = this.store.facts() else {
+        return Ok(None);
+    };
+    if let Some(history) = facts.typed_history(id.to_owned()).await? {
+        let items = history
+            .transcript
+            .into_iter()
+            .map(|item| match item {
+                nanocode_durability_core::FactTranscriptItem::User(text) => {
+                    TranscriptItem::User(text)
+                }
+                nanocode_durability_core::FactTranscriptItem::Reasoning(text) => {
+                    TranscriptItem::Reasoning(text)
+                }
+                nanocode_durability_core::FactTranscriptItem::Assistant(text) => {
+                    TranscriptItem::Assistant(text)
+                }
+                nanocode_durability_core::FactTranscriptItem::Tool {
+                    call_id,
+                    name,
+                    arguments,
+                    parent_call_id,
+                } => TranscriptItem::Tool {
+                    call_id,
+                    name,
+                    arguments,
+                    parent_call_id,
+                },
+                nanocode_durability_core::FactTranscriptItem::ToolResult {
+                    call_id,
+                    output,
+                    outcome,
+                } => TranscriptItem::ToolResult {
+                    call_id,
+                    output,
+                    outcome: match outcome {
+                        nanocode_durability_core::FactToolOutcome::Completed => {
+                            nanocode_agent_core::session::ToolOutcome::Completed
+                        }
+                        nanocode_durability_core::FactToolOutcome::Failed => {
+                            nanocode_agent_core::session::ToolOutcome::Failed
+                        }
+                        nanocode_durability_core::FactToolOutcome::Unknown => {
+                            nanocode_agent_core::session::ToolOutcome::Unknown
+                        }
+                    },
+                },
+            })
+            .collect();
+        let turns = history
+            .turns
+            .into_iter()
+            .map(|turn| StoredTurn {
+                id: turn.id,
+                preview: turn.preview,
+                status: match turn.status {
+                    nanocode_durability_core::FactTurnStatus::Completed => TurnStatus::Completed,
+                    nanocode_durability_core::FactTurnStatus::Failed => TurnStatus::Failed,
+                    nanocode_durability_core::FactTurnStatus::Cancelled => TurnStatus::Cancelled,
+                    nanocode_durability_core::FactTurnStatus::Pending => TurnStatus::Pending,
+                },
+                input: turn.input,
+            })
+            .collect();
+        return Ok(Some((items, turns)));
+    }
+    let Some(mut history) = facts.history(id.to_owned()).await? else {
+        return Ok(None);
+    };
+    let items: Vec<TranscriptItem> = serde_json::from_value(history["transcript"].take())?;
+    let Value::Array(listed) = history["turns"].take() else {
+        return Err(Error::InvalidState(
+            "a gate log history carries no turns".to_owned(),
+        ));
+    };
+    let turns = listed
+        .into_iter()
+        .map(|mut turn| {
+            let status = match turn["status"].as_str() {
+                Some("completed") => TurnStatus::Completed,
+                Some("failed") => TurnStatus::Failed,
+                Some("cancelled") => TurnStatus::Cancelled,
+                Some("pending") => TurnStatus::Pending,
+                other => {
+                    return Err(Error::InvalidState(format!(
+                        "a gate log turn has status {other:?}"
+                    )));
+                }
+            };
+            let id = turn["id"]
+                .as_str()
+                .ok_or_else(|| Error::InvalidState("a gate log turn has no id".to_owned()))?
+                .to_owned();
+            Ok(StoredTurn {
+                id,
+                preview: turn["preview"].as_str().map(str::to_owned),
+                status,
+                input: turn["input"].take(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Some((items, turns)))
+}
+
 #[inline(never)]
 pub(super) fn load<'a>(
     this: &'a SessionStore,
@@ -9,7 +136,7 @@ pub(super) fn load<'a>(
     Box::pin(async move {
         let state = this.require(id).await?;
         let (checkpoint, checkpoint_payload, hydrated) =
-            match this.loaded_checkpoint(id, &state).await? {
+            match this.loaded_checkpoint(id, &state, false).await? {
                 Some((checkpoint, payload, records, hydrated)) => (
                     Some(checkpoint),
                     Some((payload, Arc::new(records))),
@@ -42,6 +169,13 @@ pub(super) fn load<'a>(
             (None, None) => Transcript::Read(Vec::new()),
         };
         drop(admitted);
+        let (transcript, turns) = match (&progress, &checkpoint) {
+            (None, None) if turns.is_empty() => match facts_history(this, id).await? {
+                Some((items, turns)) => (Transcript::Read(items), turns),
+                None => (transcript, turns),
+            },
+            _ => (transcript, turns),
+        };
         let mut stored = StoredSession {
             summary: SessionSummary {
                 record,
@@ -169,11 +303,13 @@ pub(super) fn advance<'a>(
 pub(super) fn load_resumable<'a>(
     this: &'a SessionStore,
     id: &'a str,
+    defers: bool,
 ) -> FormatFuture<'a, Result<ResumableSession>> {
     Box::pin(async move {
         let state = this.require_head(id).await?;
+        let defers = defers && !crate::sim::mutated(crate::sim::Mutation::ResumableReadsHistory);
         let (checkpoint, checkpoint_payload, hydrated) =
-            match this.loaded_checkpoint(id, &state).await? {
+            match this.loaded_checkpoint(id, &state, defers).await? {
                 Some((checkpoint, payload, records, hydrated)) => (
                     Some(checkpoint),
                     Some((payload, Arc::new(records))),
@@ -229,9 +365,24 @@ pub(super) fn pending_turns<'a>(
     id: &'a str,
 ) -> FormatFuture<'a, Result<Vec<StoredTurn>>> {
     Box::pin(async move {
-        let state = this.require_head(id).await?;
-        this.stored_turns(id, state.pending_operations(), false)
-            .await
+        match this.require_head(id).await {
+            Ok(state) => {
+                this.stored_turns(id, state.pending_operations(), false)
+                    .await
+            }
+            Err(Error::SessionNotFound { .. }) if this.store.facts_only() => {
+                // Facts-only stores (gate log) keep no state payload.
+                // Read pending turns from the gate log history instead.
+                match facts_history(this, id).await? {
+                    Some((_, turns)) => Ok(turns
+                        .into_iter()
+                        .filter(|turn| turn.status == TurnStatus::Pending)
+                        .collect()),
+                    None => Ok(Vec::new()),
+                }
+            }
+            Err(error) => Err(error),
+        }
     })
 }
 
@@ -276,18 +427,37 @@ pub(super) fn turn<'a>(
     request_id: &'a str,
 ) -> FormatFuture<'a, Result<Option<StoredTurn>>> {
     Box::pin(async move {
-        let mut state = this.require_head(id).await?;
-        if state.operation(request_id).is_none() {
-            state
-                .hydrate(&mut this.store.clone(), id, &mut HashSet::new(), true)
-                .await?;
+        match this.require_head(id).await {
+            Ok(mut state) => {
+                if state.operation(request_id).is_none() && !state.receipts_exclude(request_id) {
+                    state
+                        .hydrate(&mut this.store.clone(), id, &mut HashSet::new(), true)
+                        .await?;
+                }
+                let Some(operation) = state.operation(request_id) else {
+                    // A facts-only store (gate log) keeps its turns in the gate log, not in
+                    // the state it answers here: read the turn from there.
+                    return match facts_history(this, id).await? {
+                        Some((_, turns)) => {
+                            Ok(turns.into_iter().find(|turn| turn.id == request_id))
+                        }
+                        None => Ok(None),
+                    };
+                };
+                Ok(this
+                    .stored_turns(id, vec![(request_id, operation)], false)
+                    .await?
+                    .pop())
+            }
+            Err(Error::SessionNotFound { .. }) if this.store.facts_only() => {
+                // Facts-only stores (gate log) keep no state payload.
+                // Read the turn from the gate log history instead.
+                match facts_history(this, id).await? {
+                    Some((_, turns)) => Ok(turns.into_iter().find(|turn| turn.id == request_id)),
+                    None => Ok(None),
+                }
+            }
+            Err(error) => Err(error),
         }
-        let Some(operation) = state.operation(request_id) else {
-            return Ok(None);
-        };
-        Ok(this
-            .stored_turns(id, vec![(request_id, operation)], false)
-            .await?
-            .pop())
     })
 }

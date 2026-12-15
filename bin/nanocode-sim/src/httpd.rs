@@ -86,7 +86,9 @@ pub enum WireMutation {
     AcksUnflushed,
     CodingPassthrough,
     ReopenForgetsAgents,
-    DropFactDecision,
+    PromptUnacked,
+    ResumedOrderLost,
+    CloseByPrompt,
 }
 
 impl WireMutation {
@@ -104,7 +106,9 @@ impl WireMutation {
             "acks-unflushed" => Some(Self::AcksUnflushed),
             "http-coding-passthrough" => Some(Self::CodingPassthrough),
             "reopen-forgets-agents" => Some(Self::ReopenForgetsAgents),
-            "drop-fact-decision" => Some(Self::DropFactDecision),
+            "prompt-unacked" => Some(Self::PromptUnacked),
+            "resumed-order-lost" => Some(Self::ResumedOrderLost),
+            "close-by-prompt" => Some(Self::CloseByPrompt),
             _ => None,
         }
     }
@@ -124,11 +128,13 @@ impl WireMutation {
             Self::AcksUnflushed => "acks-unflushed",
             Self::CodingPassthrough => "http-coding-passthrough",
             Self::ReopenForgetsAgents => "reopen-forgets-agents",
-            Self::DropFactDecision => "drop-fact-decision",
+            Self::PromptUnacked => "prompt-unacked",
+            Self::ResumedOrderLost => "resumed-order-lost",
+            Self::CloseByPrompt => "close-by-prompt",
         }
     }
 
-    pub const NAMES: &'static str = "http-reuse-dirty|http-no-read-timeout|tool-result-twice|drop-cancelled-prompt|hedge-unmarked|http-real-elapsed|drop-acked-answer|drop-tool-result|rewrite-assistant|acks-unflushed|http-coding-passthrough|reopen-forgets-agents|drop-fact-decision";
+    pub const NAMES: &'static str = "http-reuse-dirty|http-no-read-timeout|tool-result-twice|drop-cancelled-prompt|hedge-unmarked|http-real-elapsed|drop-acked-answer|drop-tool-result|rewrite-assistant|acks-unflushed|http-coding-passthrough|reopen-forgets-agents|prompt-unacked|resumed-order-lost|close-by-prompt";
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1029,9 +1035,6 @@ async fn answer(
             return refusal(&error);
         }
     };
-    if reply.held {
-        nanocode_platform::sleep(Duration::from_millis(crate::whole::CRASH_HORIZON_MS)).await;
-    }
     let encoded = encode(coding, reply.body.as_bytes());
     let (headers, body, mut after) = framed(server, coding, framing, malformed, encoded);
     let head = malform(head_bytes(200, &headers), malformed, body.len());

@@ -7,8 +7,6 @@ import time
 import _frozen_importlib
 import _frozen_importlib_external
 
-# The path-based machinery is not installed (_Finder imports), so its module has no
-# _bootstrap until set here; importlib.util.spec_from_file_location needs it.
 if getattr(_frozen_importlib_external, '_bootstrap', None) is None:
     _frozen_importlib_external._set_bootstrap_module(_frozen_importlib)
 if getattr(_frozen_importlib, '_bootstrap_external', None) is None:
@@ -50,9 +48,11 @@ class FileIO(_io._RawIOBase):
                 raise ValueError('Cannot use closefd=False with file name')
             if opener is None:
                 self._fd = posix.open(file, flags, 0o666)
+                is_dir = posix._is_dir(self._fd)
             else:
                 self._fd = opener(file, flags)
-            if posix.fstat(self._fd).st_mode & 0o170000 == 0o040000:
+                is_dir = posix.fstat(self._fd).st_mode & 0o170000 == 0o040000
+            if is_dir:
                 posix.close(self._fd)
                 self._fd = -1
                 raise IsADirectoryError(posix._errno.EISDIR, 'Is a directory', file)
@@ -75,7 +75,12 @@ class FileIO(_io._RawIOBase):
         return self._writable
 
     def seekable(self):
-        return self._open() > 2
+        fd = self._open()
+        if fd < 3:
+            entry = posix._fd_redirect.get(fd)
+            return entry is not None and isinstance(entry, posix._File)
+        entry = posix._files.get(fd)
+        return entry is not None and isinstance(entry, posix._File)
 
     def fileno(self):
         return self._open()
@@ -215,7 +220,6 @@ class _Loader:
     def get_code(self, name=None):
         with open(self.path, 'rb') as file:
             source = file.read()
-        # As importlib does, so a SyntaxError's traceback drops the import machinery.
         return _frozen_importlib._call_with_frames_removed(compile, source, self.path, 'exec')
 
     def get_data(self, path):
@@ -232,8 +236,6 @@ class _Loader:
 
 
 class _Sourceless(_Loader):
-    # A legacy m.pyc beside where m.py would be, as CPython's SourcelessFileLoader
-    # imports it: its code after the 16-byte header, once the magic number matches.
     def get_source(self, name=None):
         return None
 
@@ -248,6 +250,7 @@ class _Sourceless(_Loader):
 
 
 _loaded = []
+_synthetic = []
 _unfinished = False
 
 
@@ -265,10 +268,19 @@ _stdlib = set(sys.stdlib_module_names)
 _stdlib.update(('_ast_unparse', '_hmac', '_py_warnings', '_remote_debugging', '_types', '_zstd', 'annotationlib', 'compression'))
 
 
+def _is_zip(path):
+    try:
+        fd = posix.open(path, posix.O_RDONLY)
+        try:
+            head = posix.read(fd, 4)
+        finally:
+            posix.close(fd)
+    except OSError:
+        return False
+    return head in (b'PK\x03\x04', b'PK\x05\x06')
+
+
 def _archive(base):
-    # The zip archive that holds base: the archive itself (an app.pyz on sys.path)
-    # or a directory inside one (a zipped package's __path__, lib.zip/pkg), as
-    # zipimport finds it. None for a directory, or a path that is in no archive.
     while base:
         try:
             kind = posix.stat(base).st_mode & 0o170000
@@ -278,8 +290,40 @@ def _archive(base):
                 return None
             base = parent
             continue
-        return base if kind == 0o100000 else None
+        return base if kind == 0o100000 and _is_zip(base) else None
     return None
+
+
+_dir_cache = {}
+_dir_cache_gen = -1
+
+
+def _dir_entries(base):
+    global _dir_cache_gen
+    gen = posix._fs_gen
+    if _dir_cache_gen != gen:
+        _dir_cache.clear()
+        _dir_cache_gen = gen
+    cached = _dir_cache.get(base, 0)
+    if cached != 0:
+        return cached
+    try:
+        kind = posix.stat(base).st_mode & 0o170000
+    except OSError:
+        result = 'archive' if _archive(base) is not None else None
+    else:
+        if kind == 0o040000:
+            try:
+                result = frozenset(posix.listdir(base))
+            except OSError:
+                result = None
+        elif kind == 0o100000:
+            result = 'archive' if _is_zip(base) else None
+        else:
+            result = None
+    if len(_dir_cache) < 512:
+        _dir_cache[base] = result
+    return result
 
 
 class _Finder:
@@ -288,18 +332,18 @@ class _Finder:
         if path is None and name in _stdlib:
             return None
         tail = name.rpartition('.')[2]
+        py_name = tail + '.py'
+        pyc_name = tail + '.pyc'
         portions = []
         for base in sys.path if path is None else path:
             if not isinstance(base, str):
                 continue
-            # As CPython's FileFinder does, a relative entry is searched from the working
-            # directory, so modules found there name absolute files.
             if not base.startswith('/'):
                 base = posix.getcwd() if base in ('', '.') else posix.getcwd() + '/' + base
-            # A zip archive on the path, or a package inside one, imports through zipimport.
-            # As with CPython's path hook, an archive zipimport can't open is skipped, while
-            # errors from finding the module (a SyntaxError in its source) propagate.
-            if _archive(base) is not None:
+            entries = _dir_entries(base)
+            if entries is None:
+                continue
+            if entries == 'archive':
                 import zipimport
                 try:
                     importer = zipimport.zipimporter(base)
@@ -310,13 +354,33 @@ class _Finder:
                     _loaded.append(name)
                     return spec
                 continue
-            base = base.rstrip('/') + '/' + tail
-            try:
-                if posix.stat(base).st_mode & 0o170000 == 0o040000:
-                    portions.append(base)
-            except OSError:
-                pass
-            for file, package in ((base + '/__init__.py', True), (base + '/__init__.pyc', True), (base + '.py', False), (base + '.pyc', False)):
+            has_pkg = tail in entries
+            has_py = py_name in entries
+            has_pyc = pyc_name in entries
+            if not (has_pkg or has_py or has_pyc):
+                continue
+            prefix = base.rstrip('/') + '/' + tail
+            candidates = []
+            if has_pkg:
+                try:
+                    if posix.stat(prefix).st_mode & 0o170000 == 0o040000:
+                        portions.append(prefix)
+                        sub = _dir_entries(prefix)
+                        if isinstance(sub, frozenset):
+                            if '__init__.py' in sub:
+                                candidates.append((prefix + '/__init__.py', True))
+                            if '__init__.pyc' in sub:
+                                candidates.append((prefix + '/__init__.pyc', True))
+                        else:
+                            candidates.append((prefix + '/__init__.py', True))
+                            candidates.append((prefix + '/__init__.pyc', True))
+                except OSError:
+                    pass
+            if has_py:
+                candidates.append((prefix + '.py', False))
+            if has_pyc:
+                candidates.append((prefix + '.pyc', False))
+            for file, package in candidates:
                 try:
                     if posix.stat(file).st_mode & 0o170000 != 0o100000:
                         continue
@@ -324,13 +388,11 @@ class _Finder:
                     continue
                 loader = (_Sourceless if file.endswith('.pyc') else _Loader)(name, file, package)
                 spec = _frozen_importlib.ModuleSpec(name, loader, origin=file, is_package=package)
-                # As FileFinder's specs do: __file__ from the origin, and __cached__ the
-                # .pyc a source would compile to (a sourceless .pyc is its own).
                 spec.has_location = True
                 if file.endswith('.pyc'):
                     spec.cached = file
                 if package:
-                    spec.submodule_search_locations = [base]
+                    spec.submodule_search_locations = [prefix]
                 _loaded.append(name)
                 return spec
         if not portions:
@@ -342,7 +404,7 @@ class _Finder:
 
     @staticmethod
     def invalidate_caches():
-        pass
+        _dir_cache.clear()
 
     @staticmethod
     def find_distributions(context=None):
@@ -394,8 +456,6 @@ sys.path_hooks.append(_Entry)
 
 
 def _zipped(path):
-    # The path hook for an archive or a directory inside one, so pkgutil and
-    # importlib.resources reach a zipped package as CPython's zipimporter hook does.
     if _archive(path) is None:
         raise ImportError('not a zip archive', path=path)
     import zipimport
@@ -405,13 +465,27 @@ def _zipped(path):
 sys.path_hooks.append(_zipped)
 
 
+def _patch_sysconfig(module):
+    schemes = getattr(module, '_INSTALL_SCHEMES', None)
+    if not isinstance(schemes, dict):
+        return
+    for name in ('posix_prefix', 'posix_venv'):
+        scheme = schemes.get(name)
+        if isinstance(scheme, dict):
+            scheme['purelib'] = '{base}/lib/python{py_version_short}/site-packages'
+            scheme['platlib'] = '{platbase}/{platlibdir}/python{py_version_short}/site-packages'
+
+
 def _load_unlocked(spec, load=_frozen_importlib._load_unlocked):
     if isinstance(spec.loader, _Loader):
         return load(spec)
     was = _host.region(False)
     _host.importing(True)
     try:
-        return load(spec)
+        module = load(spec)
+        if spec.name == 'sysconfig':
+            _patch_sysconfig(module)
+        return module
     finally:
         _host.importing(False)
         _host.region(was)
@@ -444,7 +518,6 @@ sys.meta_path.insert(0, _Shim)
 
 
 class _FrozenFiles(_frozen_importlib.FrozenImporter):
-    # A frozen site package's data files sit beside its file name, as an installed one's do.
     @staticmethod
     def get_resource_reader(name=None):
         spec = sys.modules[name].__spec__
@@ -522,8 +595,6 @@ def _stdio(fd, name, unbuffered=False):
     raw = FileIO(fd, 'r' if fd == 0 else 'w', False)
     raw.name = name
     if fd == 1:
-        # As CPython: stdout is line-buffered on a terminal and otherwise held until it
-        # fills, is flushed or the program ends (so os._exit drops it); -u writes through.
         try:
             tty = raw.isatty()
         except Exception:
@@ -560,14 +631,21 @@ def _signals():
             raise KeyboardInterrupt
 
     module.SIG_DFL, module.SIG_IGN = 0, 1
-    module.SIGINT, module.SIGILL, module.SIGABRT, module.SIGFPE, module.SIGSEGV, module.SIGTERM = 2, 4, 6, 8, 11, 15
+    module.SIGHUP = 1
+    module.SIGINT, module.SIGQUIT, module.SIGILL = 2, 3, 4
+    module.SIGABRT, module.SIGFPE = 6, 8
+    module.SIGSEGV, module.SIGPIPE, module.SIGALRM, module.SIGTERM = 11, 13, 14, 15
+    module.SIGUSR1, module.SIGUSR2 = 10, 12
+    module.SIGCHLD, module.SIGCONT, module.SIGSTOP, module.SIGTSTP = 17, 18, 19, 20
     module.NSIG = 65
+    module._handlers = handlers
     module.signal = signal
     module.getsignal = getsignal
+    module.alarm = lambda seconds=0: 0
     module.default_int_handler = default_int_handler
     module.raise_signal = raise_signal
     module.set_wakeup_fd = lambda fd, **options: -1
-    module.valid_signals = lambda: set((2, 4, 6, 8, 11, 15))
+    module.valid_signals = lambda: set((1, 2, 3, 4, 6, 8, 10, 11, 12, 13, 14, 15, 17, 18, 19, 20))
     module.strsignal = lambda number: None
     return module
 
@@ -608,82 +686,112 @@ if not hasattr(time, 'timezone'):
     time.tzname = ('UTC', 'UTC')
 
 
-def _bounded():
-    import zlib
-    inflate, first = zlib.decompressobj, zlib.DEF_BUF_SIZE
+def _site_dir():
+    return sys.prefix + '/lib/python%d.%d/site-packages' % sys.version_info[:2]
 
-    class Inflate:
-        def __init__(self, stream):
-            self._stream = stream
 
-        def decompress(self, data, max_length=0):
-            stream, chunks, size, left = self._stream, [], first, max_length
-            while True:
-                chunk = stream.decompress(data, min(size, left) if max_length else size)
-                chunks.append(chunk)
-                left -= len(chunk)
-                data = stream.unconsumed_tail
-                if not data or stream.eof or (max_length and left <= 0):
-                    break
-                size += size
-            return chunks[0] if len(chunks) == 1 else b''.join(chunks)
+def _is_core(name, module):
+    if name in ('__main__', 'sitecustomize', 'usercustomize'):
+        return False
+    spec = getattr(module, '__spec__', None)
+    if spec is None:
+        return name in sys.builtin_module_names or name in ('posix', '_signal', '_host')
+    loader = spec.loader
+    if isinstance(loader, (_Loader, _Namespace)):
+        return False
+    origin = spec.origin
+    if origin in ('built-in', 'frozen'):
+        return True
+    if loader in (_frozen_importlib.BuiltinImporter, _frozen_importlib.FrozenImporter, _FrozenFiles, _Shim):
+        return True
+    return False
 
-        def copy(self):
-            return Inflate(self._stream.copy())
 
-        def __getattr__(self, name):
-            return getattr(self._stream, name)
-
-    def decompressobj(wbits=zlib.MAX_WBITS, zdict=b''):
-        return Inflate(inflate(wbits, zdict) if zdict else inflate(wbits))
-
-    def decompress(data, /, wbits=zlib.MAX_WBITS, bufsize=first):
-        stream = decompressobj(wbits)
-        data = stream.decompress(data) + stream.flush()
-        if not stream.eof:
-            raise zlib.error('Error -5 while decompressing data: incomplete or truncated stream')
-        return data
-
-    def bounded(kind):
-        class Bounded:
-            def __init__(self, *args, **options):
-                self._stream = kind(*args, **options)
-
-            def decompress(self, data, max_length=-1):
-                stream, chunks, size, left = self._stream, [], first, max_length
-                while True:
-                    chunk = stream.decompress(data, size if max_length < 0 else min(size, left))
-                    chunks.append(chunk)
-                    left -= len(chunk)
-                    data = b''
-                    if stream.eof or stream.needs_input or (max_length >= 0 and left <= 0):
-                        break
-                    size += size
-                return chunks[0] if len(chunks) == 1 else b''.join(chunks)
-
-            def __getattr__(self, name):
-                return getattr(self._stream, name)
-
-        Bounded.__name__ = Bounded.__qualname__ = kind.__name__
-        return Bounded
-
-    zlib.decompressobj, zlib.decompress = decompressobj, decompress
-    zlib._ZlibDecompressor = bounded(zlib._ZlibDecompressor)
-    for name, kind in (('_bz2', 'BZ2Decompressor'), ('_lzma', 'LZMADecompressor')):
+def _run_pth(directory):
+    entries = _dir_entries(directory)
+    if not isinstance(entries, frozenset):
+        return
+    names = sorted(name for name in entries if name.endswith('.pth'))
+    for name in names:
+        path = directory.rstrip('/') + '/' + name
         try:
-            module = __import__(name)
-        except ImportError:
+            with open(path, 'rb') as file:
+                raw = file.read()
+        except OSError:
             continue
-        setattr(module, kind, bounded(getattr(module, kind)))
+        text = raw.decode('utf-8', 'surrogateescape')
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith('#'):
+                continue
+            if stripped.startswith(('import ', 'import\t')):
+                try:
+                    exec(stripped, {})
+                except BaseException as error:
+                    if _host.halted():
+                        raise
+                    import traceback
+                    traceback.print_exception(error)
+                continue
+            target = stripped if stripped.startswith('/') else directory.rstrip('/') + '/' + stripped
+            try:
+                resolved = posix._abs(target).decode('utf-8', 'surrogateescape')
+                if posix.stat(resolved).st_mode & 0o170000 == 0o040000 and resolved not in sys.path:
+                    sys.path.append(resolved)
+            except OSError:
+                continue
 
 
-_bounded()
+def _run_sitecustomize():
+    spec = _Finder.find_spec('sitecustomize')
+    if spec is None:
+        return
+    sys.modules.pop('sitecustomize', None)
+    before = set(sys.modules)
+    try:
+        _frozen_importlib._load_unlocked(spec)
+    except BaseException as error:
+        if _host.halted():
+            raise
+        import traceback
+        traceback.print_exception(error)
+    for name in list(sys.modules):
+        if name not in before and not _is_core(name, sys.modules[name]):
+            _synthetic.append(name)
 
+
+def _init_site(site_dir):
+    _run_pth(site_dir)
+    _run_sitecustomize()
+
+
+posix._boot_site = _init_site
+posix._site_dir = _site_dir
+posix._loaded = _loaded
+posix._is_core = _is_core
+posix._stdio = _stdio
 
 _warnings_base = None
+_builtins_base = None
+_meta_path_base = None
+_path_hooks_base = None
+_int_digits_base = 4300
+_gc_collect_fn = None
+_gc_enable_fn = None
+_gc_threshold_fn = None
+_gc_runs = 0
+_np_hooked = False
+_np_dirty = False
+_pd_hooked = False
+_pd_dirty = False
 
 
-def _start(argv, first, unbuffered=False):
+def _start(argv, first, flags=0):
+    unbuffered = bool(flags & 1)
+    isolated = bool(flags & 2)
+    no_site = bool(flags & 4)
+    no_env = bool(flags & 8)
+    safe_path = bool(flags & 16)
     global _unfinished, _warnings_base
     posix._reset()
     if 'matplotlib' in sys.modules:
@@ -719,11 +827,89 @@ def _start(argv, first, unbuffered=False):
     _unfinished = True
     while _loaded:
         sys.modules.pop(_loaded.pop(), None)
+    while _synthetic:
+        sys.modules.pop(_synthetic.pop(), None)
     if 'os' in sys.modules:
         fresh = dict(posix.environ)
         environ = sys.modules['os'].environ
         environ._data.clear()
         environ._data.update(fresh)
+    global _builtins_base, _meta_path_base, _path_hooks_base, _int_digits_base, _gc_collect_fn, _gc_enable_fn, _gc_threshold_fn
+    if _builtins_base is None:
+        _builtins_base = dict(builtins.__dict__)
+        _meta_path_base = list(sys.meta_path)
+        _path_hooks_base = list(sys.path_hooks)
+        _int_digits_base = sys.get_int_max_str_digits()
+        import gc as _gc_mod
+        _gc_collect_fn = _gc_mod.collect
+        _gc_enable_fn = _gc_mod.enable
+        _gc_threshold_fn = _gc_mod.set_threshold
+    else:
+        builtins.__dict__.clear()
+        builtins.__dict__.update(_builtins_base)
+        sys.meta_path[:] = _meta_path_base
+        sys.path_hooks[:] = _path_hooks_base
+        sys.path_importer_cache.clear()
+        sys.set_int_max_str_digits(_int_digits_base)
+        _gc_enable_fn()
+        _gc_threshold_fn(700, 10, 10)
+    warnings = sys.modules.get('warnings')
+    if warnings is not None and hasattr(warnings, '_showwarning_orig'):
+        warnings.showwarning = warnings._showwarning_orig
+    elif warnings is not None:
+        warnings._showwarning_orig = warnings.showwarning
+    global _np_hooked, _np_dirty, _pd_hooked, _pd_dirty
+    sig = sys.modules.get('_signal')
+    if sig is not None:
+        handlers = getattr(sig, '_handlers', None)
+        if isinstance(handlers, dict):
+            handlers.clear()
+    np = sys.modules.get('numpy')
+    if np is not None:
+        try:
+            if not _np_hooked:
+                _np_hooked = True
+                _orig_seterr = np.seterr
+                _orig_print = np.set_printoptions
+                def _tracked_seterr(*args, **kwargs):
+                    global _np_dirty
+                    _np_dirty = True
+                    return _orig_seterr(*args, **kwargs)
+                def _tracked_print(*args, **kwargs):
+                    global _np_dirty
+                    _np_dirty = True
+                    return _orig_print(*args, **kwargs)
+                np.seterr = _tracked_seterr
+                np.set_printoptions = _tracked_print
+                _orig_seterr(divide='warn', over='warn', under='ignore', invalid='warn')
+                _orig_print()
+                _np_dirty = False
+            elif _np_dirty:
+                np.seterr(divide='warn', over='warn', under='ignore', invalid='warn')
+                np.set_printoptions()
+                _np_dirty = False
+        except Exception:
+            pass
+    pd = sys.modules.get('pandas')
+    if pd is not None:
+        try:
+            if not _pd_hooked:
+                cfg = getattr(getattr(pd, '_config', None), 'config', None)
+                orig_set = getattr(cfg, '_set_option', None)
+                if callable(orig_set):
+                    _pd_hooked = True
+                    def _tracked_pd_set(*args, **kwargs):
+                        global _pd_dirty
+                        _pd_dirty = True
+                        return orig_set(*args, **kwargs)
+                    cfg._set_option = _tracked_pd_set
+                pd.reset_option('all')
+                _pd_dirty = False
+            elif _pd_dirty:
+                pd.reset_option('all')
+                _pd_dirty = False
+        except Exception:
+            pass
     sys.excepthook = sys.__excepthook__
     events = sys.modules.get('asyncio.events')
     if events is not None:
@@ -731,7 +917,11 @@ def _start(argv, first, unbuffered=False):
     logging = sys.modules.get('logging')
     if logging is not None:
         logging.disable(logging.NOTSET)
-        for logger in [logging.root, *logging.Logger.manager.loggerDict.values()]:
+        logger_dict = logging.Logger.manager.loggerDict
+        for name in list(logger_dict):
+            if name.split('.', 1)[0] not in sys.modules:
+                logger_dict.pop(name, None)
+        for logger in [logging.root, *logger_dict.values()]:
             if isinstance(logger, logging.Logger):
                 for handler in logger.handlers[:]:
                     logger.removeHandler(handler)
@@ -743,16 +933,28 @@ def _start(argv, first, unbuffered=False):
         decimal.setcontext(decimal.Context())
     sys.argv = argv
     sys.executable = sys._base_executable = '/usr/bin/python3'
+    ignore_env = no_env or isolated
+    omit_first = safe_path or isolated
     extra = []
-    for entry in posix.environ.get(b'PYTHONPATH', b'').split(b':') if posix.environ.get(b'PYTHONPATH') else ():
-        entry = posix._abs(entry or b'.').decode('utf-8', 'surrogateescape')
-        if entry not in extra:
-            extra.append(entry)
-    sys.path[:] = [posix._abs(first).decode('utf-8', 'surrogateescape') if first else '', *extra, sys.prefix + '/lib/python%d.%d/site-packages' % sys.version_info[:2]]
+    if not ignore_env and posix.environ.get(b'PYTHONPATH'):
+        for entry in posix.environ.get(b'PYTHONPATH', b'').split(b':'):
+            entry = posix._abs(entry or b'.').decode('utf-8', 'surrogateescape')
+            if entry not in extra:
+                extra.append(entry)
+    site_dir = _site_dir()
+    path = []
+    if not omit_first:
+        path.append(posix._abs(first).decode('utf-8', 'surrogateescape') if first else '')
+    path.extend(extra)
+    if not no_site:
+        path.append(site_dir)
+    sys.path[:] = path
     sys.stdin = sys.__stdin__ = _stdio(0, '<stdin>')
-    unbuffered = unbuffered or bool(posix.environ.get(b'PYTHONUNBUFFERED'))
+    unbuffered = unbuffered or (not ignore_env and bool(posix.environ.get(b'PYTHONUNBUFFERED')))
     sys.stdout = sys.__stdout__ = _stdio(1, '<stdout>', unbuffered)
     sys.stderr = sys.__stderr__ = _stdio(2, '<stderr>')
+    if not no_site:
+        _init_site(site_dir)
 
 
 def _standard(top):
@@ -818,7 +1020,13 @@ def _finish(stopped):
     linecache = sys.modules.get('linecache')
     if linecache is not None:
         linecache.clearcache()
-    import gc
-    gc.collect()
-    global _unfinished
+    global _gc_runs, _unfinished
+    _dir_cache.clear()
+    _gc_runs += 1
+    gen = 2 if stopped or (_gc_runs & 15) == 0 else 0
+    if _gc_collect_fn is not None:
+        _gc_collect_fn(gen)
+    else:
+        import gc
+        gc.collect(gen)
     _unfinished = stopped

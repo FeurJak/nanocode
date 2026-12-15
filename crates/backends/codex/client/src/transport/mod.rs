@@ -1,3 +1,4 @@
+pub mod anthropic;
 mod api_error;
 pub(crate) mod chat;
 #[cfg(not(target_family = "wasm"))]
@@ -23,13 +24,22 @@ pub(crate) mod platform;
 pub(crate) mod socket;
 pub(crate) mod telemetry;
 mod wire;
+pub(crate) use wire::{
+    BETA_FEATURES_HEADER, EXCLUDE_HEADER, EXCLUDE_STREAM_FIELDS_HEADER, EXCLUDED_FIELDS,
+    EXCLUDED_STREAM_FIELDS, OutgoingRequest, REMOTE_COMPACTION_V2_FEATURE,
+};
 
 use std::{fmt, str::FromStr};
 
 pub use crate::client::tower::attempt::{
     TransportStats, TransportStatsDelta, TransportStatsSnapshot,
 };
-pub use chat::{ChatGateway, DEFAULT_STALL_TIMEOUT, OPENROUTER_API_BASE_URL};
+#[doc(hidden)]
+pub use chat::translate_for_sim;
+pub use chat::{
+    ChatGateway, DEFAULT_STALL_TIMEOUT, OPENCODE_GO_API_BASE_URL, OPENCODE_SESSION,
+    OPENROUTER_API_BASE_URL,
+};
 #[cfg(not(target_family = "wasm"))]
 pub use crypto::install_default_rustls_crypto_provider;
 pub use error::{ResponsesError, RetryAdvice};
@@ -37,6 +47,9 @@ pub use gateway::{GatewayHeader, ResponsesGateway};
 pub use nanocode_http::layer;
 pub use retry_after::RetryAfter;
 pub(crate) use retry_after::RetryReceipt;
+#[cfg(not(target_family = "wasm"))]
+#[doc(hidden)]
+pub use socket::socket_headers_for_sim;
 pub use telemetry::TRANSPORT;
 pub use wire::EncodedRequest;
 

@@ -29,6 +29,9 @@ use nanocode_turnlog::{
 
 use crate::rng::{FNV_OFFSET, Rng, fnv};
 
+mod bounds;
+pub(crate) mod gatelog_snap;
+
 pub use parted_sim::Mutation as PlogMutation;
 
 const LEASE_TICKS_MIN: u64 = 8;
@@ -378,7 +381,11 @@ async fn handoff(
         return;
     };
     let scope = format!("handoff/{index}/p{}", part.0);
-    assert_eq!(node.log.partition(&scope), part, "a /p<n> scope lands on partition n");
+    assert_eq!(
+        node.log.partition(&scope),
+        part,
+        "a /p<n> scope lands on partition n"
+    );
     let rows: Vec<Vec<(u64, String)>> = (0..appends)
         .map(|seq| vec![(seq, format!("dh{index}.{}.{seq}#0:1", part.0))])
         .collect();
@@ -514,7 +521,13 @@ async fn gains(nodes: &[Node], part: Partition, patience: u64, ledger: &RefCell<
         .unwrap_or(0);
     if let Ok((gained, ())) = second
         .log
-        .gain(part, HANDOFF_TTL_TICKS, &capacity, std::future::pending(), |_| async { Ok(()) })
+        .gain(
+            part,
+            HANDOFF_TTL_TICKS,
+            &capacity,
+            std::future::pending(),
+            |_| async { Ok(()) },
+        )
         .await
         && gained.cursor < committed
     {
@@ -569,6 +582,14 @@ fn record(after: &mut u64, index: usize, entries: &[Entry], ledger: &RefCell<Led
 }
 
 fn run(seed: u64, mutation: PlogMutation, stats: &mut PlogStats) -> Result<u64, String> {
+    bounds::check(seed, mutation)?;
+    let snap_defect = match mutation {
+        PlogMutation::Unfenced => gatelog_snap::SnapDefect::StaleSnapshotFence,
+        PlogMutation::SnapshotSkipped => gatelog_snap::SnapDefect::SnapshotSkipped,
+        PlogMutation::LoadFromStart => gatelog_snap::SnapDefect::LoadFromStart,
+        _ => gatelog_snap::SnapDefect::None,
+    };
+    let _ = gatelog_snap::check(seed, snap_defect)?;
     let mut rng = Rng::derive(seed, "plog");
     let shape = Shape::of(&mut rng);
     let count = NonZeroU32::new(shape.parts).ok_or("no partitions")?;

@@ -6,7 +6,7 @@ use std::{
 
 use serde::{Serialize, de::DeserializeOwned};
 
-use crate::{Error, Result};
+use crate::{Error, PayloadPart, Result};
 
 pub(crate) const INLINE_BYTES: usize = 16 * 1024;
 
@@ -101,6 +101,7 @@ enum Body {
 enum Text {
     Json(Arc<str>),
     Record(Arc<str>),
+    Slice(nanocode_sync::SharedStr),
 }
 
 impl Text {
@@ -108,6 +109,18 @@ impl Text {
         match self {
             Self::Json(json) => json,
             Self::Record(record) => &record[1..],
+            Self::Slice(slice) => slice.as_str(),
+        }
+    }
+
+    fn chunk(&self, range: std::ops::Range<usize>) -> crate::Text {
+        match self {
+            Self::Json(json) => crate::Text::slice(json, range),
+            Self::Record(record) => crate::Text::slice(record, range.start + 1..range.end + 1),
+            Self::Slice(slice) => {
+                let start = slice.range().start;
+                crate::Text::slice(slice.owner(), range.start + start..range.end + start)
+            }
         }
     }
 }
@@ -115,6 +128,7 @@ impl Text {
 #[derive(Clone, Debug)]
 struct Keyed {
     key: Arc<str>,
+    whole: bool,
 }
 
 impl serde::Serialize for EncodedPayload {
@@ -230,19 +244,34 @@ fn close_group(
 }
 
 fn keyed(json: &str) -> Keyed {
-    if json.len() < INLINE_BYTES {
+    if whole_keyed(json) {
         return Keyed {
             key: record_key(json).into(),
+            whole: true,
         };
     }
     Keyed {
         key: record_key(&Layout::of(json).root).into(),
+        whole: false,
     }
+}
+
+const fn whole_keyed(json: &str) -> bool {
+    json.len() < INLINE_BYTES
 }
 
 impl EncodedPayload {
     pub fn key(&self) -> &str {
         self.shared_key()
+    }
+
+    pub fn keyed_by_whole_hash(&self) -> bool {
+        match &self.body {
+            Body::Reference(_) => false,
+            Body::Content { json, keyed } => keyed
+                .get()
+                .map_or_else(|| whole_keyed(json.json()), |keyed| keyed.whole),
+        }
     }
 
     fn shared_key(&self) -> &Arc<str> {
@@ -299,6 +328,22 @@ impl EncodedPayload {
                 Err(_) => manifest(record, chunk).map(Cow::Owned),
             },
         }
+    }
+
+    pub fn assembled_references<'a>(
+        record: &'a str,
+        chunk: &dyn Fn(&str) -> Option<&'a str>,
+        visit: &mut dyn FnMut(&str),
+    ) -> Option<()> {
+        let json = match record.strip_prefix('=') {
+            Some(content) => content,
+            None => match spliced_parts(record) {
+                Ok((_, json)) => json,
+                Err(_) => return manifest_references(record, chunk, visit),
+            },
+        };
+        Self::references(json).for_each(visit);
+        Some(())
     }
 
     pub fn is_layout_key(key: &str) -> bool {
@@ -375,6 +420,19 @@ impl EncodedPayload {
         }
     }
 
+    /// A payload over json's bytes that shares their owner rather than copying them, so a
+    /// slice of a larger record (a tool call's input within its response) costs no second
+    /// buffer. It keeps the whole owner alive for as long as it lives.
+    pub fn from_slice(json: nanocode_sync::SharedStr) -> Self {
+        match json.into_whole() {
+            Ok(json) => Self::from_json(json),
+            Err(json) => Self::of(Body::Content {
+                json: Text::Slice(json),
+                keyed: Arc::default(),
+            }),
+        }
+    }
+
     pub fn from_record(record: Arc<str>) -> Result<Self> {
         if !record.starts_with('=') {
             return Err(Error::InvalidState(
@@ -390,7 +448,7 @@ impl EncodedPayload {
     pub fn keyed(key: Arc<str>, json: Arc<str>) -> Self {
         Self::of(Body::Content {
             json: Text::Json(json),
-            keyed: Arc::new(OnceLock::from(Keyed { key })),
+            keyed: Arc::new(OnceLock::from(Keyed { key, whole: false })),
         })
     }
 
@@ -421,6 +479,10 @@ impl EncodedPayload {
                 ..
             } => nanocode_sync::SharedStr::suffix(Arc::clone(record), 1)
                 .ok_or_else(|| Error::InvalidState("invalid inline payload record".into())),
+            Body::Content {
+                json: Text::Slice(slice),
+                ..
+            } => Ok(slice.clone()),
             _ => self.json().map(nanocode_sync::SharedStr::from),
         }
     }
@@ -434,6 +496,10 @@ impl EncodedPayload {
                 json: Text::Json(text) | Text::Record(text),
                 ..
             } => Arc::strong_count(text) > holders,
+            Body::Content {
+                json: Text::Slice(slice),
+                ..
+            } => Arc::strong_count(slice.owner()) > holders,
             Body::Reference(_) => false,
         }
     }
@@ -506,7 +572,7 @@ impl EncodedPayload {
     }
 
     fn stage_tree(&self, records: &mut Vec<crate::StoreRecord>, known: &dyn Fn(&str) -> bool) {
-        if known(self.key()) {
+        if !self.stages() || known(self.key()) {
             return;
         }
         self.stage_closure(records, known);
@@ -516,7 +582,8 @@ impl EncodedPayload {
         if content.json().len() < INLINE_BYTES || !self.key().starts_with(KEY_PREFIX) {
             let value = match content {
                 Text::Record(record) => Arc::clone(record),
-                Text::Json(json) => {
+                Text::Json(_) | Text::Slice(_) => {
+                    let json = content.json();
                     let mut value = String::with_capacity(1 + json.len());
                     value.push('=');
                     value.push_str(json);
@@ -525,20 +592,22 @@ impl EncodedPayload {
             };
             records.push(crate::StoreRecord {
                 key: self.key().to_owned(),
-                value,
+                value: value.into(),
             });
             return;
         }
         let layout = Layout::of(content.json());
-        let content = content.json();
         let mut offset = 0;
         for (index, &end) in layout.ends.iter().enumerate() {
             let key = chunk_key(layout.hash(index));
             if !known(&key) {
-                records.push(crate::StoreRecord {
-                    key,
-                    value: content[offset..end].into(),
-                });
+                let value = content.chunk(offset..end);
+                assert_eq!(
+                    value.len(),
+                    end - offset,
+                    "a staged chunk holds its layout's bytes"
+                );
+                records.push(crate::StoreRecord { key, value });
             }
             offset = end;
         }
@@ -575,6 +644,23 @@ impl EncodedPayload {
 
     pub(crate) fn is_head_inline(&self) -> bool {
         self.inline_within(INLINE_BYTES).is_some()
+    }
+
+    pub(crate) const fn stages(&self) -> bool {
+        self.closure.is_some() || matches!(self.body, Body::Content { .. })
+    }
+
+    pub(crate) fn stages_step(&self) -> bool {
+        self.stages_within(STEP_INLINE_BYTES)
+    }
+
+    pub(crate) fn stages_head(&self) -> bool {
+        self.stages_within(INLINE_BYTES)
+    }
+
+    fn stages_within(&self, limit: usize) -> bool {
+        self.closure.is_some()
+            || matches!(self.body, Body::Content { .. }) && self.inline_within(limit).is_none()
     }
 
     pub(crate) fn stage_step_unless(
@@ -636,12 +722,13 @@ impl EncodedPayload {
         if self.content().is_some() {
             return Ok(self.clone());
         }
+        crate::sim::record_read();
         let record = store
             .read_shared_records(state_id, std::slice::from_ref(&self.key().to_owned()))
             .await?
             .pop()
             .flatten()
-            .ok_or_else(|| Error::InvalidState(format!("missing payload record {}", self.key())))?;
+            .ok_or_else(|| Error::missing_payload(PayloadPart::Record, self.key(), None))?;
         read.insert(self.key().to_owned());
         self.load_record(&mut Noting { store, read }, state_id, record)
             .await
@@ -651,12 +738,13 @@ impl EncodedPayload {
         if self.content().is_some() {
             return Ok(self.clone());
         }
+        crate::sim::record_read();
         let record = reader
             .read_shared_records(state_id, std::slice::from_ref(&self.key().to_owned()))
             .await?
             .pop()
             .flatten()
-            .ok_or_else(|| Error::InvalidState(format!("missing payload record {}", self.key())))?;
+            .ok_or_else(|| Error::missing_payload(PayloadPart::Record, self.key(), None))?;
         self.load_record(reader, state_id, record).await
     }
 
@@ -688,6 +776,7 @@ impl EncodedPayload {
                 .collect();
         }
         let keys: Vec<_> = values.iter().map(|value| value.key().to_owned()).collect();
+        crate::sim::record_read();
         let records = reader.read_shared_records(state_id, &keys).await?;
         if records.len() != values.len() {
             return Err(Error::InvalidState("record batch length mismatch".into()));
@@ -696,9 +785,7 @@ impl EncodedPayload {
             .iter()
             .zip(records)
             .map(|(value, record)| {
-                record.ok_or_else(|| {
-                    Error::InvalidState(format!("missing payload record {}", value.key()))
-                })
+                record.ok_or_else(|| Error::missing_payload(PayloadPart::Record, value.key(), None))
             })
             .collect::<Result<Vec<_>>>()?;
         Self::load_records(values, reader, state_id, records).await
@@ -750,9 +837,7 @@ impl EncodedPayload {
             .iter()
             .zip(records)
             .map(|(value, record)| {
-                record.ok_or_else(|| {
-                    Error::InvalidState(format!("missing payload record {}", value.key()))
-                })
+                record.ok_or_else(|| Error::missing_payload(PayloadPart::Record, value.key(), None))
             })
             .collect::<Result<Vec<_>>>()?;
         Self::load_records(values, &mut source, state_id, records).await
@@ -819,8 +904,9 @@ impl EncodedPayload {
                 .into_iter()
                 .zip(&keys)
                 .map(|(record, key)| {
-                    record
-                        .ok_or_else(|| Error::InvalidState(format!("missing payload record {key}")))
+                    record.ok_or_else(|| {
+                        Error::missing_payload(PayloadPart::Record, key.as_str(), None)
+                    })
                 })
                 .collect::<Result<Vec<_>>>()?;
             let loaded = Self::load_records(&level, &mut source, state_id, records).await?;
@@ -897,6 +983,7 @@ impl EncodedPayload {
                 json,
                 keyed: Arc::new(OnceLock::from(Keyed {
                     key: Arc::clone(value.shared_key()),
+                    whole: false,
                 })),
             }));
         }
@@ -922,7 +1009,11 @@ impl EncodedPayload {
                 .pop()
                 .flatten()
                 .ok_or_else(|| {
-                    Error::InvalidState(format!("missing payload chunk {}/{index}", self.key()))
+                    Error::missing_payload(
+                        PayloadPart::Chunk,
+                        format!("{}/{index}", self.key()),
+                        None,
+                    )
                 })?;
             content.push_str(&chunk);
         }
@@ -971,10 +1062,11 @@ impl EncodedPayload {
             }
             for ((key, child), (index, hash)) in keys.iter().zip(children).zip(owners) {
                 let child = child.ok_or_else(|| {
-                    Error::InvalidState(format!(
-                        "missing payload manifest {key} of {}",
-                        values[index].key()
-                    ))
+                    Error::missing_payload(
+                        PayloadPart::Manifest,
+                        key.as_str(),
+                        Some(values[index].key().to_owned()),
+                    )
                 })?;
                 if content_hash(&child) != hash {
                     return Err(Error::InvalidState(format!(
@@ -1024,10 +1116,11 @@ impl EncodedPayload {
                 current = Some(index);
             }
             let chunk = chunk.ok_or_else(|| {
-                Error::InvalidState(format!(
-                    "missing payload chunk {key} of {}",
-                    values[index].key()
-                ))
+                Error::missing_payload(
+                    PayloadPart::Chunk,
+                    key.as_str(),
+                    Some(values[index].key().to_owned()),
+                )
             })?;
             if let Assembly::Leaves(hashes, true) = &pending[index]
                 && content_hash(&chunk) != hashes[position * HASH_HEX..(position + 1) * HASH_HEX]
@@ -1084,6 +1177,53 @@ fn manifest<'a>(record: &'a str, chunk: &dyn Fn(&str) -> Option<&'a str>) -> Opt
     Some(content)
 }
 
+fn manifest_node(record: &str) -> Option<(bool, &str)> {
+    let leaves = record.starts_with(MANIFEST_PREFIX);
+    if !leaves && !record.starts_with(TREE_PREFIX) {
+        return None;
+    }
+    let hashes = &record[1..];
+    check_hashes(hashes).ok()?;
+    Some((leaves, hashes))
+}
+
+fn manifest_references<'a>(
+    record: &'a str,
+    chunk: &dyn Fn(&str) -> Option<&'a str>,
+    visit: &mut dyn FnMut(&str),
+) -> Option<()> {
+    let key_bytes = KEY_PREFIX.len() + HASH_HEX;
+    let mut window = String::new();
+    let mut tail = String::new();
+    let mut nodes = vec![manifest_node(record)?];
+    while let Some((leaves, hashes)) = nodes.pop() {
+        let Some((hash, rest)) = hashes.split_at_checked(HASH_HEX) else {
+            continue;
+        };
+        if !rest.is_empty() {
+            nodes.push((leaves, rest));
+        }
+        let piece = chunk(&chunk_key(hash))?;
+        if !leaves {
+            nodes.push(manifest_node(piece)?);
+            continue;
+        }
+        window.clear();
+        window.push_str(&tail);
+        window.push_str(piece);
+        EncodedPayload::references(&window).for_each(&mut *visit);
+        let mut start = window.len().saturating_sub(key_bytes - 1);
+        while !window.is_char_boundary(start) {
+            start += 1;
+        }
+        tail.clear();
+        tail.push_str(&window[start..]);
+        assert!(tail.len() < key_bytes, "a carried tail holds no whole key");
+    }
+    assert!(nodes.is_empty(), "a manifest walk ends with every node read");
+    Some(())
+}
+
 fn check_hashes(hashes: &str) -> Result<()> {
     if hashes.is_empty()
         || !hashes.len().is_multiple_of(HASH_HEX)
@@ -1114,6 +1254,7 @@ impl RecordSource for Noting<'_, '_> {
         keys: &'a [String],
     ) -> crate::StoreFuture<'a, std::result::Result<Vec<Option<Arc<str>>>, crate::StoreError>> {
         Box::pin(async move {
+            crate::sim::record_read();
             let records = self.store.read_shared_records(state_id, keys).await?;
             for (key, record) in keys.iter().zip(&records) {
                 if record.is_some() {
@@ -1146,6 +1287,7 @@ impl<S: crate::StateStore + ?Sized> RecordSource for Overlay<'_, S> {
             let read = if missing.is_empty() {
                 Vec::new()
             } else {
+                crate::sim::record_read();
                 self.store.read_shared_records(state_id, &missing).await?
             };
             if read.len() != missing.len() {
@@ -1176,6 +1318,7 @@ impl RecordSource for dyn crate::StateReader + '_ {
         state_id: &'a str,
         keys: &'a [String],
     ) -> crate::StoreFuture<'a, std::result::Result<Vec<Option<Arc<str>>>, crate::StoreError>> {
+        crate::sim::record_read();
         self.read_shared_records(state_id, keys)
     }
 }

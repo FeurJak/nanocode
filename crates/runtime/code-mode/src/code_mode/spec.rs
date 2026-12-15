@@ -17,7 +17,7 @@ SOURCE: /[\s\S]+/
 struct ExecSpec {
     definitions: Vec<ToolDefinition>,
     provider_summaries: Vec<(String, String)>,
-    flags: (bool, bool, bool),
+    flags: (bool, bool, bool, bool),
     layout: description::ExecLayout,
     spec: ToolDefinition,
 }
@@ -50,7 +50,12 @@ pub fn exec_spec_with(
     static LAST: std::sync::OnceLock<nanocode_sync::Atom<Option<std::sync::Arc<ExecSpec>>>> =
         std::sync::OnceLock::new();
     let last = LAST.get_or_init(nanocode_sync::Atom::default);
-    let flags = (has_deferred_tools, code_mode_only, compact);
+    let flags = (
+        has_deferred_tools,
+        code_mode_only,
+        compact,
+        description::has_node_builtins(),
+    );
     if let Some(spec) = last.read(|last| {
         last.as_ref()
             .filter(|last| {
@@ -170,8 +175,8 @@ pub fn exec_spec_yielding(spec: ToolDefinition, after: std::time::Duration) -> T
             1,
         )
         .replacen(
-            &format!("still running yields (default {default} ms)"),
-            &format!("still running yields (default {after} ms)"),
+            &format!("still running yields (default {default} ms"),
+            &format!("still running yields (default {after} ms"),
             1,
         );
     spec.with_description(description)
@@ -271,7 +276,7 @@ pub(crate) struct WaitArguments {
     pub(crate) yield_time_ms: Option<u64>,
     #[serde(default, deserialize_with = "optional_integer")]
     pub(crate) max_tokens: Option<usize>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_bool")]
     pub(crate) terminate: bool,
 }
 
@@ -313,9 +318,22 @@ pub(crate) fn token_budget(tokens: u64) -> usize {
 fn requested_yield<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<u64>, D::Error> {
-    integer_value(&<Value as serde::Deserialize>::deserialize(deserializer)?)
-        .map(Some)
-        .map_err(serde::de::Error::custom)
+    match <Value as serde::Deserialize>::deserialize(deserializer)? {
+        Value::Null => Ok(None),
+        value => integer_value(&value)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+    }
+}
+
+fn optional_bool<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    match <Value as serde::Deserialize>::deserialize(deserializer)? {
+        Value::Null => Ok(false),
+        Value::Bool(flag) => Ok(flag),
+        other => Err(serde::de::Error::custom(format!(
+            "expected a boolean, got {other}"
+        ))),
+    }
 }
 
 pub fn source_with_options<'a>(
@@ -416,7 +434,7 @@ pub fn wait_budgeted(input: &str, tokens: usize) -> std::borrow::Cow<'_, str> {
 pub fn wait_yielding(input: &str, after: std::time::Duration) -> std::borrow::Cow<'_, str> {
     match serde_json::from_str(input) {
         Ok(Value::Object(mut arguments))
-            if !arguments.contains_key("yield_time_ms")
+            if arguments.get("yield_time_ms").is_none_or(Value::is_null)
                 && arguments.get("terminate") != Some(&Value::Bool(true)) =>
         {
             arguments.insert("yield_time_ms".into(), yield_ms(after));

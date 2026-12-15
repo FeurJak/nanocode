@@ -1,19 +1,25 @@
-use std::sync::{Arc, Weak};
+use std::sync::{
+    Arc, Weak,
+    atomic::{AtomicBool, Ordering},
+};
 
 use nanocode_agent_core::{
     Agent, AgentEvents, AgentHandle, AgentSessionContext, Capabilities, ForkRequest, HarnessFamily,
-    Lineage, ModelSelection, NanocodeError, Origin, Result, SessionCheckpoint, SpawnOptions,
-    Thinking, TurnResult,
+    Lineage, ModelSelection, NanocodeError, Origin, ReasoningMode, Result, SessionCheckpoint,
+    SpawnOptions, Thinking, TurnResult,
     backend::{
         AgentFactory, BackendFuture, BackendPrompt, BackendPromptRoute, BackendRuntime,
         BackendTurn, BackendTurnKey, LifecycleBackend,
     },
-    events::{AgentEventKind, AgentEventPublisher},
+    events::{AgentEventKind, AgentEventPublisher, EventPayload},
     input::Prompt,
 };
+use nanocode_subagents::sim::{Mutation, mutated};
 use nanocode_sync::{Atom, AtomMap};
 use nanocode_tool_contracts::{Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput};
-use serde_json::{Value, json, value::RawValue};
+use serde_json::{Value, json};
+
+pub const MAX_REMOTE_DISPATCH_ATTEMPTS: u32 = 12;
 
 const REMOTE_MARKER: &str = "remote_child";
 
@@ -23,6 +29,7 @@ pub struct ChildSpec {
     pub host_context: Option<Arc<str>>,
     pub lineage: Lineage,
     pub model: ModelSelection,
+    pub reasoning_mode: ReasoningMode,
     pub restored: bool,
     pub session_id: Arc<str>,
     pub thinking: Thinking,
@@ -63,6 +70,10 @@ pub trait ChildHost: Send + Sync + 'static {
         id: Option<String>,
         prompt: Prompt,
     ) -> BackendFuture<Result<()>>;
+
+    fn reruns_resent_turns(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone)]
@@ -71,6 +82,7 @@ struct Child {
     host_context: Option<Arc<str>>,
     lineage: Lineage,
     model: ModelSelection,
+    reasoning_mode: ReasoningMode,
     thinking: Thinking,
     tools: Arc<Vec<Arc<dyn Tool>>>,
 }
@@ -95,6 +107,7 @@ impl RemoteChildren {
             restored: AtomMap::new(),
             spawn_factory: Atom::new(None),
         });
+        registry.set_remote_reruns(children.host.reruns_resent_turns());
         let remote = Arc::downgrade(&children);
         registry.set_pending_turn_resolver(Arc::new(move |session_id: &str| {
             let remote = remote.upgrade()?;
@@ -112,7 +125,7 @@ impl RemoteChildren {
     }
 
     pub(crate) fn factory(self: &Arc<Self>) -> Arc<dyn AgentFactory> {
-        Arc::new(ChildFactory(Arc::clone(self)))
+        Arc::new(ChildFactory(Arc::downgrade(self)))
     }
 
     pub(crate) fn set_spawn_factory(&self, factory: Arc<dyn AgentFactory>) {
@@ -132,10 +145,22 @@ impl RemoteChildren {
         self.children.contains_key(session_id)
     }
 
-    pub fn publish(&self, session_id: &str, kind: AgentEventKind, payload: Arc<RawValue>) -> bool {
+    #[must_use]
+    pub fn tools(&self, session_id: &str) -> Option<Vec<Arc<dyn Tool>>> {
         self.children
             .get(session_id)
-            .is_some_and(|child| child.events.publish_next(kind, payload).is_ok())
+            .map(|child| child.tools.as_ref().clone())
+    }
+
+    pub fn publish(
+        &self,
+        session_id: &str,
+        kind: AgentEventKind,
+        payload: impl Into<EventPayload>,
+    ) -> bool {
+        self.children
+            .get(session_id)
+            .is_some_and(|child| child.events.publish_next(kind, payload.into()).is_ok())
     }
 
     pub async fn call_tool(&self, session_id: &str, call: ChildToolCall<'_>) -> Result<ToolOutput> {
@@ -155,14 +180,48 @@ impl RemoteChildren {
             })?;
         let model = child.model.as_str().to_owned();
         let host_context = call.host_context.or(child.host_context.as_deref());
+        let registry = self.registry.upgrade();
+        if let Some(registry) = &registry {
+            registry
+                .facts_remote_call(
+                    session_id,
+                    call.call_id,
+                    call.name,
+                    call.input.function_raw().ok(),
+                    None,
+                    call.instruction_revision,
+                )
+                .await
+                .map_err(|error| NanocodeError::Backend {
+                    backend: "remote child",
+                    source: Arc::new(error),
+                })?;
+        }
         let context = ToolContext::new(&model, session_id, call.call_id, &[], call.output_budget)
+            .with_root_session_id(Some(child.lineage.root_session_id.as_str()))
             .with_turn_id(call.turn_id)
             .with_instruction_revision(call.instruction_revision)
             .with_host_context(host_context);
-        Ok(match tool.execute(call.input, context).await {
+        let output = match tool.execute(call.input, context).await {
             Ok(output) => output,
             Err(error) => ToolOutput::error(error.to_string()),
-        })
+        };
+        if let Some(registry) = &registry
+            && let nanocode_tool_contracts::ToolOutputBody::Text(text) = &output.output
+            && let Err(error) = registry
+                .facts_remote_call(
+                    session_id,
+                    call.call_id,
+                    call.name,
+                    None,
+                    Some(text.clone()),
+                    call.instruction_revision,
+                )
+                .await
+        {
+            nanocode_trace::warn!(%error, session_id, call_id = call.call_id, "could not record a remote child's delegation result");
+        }
+        Ok(output)
     }
 
     fn parent_lineage(&self, parent: &AgentHandle) -> Lineage {
@@ -176,9 +235,10 @@ impl RemoteChildren {
         let mut handle = AgentHandle::new(
             Arc::clone(&session_id),
             spec.model.clone(),
-            Arc::new(ChildFactory(Arc::clone(&self))) as Arc<dyn AgentFactory>,
+            Arc::new(ChildFactory(Arc::downgrade(&self))) as Arc<dyn AgentFactory>,
         )
-        .with_root_session_id(spec.lineage.root_session_id.as_str());
+        .with_root_session_id(spec.lineage.root_session_id.as_str())
+        .with_origin(spec.lineage.origin);
         if let Some(factory) = Option::clone(&self.spawn_factory.get()) {
             handle = handle.with_spawn_factory(factory);
         }
@@ -201,6 +261,7 @@ impl RemoteChildren {
             host_context: spec.host_context.clone(),
             lineage: spec.lineage.clone(),
             model: spec.model.clone(),
+            reasoning_mode: spec.reasoning_mode,
             thinking: spec.thinking,
             tools: Arc::new(tools),
         };
@@ -208,11 +269,13 @@ impl RemoteChildren {
         if spec.restored {
             self.restored.insert(Arc::clone(&session_id), ());
         }
+        let restored = spec.restored;
         if let Err(error) = self.host.open(spec).await {
             self.children.remove_if(&session_id, |_| true);
             self.restored.remove_if(&session_id, |()| true);
             return Err(error);
         }
+        let conversation = restored && self.host_holds_turns(&session_id).await;
 
         let backend = RemoteBackend {
             child,
@@ -220,8 +283,19 @@ impl RemoteChildren {
             requests: Arc::new(AtomMap::new()),
             session_id,
             stopped: Atom::new(false),
+            conversation: Arc::new(AtomicBool::new(conversation)),
         };
         Ok((runtime.bind(backend), events))
+    }
+
+    async fn host_holds_turns(&self, session_id: &Arc<str>) -> bool {
+        match self.host.pending(Arc::clone(session_id)).await {
+            Ok(pending) => pending.is_some(),
+            Err(error) => {
+                nanocode_trace::warn!(%error, session_id = &**session_id, "could not ask a restored remote child for its turns; assuming it has a conversation");
+                true
+            }
+        }
     }
 
     pub(crate) async fn spawn(
@@ -263,6 +337,7 @@ impl RemoteChildren {
         let thinking = options.selected_thinking().ok_or_else(|| {
             NanocodeError::InvalidRequest("a remote child requires a resolved effort".into())
         })?;
+        let reasoning_mode = options.selected_reasoning_mode().unwrap_or_default();
         let session_id: Arc<str> = options
             .session_id
             .clone()
@@ -278,6 +353,7 @@ impl RemoteChildren {
             host_context,
             lineage,
             model,
+            reasoning_mode,
             restored,
             session_id,
             thinking,
@@ -295,6 +371,7 @@ impl RemoteChildren {
             host_context,
             lineage: checkpoint.lineage().clone(),
             model: checkpoint.model(),
+            reasoning_mode: checkpoint.reasoning_mode(),
             restored: true,
             session_id: checkpoint.session_id().into(),
             thinking: checkpoint.thinking(),
@@ -315,7 +392,13 @@ impl nanocode_tool_contracts::ToolCollection for SharedTools {
     }
 }
 
-struct ChildFactory(Arc<RemoteChildren>);
+struct ChildFactory(Weak<RemoteChildren>);
+
+impl ChildFactory {
+    fn children(&self) -> Result<Arc<RemoteChildren>> {
+        self.0.upgrade().ok_or(NanocodeError::TurnStopped)
+    }
+}
 
 impl AgentFactory for ChildFactory {
     fn spawn(
@@ -324,7 +407,8 @@ impl AgentFactory for ChildFactory {
         options: SpawnOptions,
         host_context: Option<Arc<str>>,
     ) -> BackendFuture<Result<(Agent, AgentEvents)>> {
-        Box::pin(Arc::clone(&self.0).spawn(parent, options, host_context))
+        let children = self.children();
+        Box::pin(async move { children?.spawn(parent, options, host_context).await })
     }
 
     fn respawn(
@@ -333,23 +417,34 @@ impl AgentFactory for ChildFactory {
         options: SpawnOptions,
         host_context: Option<Arc<str>>,
     ) -> Option<BackendFuture<Result<(Agent, AgentEvents)>>> {
-        Some(Box::pin(Arc::clone(&self.0).respawn(
-            parent,
-            options,
-            host_context,
-        )))
+        let children = self.children();
+        Some(Box::pin(async move {
+            children?.respawn(parent, options, host_context).await
+        }))
     }
 
     fn settings(&self, parent: AgentHandle) -> BackendFuture<Result<(ModelSelection, Thinking)>> {
         let settings = self
-            .0
-            .children
-            .get(parent.session_id())
+            .children()
+            .ok()
+            .and_then(|children| children.children.get(parent.session_id()))
             .map(|child| (child.model, child.thinking))
             .ok_or_else(|| {
                 NanocodeError::InvalidRequest(format!("no remote child {}", parent.session_id()))
             });
         Box::pin(async move { settings })
+    }
+
+    fn reasoning_mode(&self, parent: AgentHandle) -> BackendFuture<Result<ReasoningMode>> {
+        let mode = self
+            .children()
+            .ok()
+            .and_then(|children| children.children.get(parent.session_id()))
+            .map(|child| child.reasoning_mode)
+            .ok_or_else(|| {
+                NanocodeError::InvalidRequest(format!("no remote child {}", parent.session_id()))
+            });
+        Box::pin(async move { mode })
     }
 
     fn restore(
@@ -358,7 +453,8 @@ impl AgentFactory for ChildFactory {
         checkpoint: SessionCheckpoint,
         host_context: Option<Arc<str>>,
     ) -> BackendFuture<Result<(Agent, AgentEvents)>> {
-        Box::pin(Arc::clone(&self.0).restore(checkpoint, host_context))
+        let children = self.children();
+        Box::pin(async move { children?.restore(checkpoint, host_context).await })
     }
 }
 
@@ -372,6 +468,7 @@ struct RemoteBackend {
     requests: Arc<AtomMap<u64, String>>,
     session_id: Arc<str>,
     stopped: Atom<bool>,
+    conversation: Arc<AtomicBool>,
 }
 
 fn unsupported<T: 'static>(capability: &'static str) -> BackendFuture<Result<T>> {
@@ -390,7 +487,16 @@ impl RemoteBackend {
         let input = prompt.prompt;
         let requests = Arc::clone(&self.requests);
         let session_id = Arc::clone(&self.session_id);
+        let conversation = Arc::clone(&self.conversation);
         Box::pin(async move {
+            if children.host.reruns_resent_turns()
+                && let Some(registry) = children.registry.upgrade()
+                && let Err(error) = registry
+                    .facts_remote_dispatching(&session_id, &request_id)
+                    .await
+            {
+                nanocode_trace::warn!(%error, session_id = &*session_id, request_id, "could not record that a remote child may take its turn");
+            }
             let mut attempt = 0_u32;
             let turn: ChildTurn = loop {
                 match children
@@ -400,7 +506,8 @@ impl RemoteBackend {
                 {
                     Ok(turn) => break turn,
                     Err(error @ NanocodeError::Backend { .. })
-                        if children.contains(&session_id) =>
+                        if children.contains(&session_id)
+                            && attempt < MAX_REMOTE_DISPATCH_ATTEMPTS =>
                     {
                         attempt = attempt.saturating_add(1);
                         let delay = nanocode_subagents::completion_retry_delay(attempt);
@@ -409,10 +516,18 @@ impl RemoteBackend {
                     }
                     Err(error) => {
                         requests.remove_if(&key, |_| true);
-                        break Box::pin(async move { Err(error) });
+                        return Err(error);
                     }
                 }
             };
+            conversation.store(true, Ordering::Release);
+            if let Some(registry) = children.registry.upgrade()
+                && let Err(error) = registry
+                    .facts_remote_dispatched(&session_id, &request_id)
+                    .await
+            {
+                nanocode_trace::warn!(%error, session_id = &*session_id, request_id, "could not record that a remote child took its turn");
+            }
             Ok(BackendTurn {
                 request_id: Some(request_id),
                 result: Box::pin(async move {
@@ -433,9 +548,22 @@ impl RemoteBackend {
         let Some(request_id) = self.requests.get(&key.0) else {
             return Box::pin(async { Err(NanocodeError::TurnNotSteerable) });
         };
-        self.children
-            .host
-            .steer(Arc::clone(&self.session_id), request_id, id, prompt)
+        let children = Arc::clone(&self.children);
+        let session_id = Arc::clone(&self.session_id);
+        Box::pin(async move {
+            let steer = id.clone();
+            children
+                .host
+                .steer(Arc::clone(&session_id), request_id, id, prompt)
+                .await?;
+            if let Some(steer) = steer
+                && let Some(registry) = children.registry.upgrade()
+                && let Err(error) = registry.facts_remote_dispatched(&session_id, &steer).await
+            {
+                nanocode_trace::warn!(%error, session_id = &*session_id, steer, "could not record that a remote child took a steer");
+            }
+            Ok(())
+        })
     }
 }
 
@@ -465,8 +593,15 @@ impl LifecycleBackend for RemoteBackend {
     }
 
     fn route(&self, prompt: BackendPrompt) -> BackendFuture<Result<BackendPromptRoute>> {
+        let begun = prompt.begun.clone();
         let turn = self.start(prompt);
-        Box::pin(async move { turn.await.map(BackendPromptRoute::Started) })
+        Box::pin(async move {
+            let turn = turn.await?;
+            if let Some(begun) = begun {
+                begun().await?;
+            }
+            Ok(BackendPromptRoute::Started(turn))
+        })
     }
 
     fn steer(&self, key: BackendTurnKey, prompt: Prompt) -> BackendFuture<Result<()>> {
@@ -486,9 +621,34 @@ impl LifecycleBackend for RemoteBackend {
         let Some(request_id) = self.requests.get(&key.0) else {
             return Box::pin(async { Err(NanocodeError::TurnNotCancellable) });
         };
-        self.children
-            .host
-            .cancel(Arc::clone(&self.session_id), Some(request_id))
+        let children = Arc::clone(&self.children);
+        let requests = Arc::clone(&self.requests);
+        let session_id = Arc::clone(&self.session_id);
+        Box::pin(async move {
+            let mut attempt = 0_u32;
+            loop {
+                match children
+                    .host
+                    .cancel(Arc::clone(&session_id), Some(request_id.clone()))
+                    .await
+                {
+                    Err(NanocodeError::Backend { .. }) if requests.get(&key.0).is_none() => {
+                        return Ok(());
+                    }
+                    Err(error @ NanocodeError::Backend { .. })
+                        if children.contains(&session_id)
+                            && attempt < MAX_REMOTE_DISPATCH_ATTEMPTS
+                            && !mutated(Mutation::CancelUnretried) =>
+                    {
+                        attempt = attempt.saturating_add(1);
+                        let delay = nanocode_subagents::completion_retry_delay(attempt);
+                        nanocode_trace::warn!(%error, session_id = &*session_id, request_id, ?delay, "remote child did not take the cancel; retrying");
+                        nanocode_platform::sleep(delay).await;
+                    }
+                    result => return result,
+                }
+            }
+        })
     }
 
     fn cancel_active(&self) -> BackendFuture<Result<()>> {
@@ -532,9 +692,11 @@ impl LifecycleBackend for RemoteBackend {
             self.child.lineage.clone(),
             self.session_id.to_string(),
             None,
-            true,
+            self.conversation.load(Ordering::Acquire)
+                || mutated(Mutation::RemoteConversationClaimed),
             json!({ REMOTE_MARKER: true }),
-        );
+        )
+        .with_reasoning_mode(self.child.reasoning_mode);
         Box::pin(async move { Ok(checkpoint) })
     }
 

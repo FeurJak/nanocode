@@ -23,6 +23,9 @@ pub trait Host: Send + Sync + 'static {
     fn sleep(&self, duration: Duration) -> HostFuture;
     fn fill_random(&self, bytes: &mut [u8]) -> std::io::Result<()>;
     fn spawn(&self, future: HostFuture);
+    fn build(&self) -> Option<String> {
+        executable_build()
+    }
     fn uuid_stamps(&self) -> Option<&std::sync::atomic::AtomicU64> {
         None
     }
@@ -31,6 +34,9 @@ pub trait Host: Send + Sync + 'static {
     /// host keeps nothing per thread.
     fn lend(&self) -> Option<Lent> {
         None
+    }
+    fn drives_blocking(&self) -> bool {
+        false
     }
 }
 
@@ -71,6 +77,20 @@ pub fn now() -> Instant {
 
 pub fn system_time() -> SystemTime {
     host().map_or_else(SystemTime::now, |host| host.system_time())
+}
+
+pub fn build() -> Option<String> {
+    host().map_or_else(executable_build, Host::build)
+}
+
+pub fn executable_build() -> Option<String> {
+    let executable = std::fs::metadata(std::env::current_exe().ok()?).ok()?;
+    let modified = executable
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some(format!("{}-{}", executable.len(), modified.as_nanos()))
 }
 
 enum Delay {
@@ -303,9 +323,18 @@ pub fn spawn_joined<T: Send + 'static>(
 }
 
 #[track_caller]
+pub fn block_on<F: Future>(future: F) -> F::Output {
+    nanocode_executor::block_on_io(future)
+}
+
 pub fn spawn_blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> nanocode_executor::JoinHandle<T> {
     let work: Box<dyn FnOnce() -> T + Send + 'static> = Box::new(work);
-    nanocode_executor::spawn_blocking(work)
+    match host().filter(|host| host.drives_blocking()) {
+        Some(host) => nanocode_executor::spawn_with(async move { work() }.pinned(), |driven| {
+            host.spawn(driven);
+        }),
+        None => nanocode_executor::spawn_blocking(work),
+    }
 }

@@ -192,12 +192,6 @@ const MIMO_STANDARD: TokenRates = TokenRates {
     cache_write_input: 435,
     output: 870,
 };
-const UNPRICED: TokenRates = TokenRates {
-    input: 0,
-    cached_input: 0,
-    cache_write_input: 0,
-    output: 0,
-};
 const LONG_CONTEXT_THRESHOLD: u64 = 272_000;
 
 #[derive(Clone, Copy)]
@@ -209,15 +203,15 @@ struct TokenRates {
 }
 
 impl TokenRates {
-    const fn for_model(model: Model, service_tier: ServiceTier, input_tokens: u64) -> Self {
+    const fn for_model(model: Model, service_tier: ServiceTier, input_tokens: u64) -> Option<Self> {
         use ServiceTier::{Fast, Priority, Standard, Ultrafast};
 
         let long = input_tokens > LONG_CONTEXT_THRESHOLD;
-        match (model, service_tier, long) {
+        Some(match (model, service_tier, long) {
             (Model::Glm53, _, _) => GLM53_STANDARD,
             (Model::Kimi, _, _) => KIMI_STANDARD,
             (Model::Mimo, _, _) => MIMO_STANDARD,
-            (Model::Custom(_) | Model::DaybreakBlue, _, _) => UNPRICED,
+            (Model::Custom(_) | Model::DaybreakBlue, _, _) => return None,
             (Model::Sol62 | Model::Sol, Standard, false) => SOL_STANDARD,
             (Model::Sol62 | Model::Sol, Priority | Fast, false) => SOL_PRIORITY,
             (Model::Sol62, Ultrafast, false) => SOL62_ULTRAFAST,
@@ -234,6 +228,10 @@ impl TokenRates {
             (Model::Luna, Priority | Fast | Ultrafast, false) => LUNA_PRIORITY,
             (Model::Luna, Standard, true) => LUNA_LONG_CONTEXT_STANDARD,
             (Model::Luna, Priority | Fast | Ultrafast, true) => LUNA_LONG_CONTEXT_PRIORITY,
+            (Model::Astra63, Standard, false) => ASTRA62_STANDARD,
+            (Model::Astra63, Priority | Fast | Ultrafast, false) => ASTRA62_PRIORITY,
+            (Model::Astra63, Standard, true) => ASTRA62_LONG_CONTEXT_STANDARD,
+            (Model::Astra63, Priority | Fast | Ultrafast, true) => ASTRA62_LONG_CONTEXT_PRIORITY,
             (Model::Astra62, Standard, false) => ASTRA62_STANDARD,
             (Model::Astra62, Priority | Fast, false) => ASTRA62_PRIORITY,
             (Model::Astra62, Ultrafast, false) => ASTRA62_ULTRAFAST,
@@ -246,7 +244,7 @@ impl TokenRates {
             (Model::Astra, Standard, true) => ASTRA_LONG_CONTEXT_STANDARD,
             (Model::Astra, Priority | Fast, true) => ASTRA_LONG_CONTEXT_PRIORITY,
             (Model::Astra, Ultrafast, true) => ASTRA_LONG_CONTEXT_ULTRAFAST,
-        }
+        })
     }
 }
 
@@ -283,7 +281,7 @@ impl ServiceTier {
     pub const fn effective_for_model(self, model: Model) -> Self {
         match (model, self) {
             (Model::Glm53 | Model::Kimi | Model::Mimo, _) => Self::Standard,
-            (Model::Terra | Model::Luna, Self::Ultrafast) => Self::Fast,
+            (Model::Terra | Model::Luna | Model::Astra63, Self::Ultrafast) => Self::Fast,
             _ => self,
         }
     }
@@ -427,9 +425,21 @@ pub fn estimate_for_model(
     model: Model,
     service_tier: ServiceTier,
 ) -> EstimatedUsdCost {
+    try_estimate_for_model(usage, model, service_tier)
+        .unwrap_or_else(|| zero_cost(service_tier.effective_for_model(model)))
+}
+
+#[must_use]
+pub fn try_estimate_for_model(
+    usage: &Usage,
+    model: Model,
+    service_tier: ServiceTier,
+) -> Option<EstimatedUsdCost> {
+    let service_tier = service_tier.effective_for_model(model);
     if let Some(reported) = usage.provider_cost() {
-        return reported.as_cost(service_tier.effective_for_model(model));
+        return Some(reported.as_cost(service_tier));
     }
+    let rates = TokenRates::for_model(model, service_tier, usage.input_tokens)?;
     let cached_input_tokens = usage
         .input_tokens_details
         .as_ref()
@@ -438,14 +448,14 @@ pub fn estimate_for_model(
         .input_tokens_details
         .as_ref()
         .map_or(0, |details| details.cache_write_tokens);
-    estimate_tokens(
+    Some(estimate_with_rates(
         usage.input_tokens,
         cached_input_tokens,
         cache_write_input_tokens,
         usage.output_tokens,
-        model,
+        rates,
         service_tier,
-    )
+    ))
 }
 
 #[must_use]
@@ -458,7 +468,32 @@ pub const fn estimate_tokens(
     service_tier: ServiceTier,
 ) -> EstimatedUsdCost {
     let service_tier = service_tier.effective_for_model(model);
-    let rates = TokenRates::for_model(model, service_tier, input_tokens);
+    let Some(rates) = TokenRates::for_model(model, service_tier, input_tokens) else {
+        return zero_cost(service_tier);
+    };
+    estimate_with_rates(
+        input_tokens,
+        cached_input_tokens,
+        cache_write_input_tokens,
+        output_tokens,
+        rates,
+        service_tier,
+    )
+}
+
+const fn zero_cost(service_tier: ServiceTier) -> EstimatedUsdCost {
+    let zero = UsdAmount::from_nano_usd(0);
+    EstimatedUsdCost::new(zero, zero, zero, zero, service_tier)
+}
+
+const fn estimate_with_rates(
+    input_tokens: u64,
+    cached_input_tokens: u64,
+    cache_write_input_tokens: u64,
+    output_tokens: u64,
+    rates: TokenRates,
+    service_tier: ServiceTier,
+) -> EstimatedUsdCost {
     let cached_input_tokens = if cached_input_tokens < input_tokens {
         cached_input_tokens
     } else {
@@ -478,4 +513,29 @@ pub const fn estimate_tokens(
         UsdAmount::saturating_mul(cache_write_input_tokens, rates.cache_write_input);
     let output = UsdAmount::saturating_mul(output_tokens, rates.output);
     EstimatedUsdCost::new(input, cached_input, cache_write_input, output, service_tier)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn astra63_ultrafast_maps_to_fast_and_priority_request_value() {
+        assert_eq!(
+            ServiceTier::Ultrafast.effective_for_model(Model::Astra63),
+            ServiceTier::Fast
+        );
+        assert_eq!(
+            ServiceTier::Ultrafast.request_value(Model::Astra63),
+            Some("priority")
+        );
+        assert_eq!(
+            ServiceTier::Ultrafast.effective_for_model(Model::Astra62),
+            ServiceTier::Ultrafast
+        );
+        assert_eq!(
+            ServiceTier::Ultrafast.request_value(Model::Astra62),
+            Some("ultrafast")
+        );
+    }
 }

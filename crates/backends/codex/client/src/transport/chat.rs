@@ -28,9 +28,11 @@ use super::{
 mod repair;
 
 pub const OPENROUTER_API_BASE_URL: &str = "https://openrouter.ai/api/v1";
+pub const OPENCODE_GO_API_BASE_URL: &str = "https://opencode.ai/inference/go/openai/v1";
 const WORKERS_AI_API_BASE_URL: &str = "https://api.cloudflare.com/client/v4/accounts";
 const WORKERS_AI_MODEL_PREFIX: &str = "@cf/";
 const SESSION_AFFINITY: &str = "x-session-affinity";
+pub const OPENCODE_SESSION: &str = "x-opencode-session";
 
 pub const DEFAULT_STALL_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -59,6 +61,7 @@ pub struct ChatGateway {
 enum Provider {
     OpenRouter,
     WorkersAi,
+    OpenCodeGo,
 }
 
 impl ChatGateway {
@@ -67,6 +70,16 @@ impl ChatGateway {
         Self {
             provider: Provider::OpenRouter,
             api_base_url: Arc::from(OPENROUTER_API_BASE_URL),
+            wire_model: None,
+            stall_timeout: DEFAULT_STALL_TIMEOUT,
+        }
+    }
+
+    #[must_use]
+    pub fn opencode_go() -> Self {
+        Self {
+            provider: Provider::OpenCodeGo,
+            api_base_url: Arc::from(OPENCODE_GO_API_BASE_URL),
             wire_model: None,
             stall_timeout: DEFAULT_STALL_TIMEOUT,
         }
@@ -106,6 +119,7 @@ impl ChatGateway {
             .as_deref()
             .is_none_or(|model| match self.provider {
                 Provider::OpenRouter => Self::is_valid_wire_model(model),
+                Provider::OpenCodeGo => Self::is_valid_model_name(model),
                 Provider::WorkersAi => model
                     .strip_prefix(WORKERS_AI_MODEL_PREFIX)
                     .is_some_and(Self::is_valid_wire_model),
@@ -116,7 +130,17 @@ impl ChatGateway {
         match self.provider {
             Provider::OpenRouter => "the gateway model ID must be an OpenRouter vendor/model slug",
             Provider::WorkersAi => "the gateway model ID must be a Workers AI @cf/vendor/model ID",
+            Provider::OpenCodeGo => "the gateway model ID must be an OpenCode Go model ID",
         }
+    }
+
+    fn is_valid_model_name(model: &str) -> bool {
+        !model.is_empty()
+            && model.len() <= 128
+            && !model.starts_with(['.', '-'])
+            && model
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
     }
 
     #[must_use]
@@ -169,6 +193,7 @@ impl ChatGateway {
         match self.provider {
             Provider::OpenRouter => "openrouter",
             Provider::WorkersAi => "workers-ai",
+            Provider::OpenCodeGo => "opencode-go",
         }
     }
 
@@ -183,6 +208,7 @@ impl ChatGateway {
         matches!(
             model,
             Model::Glm53
+                | Model::Astra63
                 | Model::Astra62
                 | Model::Astra
                 | Model::Kimi
@@ -196,15 +222,22 @@ impl ChatGateway {
         match self.provider {
             Provider::OpenRouter => Self::serves(model),
             Provider::WorkersAi => matches!(model, Model::Glm53 | Model::Custom(_)),
+            Provider::OpenCodeGo => matches!(
+                model,
+                Model::Glm53 | Model::Kimi | Model::Mimo | Model::Custom(_)
+            ),
         }
     }
 
     const fn served_models(&self) -> &'static str {
         match self.provider {
             Provider::OpenRouter => {
-                "this gateway serves GLM-5.3, GPT-6.2 Astra, GPT-6 Astra, Kimi K3 and MiMo only"
+                "this gateway serves GLM-5.3, GPT-6.3 Astra, GPT-6.2 Astra, GPT-6 Astra, Kimi K3 and MiMo only"
             }
             Provider::WorkersAi => "Workers AI serves GLM-5.3 only",
+            Provider::OpenCodeGo => {
+                "OpenCode Go's Chat Completions route serves GLM-5.3, Kimi K3, MiMo and the open models it lists"
+            }
         }
     }
 
@@ -213,29 +246,34 @@ impl ChatGateway {
             return model;
         }
         match (self.provider, model) {
+            (_, Model::Custom(model)) => model.as_str(),
+            (Provider::OpenCodeGo, Model::Kimi) => "kimi-k3",
+            (Provider::OpenCodeGo, Model::Mimo) => "mimo-v2.6-pro",
+            (Provider::OpenCodeGo, _) => "glm-5.3",
             (Provider::OpenRouter, Model::Kimi) => "moonshotai/kimi-k3",
             (Provider::OpenRouter, Model::Mimo) => "xiaomi/mimo-v2.6-pro",
+            (Provider::OpenRouter, Model::Astra63) => "openai/gpt-6.3-astra",
             (Provider::OpenRouter, Model::Astra62) => "openai/gpt-6.2-astra",
             (Provider::OpenRouter, Model::Astra) => "openai/gpt-6-astra",
-            (_, Model::Custom(model)) => model.as_str(),
             (Provider::OpenRouter, _) => "z-ai/glm-5.3",
             (Provider::WorkersAi, _) => "@cf/zai-org/glm-5.3",
         }
     }
 
-    fn affinity(&self, request: &str) -> Option<GatewayHeader> {
-        if self.provider != Provider::WorkersAi {
-            return None;
-        }
-        let body: Value = serde_json::from_str(request).ok()?;
+    fn affinity(&self, body: &Value) -> Option<GatewayHeader> {
+        let name = match self.provider {
+            Provider::WorkersAi => SESSION_AFFINITY,
+            Provider::OpenCodeGo => OPENCODE_SESSION,
+            Provider::OpenRouter => return None,
+        };
         let key = body.get("prompt_cache_key").and_then(Value::as_str)?;
         (!key.is_empty() && nanocode_http::types::HeaderValue::from_str(key).is_ok())
-            .then(|| GatewayHeader::plain(SESSION_AFFINITY, key))
+            .then(|| GatewayHeader::plain(name, key))
     }
 
-    fn prepare(&self, request: &str) -> Result<(String, ChatStream, bool), ResponsesError> {
+    fn prepare(&self, request: &str) -> Result<Prepared, ResponsesError> {
         let body: Value = serde_json::from_str(request).map_err(ResponsesError::EncodeRequest)?;
-
+        let affinity = self.affinity(&body);
         let model = body
             .get("model")
             .and_then(Value::as_str)
@@ -243,6 +281,7 @@ impl ChatGateway {
             .filter(|model| self.serves_model(*model))
             .ok_or_else(|| reject("unsupported_model", self.served_models()))?;
         let translation = translate(&body, model)?;
+        drop(body);
         let mut chat = translation.chat;
         chat.insert(
             "model".to_owned(),
@@ -256,7 +295,12 @@ impl ChatGateway {
         }
         let mut stream = ChatStream::new(model, translation.registry, translation.tool_choice);
         stream.stall_timeout = self.stall_timeout;
-        Ok((Value::Object(chat).to_string(), stream, translation.compact))
+        Ok(Prepared {
+            body: Value::Object(chat).to_string(),
+            stream,
+            compact: translation.compact,
+            affinity,
+        })
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -267,8 +311,12 @@ impl ChatGateway {
         auth: &OpenAiAuthSnapshot,
         request: &str,
     ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
-        let affinity = self.affinity(request);
-        let (body, mut stream, compact) = self.prepare(request)?;
+        let Prepared {
+            body,
+            mut stream,
+            compact,
+            affinity,
+        } = self.prepare(request)?;
         let endpoint = format!("{}/chat/completions", api_base_url.trim_end_matches('/'));
         let mut pending = client.post(endpoint);
         if let Some(affinity) = &affinity {
@@ -290,7 +338,20 @@ impl ChatGateway {
             .map_err(map_http_error)?;
         let status = response.status();
         if !status.is_success() {
-            return Err(provider_rejected(status.as_u16(), response.headers()));
+            let headers = response.headers().clone();
+            let said = match status.is_client_error() {
+                true => stall(self.stall_timeout, response.json::<Value>())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .and_then(|body| body["error"]["message"].as_str().map(str::to_owned)),
+                false => None,
+            };
+            return Err(provider_rejected(
+                status.as_u16(),
+                &headers,
+                said.as_deref(),
+            ));
         }
         if compact {
             let completion: Value = stall(self.stall_timeout, response.json())
@@ -313,8 +374,12 @@ impl ChatGateway {
         thread_id: &str,
         request: &str,
     ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
-        let affinity = self.affinity(request);
-        let (body, mut stream, compact) = self.prepare(request)?;
+        let Prepared {
+            body,
+            mut stream,
+            compact,
+            affinity,
+        } = self.prepare(request)?;
         let endpoint = format!("{}/chat/completions", api_base_url.trim_end_matches('/'));
         let response = stall(
             self.stall_timeout,
@@ -353,9 +418,16 @@ impl ChatGateway {
         Ok((ResponsesHttpStream::chat(stream), chat_metadata()))
     }
 
+    pub(crate) const fn supports_prompt_cache_retention(&self) -> bool {
+        matches!(self.provider, Provider::OpenRouter)
+    }
+
     fn apply_provider_fields(&self, chat: &mut Map<String, Value>, model: Model) {
         match self.provider {
-            Provider::WorkersAi => {}
+            Provider::WorkersAi | Provider::OpenCodeGo => {
+                chat.remove("prompt_cache_key");
+                chat.remove("prompt_cache_retention");
+            }
             Provider::OpenRouter => {
                 if matches!(model, Model::Kimi | Model::Mimo)
                     && let Some(tokens) = chat.remove("max_completion_tokens")
@@ -386,7 +458,9 @@ impl ChatGateway {
 
                 chat.insert("provider".to_owned(), json!({ "require_parameters": true }));
 
-                if chat.get("parallel_tool_calls") == Some(&Value::Bool(false)) {
+                let sequential = chat.get("parallel_tool_calls") == Some(&Value::Bool(false))
+                    && chat.contains_key("tools");
+                if !sequential {
                     chat.remove("parallel_tool_calls");
                 }
             }
@@ -394,19 +468,48 @@ impl ChatGateway {
     }
 }
 
+struct Prepared {
+    body: String,
+    stream: ChatStream,
+    compact: bool,
+    affinity: Option<GatewayHeader>,
+}
+
 fn prepare_compaction(chat: &mut Map<String, Value>) {
+    if crate::sim::mutated(crate::sim::Mutation::ChatCompactionRewritesSystem) {
+        if let Some(Value::Array(messages)) = chat.get_mut("messages") {
+            messages.insert(
+                0,
+                json!({ "role": "system", "content": SUMMARY_INSTRUCTIONS }),
+            );
+            messages.push(
+                json!({ "role": "user", "content": "Produce the continuation summary now." }),
+            );
+        }
+        chat.insert("stream".to_owned(), Value::Bool(false));
+        chat.insert("max_completion_tokens".to_owned(), json!(16_384));
+        for field in ["tools", "tool_choice", "parallel_tool_calls"] {
+            chat.remove(field);
+        }
+        return;
+    }
     if let Some(Value::Array(messages)) = chat.get_mut("messages") {
-        messages.insert(
-            0,
-            json!({ "role": "system", "content": SUMMARY_INSTRUCTIONS }),
-        );
-        messages
-            .push(json!({ "role": "user", "content": "Produce the continuation summary now." }));
+        messages.push(json!({
+            "role": "user",
+            "content": format!("{SUMMARY_INSTRUCTIONS}
+
+Produce the continuation summary now."),
+        }));
     }
     chat.insert("stream".to_owned(), Value::Bool(false));
     chat.insert("max_completion_tokens".to_owned(), json!(16_384));
-    for field in ["tools", "tool_choice", "parallel_tool_calls"] {
-        chat.remove(field);
+    chat.remove("response_format");
+    if chat
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| !tools.is_empty())
+    {
+        chat.insert("tool_choice".to_owned(), json!("none"));
     }
 }
 
@@ -438,14 +541,21 @@ async fn stall<T>(
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn provider_rejected(status: u16, headers: &nanocode_http::types::HeaderMap) -> ResponsesError {
+fn provider_rejected(
+    status: u16,
+    headers: &nanocode_http::types::HeaderMap,
+    said: Option<&str>,
+) -> ResponsesError {
     let (code, message) = if (300..400).contains(&status) {
         (
             "provider_redirect",
             "the gateway answered with a redirect, which is refused",
         )
     } else {
-        ("provider_rejected", "the gateway rejected the request")
+        (
+            "provider_rejected",
+            said.unwrap_or("the gateway rejected the request"),
+        )
     };
     ResponsesError::HttpRejected {
         status,
@@ -632,7 +742,10 @@ impl Registry {
         if kind == ToolKind::Function && tool.get("strict") == Some(&Value::Bool(true)) {
             function.insert("strict".to_owned(), Value::Bool(true));
         }
-        function.insert("parameters".to_owned(), parameters);
+        function.insert(
+            "parameters".to_owned(),
+            crate::client::responses::canonicalize_json_value(parameters),
+        );
         let definition = json!({ "type": "function", "function": function });
         let entry = &mut self.entries[index];
         if entry.declared {
@@ -772,6 +885,11 @@ fn effort(model: Model, value: Option<&Value>) -> Result<Option<String>, Respons
     Ok(Some(value.to_owned()))
 }
 
+#[doc(hidden)]
+pub fn translate_for_sim(body: &Value, model: Model) -> Result<Value, ResponsesError> {
+    translate(body, model).map(|translation| Value::Object(translation.chat))
+}
+
 #[allow(clippy::too_many_lines)]
 fn translate(body: &Value, model: Model) -> Result<Translation, ResponsesError> {
     let body = body
@@ -883,7 +1001,7 @@ fn translate(body: &Value, model: Model) -> Result<Translation, ResponsesError> 
                 }
                 let content = item.get("content").unwrap_or(&Value::Null);
                 let content = if vision && role == "user" {
-                    vision_content(content)?
+                    vision_content(content, false, model)?
                 } else {
                     Value::String(text_content(content, false, model)?)
                 };
@@ -936,8 +1054,41 @@ fn translate(body: &Value, model: Model) -> Result<Translation, ResponsesError> 
                         fields.insert("reasoning_details".to_owned(), details);
                     }
                     match messages.last_mut() {
-                        Some(previous) if previous["role"] == "assistant" => {
+                        Some(previous)
+                            if previous["role"] == "assistant"
+                                && previous["content"].is_null()
+                                && previous.get("tool_calls").is_none() =>
+                        {
                             if let Some(previous) = previous.as_object_mut() {
+                                if let Some(Value::String(next)) =
+                                    fields.remove("reasoning_content")
+                                {
+                                    match previous.get_mut("reasoning_content") {
+                                        Some(Value::String(existing)) => {
+                                            existing.push('\n');
+                                            existing.push_str(&next);
+                                        }
+                                        _ => {
+                                            previous.insert(
+                                                "reasoning_content".to_owned(),
+                                                Value::String(next),
+                                            );
+                                        }
+                                    }
+                                }
+                                if let Some(next_details) = fields.remove("reasoning_details") {
+                                    match (previous.get_mut("reasoning_details"), next_details) {
+                                        (Some(Value::Array(existing)), Value::Array(mut next)) => {
+                                            existing.append(&mut next);
+                                        }
+                                        (_, next_details) => {
+                                            previous.insert(
+                                                "reasoning_details".to_owned(),
+                                                next_details,
+                                            );
+                                        }
+                                    }
+                                }
                                 previous.extend(fields);
                             }
                         }
@@ -1045,7 +1196,7 @@ fn translate(body: &Value, model: Model) -> Result<Translation, ResponsesError> 
                         json!({ "role": "tool", "tool_call_id": call_id, "content": content }),
                     );
                 } else if vision && output.is_array() {
-                    let parts = vision_content(output)?;
+                    let parts = vision_content(output, true, model)?;
                     let parts = parts.as_array().map_or(&[][..], Vec::as_slice);
                     let text = parts
                         .iter()
@@ -1133,6 +1284,25 @@ fn translate(body: &Value, model: Model) -> Result<Translation, ResponsesError> 
     if let Some(effort) = reasoning_effort {
         chat.insert("reasoning_effort".to_owned(), Value::String(effort));
     }
+    if !crate::sim::mutated(crate::sim::Mutation::ChatDropsPromptCacheKey) {
+        if let Some(key) = body
+            .get("prompt_cache_key")
+            .and_then(Value::as_str)
+            .filter(|key| !key.is_empty())
+        {
+            chat.insert("prompt_cache_key".to_owned(), Value::String(key.to_owned()));
+        }
+        if let Some(retention) = body
+            .get("prompt_cache_retention")
+            .and_then(Value::as_str)
+            .filter(|retention| !retention.is_empty())
+        {
+            chat.insert(
+                "prompt_cache_retention".to_owned(),
+                Value::String(retention.to_owned()),
+            );
+        }
+    }
     if let Some(format) = body.get("text").and_then(|text| text.get("format"))
         && !format.is_null()
     {
@@ -1141,6 +1311,9 @@ fn translate(body: &Value, model: Model) -> Result<Translation, ResponsesError> 
             Some("json_schema") => {
                 let mut schema = format.as_object().cloned().unwrap_or_default();
                 schema.remove("type");
+                if let Some(inner) = schema.get_mut("schema") {
+                    *inner = crate::client::responses::canonicalize_json_value(inner.take());
+                }
                 chat.insert(
                     "response_format".to_owned(),
                     json!({ "type": "json_schema", "json_schema": schema }),
@@ -1230,6 +1403,71 @@ fn json_text(value: &Value) -> String {
     }
 }
 
+fn omitted_tool_content(kind: &str, part: &Value, model: Model, supports_vision: bool) -> String {
+    let name = model.as_str();
+    match kind {
+        "input_image" if !supports_vision => format!(
+            "[Image omitted: {name} cannot view images. The image remains in the session. \
+             For visual inspection, delegate to an available vision-capable subagent and ask it to return text. \
+             Do not infer image contents or repeat the same screenshot call to view it.]"
+        ),
+        "input_image" if part.get("file_id").is_some() && part.get("image_url").is_none() => {
+            format!(
+                "[Image omitted: {name} chat transport does not support image file references.]"
+            )
+        }
+        "input_image" => {
+            format!(
+                "[Image omitted: {name} chat transport does not support this image format or URL.]"
+            )
+        }
+        "encrypted_content" => {
+            format!("[Encrypted content omitted: {name} does not support encrypted tool output.]")
+        }
+        "input_audio" => {
+            format!("[Audio omitted: {name} does not support audio tool output.]")
+        }
+        "input_file" => {
+            format!("[File omitted: {name} does not support file tool output.]")
+        }
+        _ => {
+            format!("[Unsupported content omitted: {name} does not support {kind:?} tool output.]")
+        }
+    }
+}
+
+fn normalize_image_url(url: &str) -> Option<String> {
+    if url
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        return Some(url.to_owned());
+    }
+    let rest = url
+        .get(..5)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("data:"))
+        .map(|_| &url[5..])?;
+    let (header, data) = rest.split_once(',')?;
+    if data.is_empty() {
+        return None;
+    }
+    let mut params = header.split(';');
+    let mime = params.next()?.trim();
+    let supported_mime = [
+        "image/png",
+        "image/jpeg",
+        "image/jpg",
+        "image/webp",
+        "image/gif",
+    ]
+    .iter()
+    .any(|expected| mime.eq_ignore_ascii_case(expected));
+    if !supported_mime || !params.any(|param| param.trim().eq_ignore_ascii_case("base64")) {
+        return None;
+    }
+    Some(format!("data:{};base64,{data}", mime.to_ascii_lowercase()))
+}
+
 fn text_content(
     content: &Value,
     tool_output: bool,
@@ -1241,18 +1479,12 @@ fn text_content(
             let mut texts = Vec::with_capacity(parts.len());
             for part in parts {
                 let kind = part.get("type").and_then(Value::as_str).unwrap_or_default();
-                if tool_output && kind == "input_image" {
-                    texts.push(
-                        "[Image omitted: GLM-5.3 cannot view images. The image remains in the session. \
-                         For visual inspection, delegate to an available vision-capable subagent and ask it to return text. \
-                         Do not infer image contents or repeat the same screenshot call to view it.]"
-                            .to_owned(),
-                    );
-                    continue;
-                }
                 match (kind, part.get("text").and_then(Value::as_str)) {
                     ("input_text" | "output_text" | "text", Some(text)) => {
                         texts.push(text.to_owned())
+                    }
+                    _ if tool_output => {
+                        texts.push(omitted_tool_content(kind, part, model, false));
                     }
                     _ => return Err(unsupported_content(model)),
                 }
@@ -1266,15 +1498,23 @@ fn text_content(
 fn unsupported_content(model: Model) -> ResponsesError {
     reject(
         "unsupported_content",
-        if matches!(model, Model::Glm53) {
-            "GLM-5.3 accepts text only. Use a vision-capable model for image input, or have a vision-capable subagent return text."
+        if !vision(model) {
+            format!(
+                "{} accepts text only. Use a vision-capable model for image input, or have a vision-capable subagent return text.",
+                model.as_str()
+            )
         } else {
             "This message requires text content; the supplied content type is unsupported."
+                .to_owned()
         },
     )
 }
 
-fn vision_content(content: &Value) -> Result<Value, ResponsesError> {
+fn vision_content(
+    content: &Value,
+    tool_output: bool,
+    model: Model,
+) -> Result<Value, ResponsesError> {
     let parts = match content {
         Value::String(_) => return Ok(content.clone()),
         Value::Array(parts) => parts,
@@ -1298,17 +1538,20 @@ fn vision_content(content: &Value) -> Result<Value, ResponsesError> {
             .get("image_url")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let supported_url = url.starts_with("https://")
-            || ["png", "jpeg", "jpg", "webp", "gif"]
-                .iter()
-                .any(|format| url.starts_with(&format!("data:image/{format};base64,")));
+        let normalized = (kind == "input_image")
+            .then(|| normalize_image_url(url))
+            .flatten();
         let detail = part.get("detail").and_then(Value::as_str);
-        if kind != "input_image"
-            || !supported_url
-            || detail.is_some_and(|detail| !matches!(detail, "auto" | "low" | "high" | "original"))
-        {
+        let valid_detail =
+            detail.is_none_or(|detail| matches!(detail, "auto" | "low" | "high" | "original"));
+        let Some(url) = normalized.filter(|_| valid_detail) else {
+            if tool_output {
+                let notice = omitted_tool_content(kind, part, model, true);
+                out.push(json!({ "type": "text", "text": notice }));
+                continue;
+            }
             return Err(reject("unsupported_content", "unsupported image content"));
-        }
+        };
         let mut image = json!({ "url": url });
         if let Some(detail) = detail {
             image["detail"] = json!(if detail == "original" { "high" } else { detail });

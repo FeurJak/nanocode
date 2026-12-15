@@ -3,7 +3,7 @@ use std::sync::Arc;
 use nanocode_tools::{
     Tool, ToolContext, ToolDefinition, ToolError, ToolInput, ToolOutput, ToolResult,
 };
-pub use nanocode_turnlog::{Answer, Answered, Hold, HoldError, Resumption};
+pub use nanocode_types_core::turn_types::{Answer, Answered, Hold, HoldError, Resumption};
 use serde_json::value::RawValue;
 
 use crate::embedded::HostFuture;
@@ -184,6 +184,7 @@ struct Holding {
 pub fn raw_input(input: &ToolInput) -> Result<Box<RawValue>, String> {
     match input {
         ToolInput::Function(arguments) => Ok(arguments.clone()),
+        ToolInput::SharedFunction(arguments) => Ok(arguments.to_raw()),
         ToolInput::Freeform(text) => {
             serde_json::value::to_raw_value(text).map_err(|error| error.to_string())
         }
@@ -459,6 +460,10 @@ impl Tool for Holding {
 
     fn running_tasks(&self) -> Vec<nanocode_tools::RunningTask> {
         self.inner.running_tasks()
+    }
+
+    fn background_tasks(&self) -> Vec<nanocode_tools::RunningTask> {
+        self.inner.background_tasks()
     }
 
     fn end_turn<'life0, 'life1, 'life2, 'life3, 'async_trait>(

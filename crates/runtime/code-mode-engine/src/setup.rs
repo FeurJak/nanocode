@@ -1,10 +1,16 @@
-use djs_embed::{Builder, Data, HostFn, Loader, ModuleSource, Snapshot, Source};
+use djs_embed::{Builder, Data, HostFn, Snapshot, Source};
+#[cfg(feature = "builtins")]
+use djs_embed::{Loader, ModuleSource};
 
 const BOOTSTRAP: &str = include_str!("bootstrap.js");
 const CODE_TOOLS: &str = include_str!("code-tools.mjs");
 const CODE_VALUES: &str = include_str!("code-values.mjs");
+#[cfg(feature = "builtins")]
 const WEB: &str = include_str!("web.js");
+#[cfg(not(feature = "builtins"))]
+const WEB: &str = "() => {}";
 
+#[cfg(feature = "builtins")]
 const NODE_MODULES: [(&str, &str); 20] = [
     ("buffer", include_str!("node/buffer.mjs")),
     ("events", include_str!("node/events.mjs")),
@@ -28,11 +34,15 @@ const NODE_MODULES: [(&str, &str); 20] = [
     ("internal/workspace", include_str!("node/host.mjs")),
 ];
 
+#[cfg(feature = "builtins")]
 const NODE_GLOBALS: &str = include_str!("node/globals.mjs");
+#[cfg(feature = "builtins")]
 const NODE_GLOBALS_MODULE: &str = "nanocode:node";
 
+#[cfg(feature = "builtins")]
 struct NodeModules;
 
+#[cfg(feature = "builtins")]
 impl Loader for NodeModules {
     fn resolve(&self, specifier: &str, referrer: Option<&str>) -> Result<String, String> {
         let name = specifier.strip_prefix("node:").unwrap_or(specifier);
@@ -57,6 +67,7 @@ impl Loader for NodeModules {
     }
 }
 
+#[cfg(feature = "builtins")]
 pub(crate) fn node(builder: Builder) -> Builder {
     let mut builder = builder.loader(NodeModules);
     for (name, text) in NODE_MODULES {
@@ -65,8 +76,12 @@ pub(crate) fn node(builder: Builder) -> Builder {
     builder.source(Source::module(NODE_GLOBALS_MODULE, NODE_GLOBALS))
 }
 
+#[cfg(not(feature = "builtins"))]
+pub(crate) fn node(builder: Builder) -> Builder {
+    builder
+}
+
 pub(crate) const BOOTSTRAP_MODULE: &str = "nanocode:bootstrap";
-pub(crate) const PREPARE_CELL: &str = "prepareCell";
 pub(crate) const RUN_CELL: &str = "runCell";
 
 pub(crate) const TOOL: u32 = 1;
@@ -165,10 +180,9 @@ pub(crate) fn bootstrap(definitions: &Definitions<'_>) -> Result<Source, String>
         WEB.trim_end()
     );
     let exports = match definitions {
-        Definitions::AtSetup(_) => format!("export const {RUN_CELL} = {prepare};\n"),
-        Definitions::PerCell => format!(
-            "const prepareCellWith = {prepare};\nexport let {RUN_CELL};\nexport const {PREPARE_CELL} = (definitions) => {{ {RUN_CELL} = prepareCellWith(definitions); }};\n"
-        ),
+        Definitions::AtSetup(_) | Definitions::PerCell => {
+            format!("export const {RUN_CELL} = {prepare};\n")
+        }
     };
     Ok(Source::module(
         BOOTSTRAP_MODULE,

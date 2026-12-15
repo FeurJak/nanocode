@@ -120,7 +120,8 @@ impl Bedrock {
 
     fn rewrite(&self, request: &mut Request, resolved: &Resolved) -> Result<Route, Error> {
         let mut body: serde_json::Map<String, serde_json::Value> =
-            serde_json::from_slice(&request.body).map_err(|error| {
+            serde_json::from_slice(request.body.as_bytes().map_or(&[][..], |body| &body[..]))
+                .map_err(|error| {
                 Error::new(format!(
                     "Claude on Amazon Bedrock: the Messages request is not a JSON object: {error}"
                 ))
@@ -185,6 +186,9 @@ impl Layer for Bedrock {
                 return next.send(request).await;
             }
             let resolved = self.resolve().await.map_err(Error::new)?;
+            if request.body.as_bytes().is_none() {
+                request.body = request.body.collect().await?.into();
+            }
             let route = self.rewrite(&mut request, &resolved)?;
             let translate = |response: Response| match route {
                 Route::Mantle => response,

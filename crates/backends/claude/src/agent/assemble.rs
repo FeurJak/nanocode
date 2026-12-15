@@ -1,7 +1,11 @@
 use super::*;
 use serde_json::json;
 
-pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> {
+pub(super) fn build(builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> {
+    build_inner(builder).map(|(_, agent, events)| (agent, events))
+}
+
+pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Agent, AgentEvents)> {
     if let Ok(model) = builder
         .claude
         .model
@@ -33,6 +37,44 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         recipe,
         state: Atom::new(Weak::new()),
     });
+    if let Some(factory) = &builder.spawn_factory
+        && let Some(directory) = factory.working_directory(&session_id)?
+    {
+        builder.workspace = directory.into_os_string().into_string().map_err(|path| {
+            NanocodeError::WorkspaceNotUtf8 {
+                path: std::path::PathBuf::from(path),
+            }
+        })?;
+        builder.workspace_resolver = None;
+        builder.system_context = None;
+        if let Some(restored) = &mut builder.restored {
+            restored.context = None;
+            if builder.upstream_context && restored.has_conversation() {
+                let id = "placement-working-directory";
+                restored.developer_notices.retain(|(key, _)| key != id);
+                builder
+                    .initial_developer_notices
+                    .retain(|(key, _)| key != id);
+                builder.initial_developer_notices.push((
+                    id.to_owned(),
+                    format!(
+                        "# Environment update\n - Primary working directory: {}",
+                        builder.workspace
+                    ),
+                ));
+            }
+        }
+        if let Some(resolve) = builder.hand_environment.take() {
+            let directory = builder.workspace.clone();
+            builder.hand_environment = Some(Arc::new(move |session_id| {
+                resolve(session_id)
+                    .map(|environment| environment.working_directory(directory.clone()))
+            }));
+        }
+        if let Some(environment) = builder.environment.take() {
+            builder.environment = Some(environment.working_directory(builder.workspace.clone()));
+        }
+    }
     let selected_model = ModelSelection::new(HarnessFamily::Claude, builder.claude.model.clone());
     let mut handle = AgentHandle::new(
         Arc::<str>::from(session_id.as_str()),
@@ -47,6 +89,12 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
                 lineage.root_session_id.as_str()
             }),
     )
+    .with_origin(
+        builder
+            .lineage
+            .as_ref()
+            .map_or(Origin::Root, |lineage| lineage.origin),
+    )
     .with_native_model_id(builder.claude.model.as_str())
     .with_child_journal(builder.child_journal.clone());
     if let Some(factory) = &builder.spawn_factory {
@@ -59,6 +107,7 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
     let mut code_turn_preempt = Vec::new();
     let mut code_turn_settle = Vec::new();
     let mut code_quiet = Vec::new();
+    let mut cells = HashSet::new();
     let mut agent_bound = Vec::new();
     let mut turn_hold = Vec::new();
     let mut round_notices = Vec::new();
@@ -75,12 +124,14 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         builder.client_tool_search |= custom_tool_search;
         builder.tools.extend(native.tools);
         builder.dynamic_tools.extend(native.dynamic);
+        builder.tools_ready.extend(native.tools_ready);
         adapter_cleanup.extend(native.adapter_cleanup);
         adapter_shutdown.extend(native.adapter_shutdown);
         code_turn_cleanup.extend(native.code_turn_cleanup);
         code_turn_preempt.extend(native.code_turn_preempt);
         code_turn_settle.extend(native.code_turn_settle);
         code_quiet.extend(native.code_quiet);
+        cells.extend(native.cells);
         agent_bound.extend(native.agent_bound);
         turn_hold.extend(native.turn_hold);
         round_notices.extend(native.round_notices);
@@ -111,24 +162,21 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         ));
     }
     if builder.upstream_context {
-        builder
-            .tools
-            .sort_by_cached_key(|(definition, _)| {
-                match crate::upstream::tool_definition(&definition.name) {
-                    Some(_) => (false, definition.name.clone()),
-                    None => (true, String::new()),
+        nanocode_sync::sort::sort_by(&mut builder.tools, |(left, _), (right, _)| {
+            let left_up = crate::upstream::tool_definition(&left.name).is_some();
+            let right_up = crate::upstream::tool_definition(&right.name).is_some();
+            right_up.cmp(&left_up).then_with(|| {
+                if left_up {
+                    left.name.cmp(&right.name)
+                } else {
+                    std::cmp::Ordering::Equal
                 }
-            });
+            })
+        });
     }
     let mut handlers = HashMap::new();
     let mut definitions = Vec::new();
-    for (mut definition, handler) in builder.tools {
-        crate::instructions::upstream_tool(
-            &builder.claude.model,
-            builder.codesign,
-            builder.headless,
-            &mut definition,
-        );
+    for (definition, handler) in builder.tools {
         if definition.defer_loading
             && !builder.client_tool_search
             && !builder
@@ -260,13 +308,9 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
             .into_iter()
             .map(|factory| {
                 let hooks = builder.tool_hooks.clone();
-                let model = builder.claude.model.clone();
-                let codesign = builder.codesign;
-                let headless = builder.headless;
                 Arc::new(move || {
                     let mut catalog = factory();
                     for (definition, handler) in &mut catalog.tools {
-                        crate::instructions::upstream_tool(&model, codesign, headless, definition);
                         for hook in hooks.iter().rev() {
                             *handler = hooked_handler(
                                 definition.name.clone(),
@@ -288,6 +332,7 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
                 })
                 .collect(),
             dynamic,
+            tools_ready: std::mem::take(&mut builder.tools_ready),
             custom_tool_search: false,
             adapter_cleanup: Vec::new(),
             adapter_shutdown: Vec::new(),
@@ -295,6 +340,7 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
             code_turn_preempt: Vec::new(),
             code_turn_settle: Vec::new(),
             code_quiet: Vec::new(),
+            cells: std::mem::take(&mut cells),
             nested_tools: nested_tools.clone(),
             recovery: recovery.clone(),
             abandon: abandon.clone(),
@@ -310,13 +356,7 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         nested_tools = adapted.nested_tools;
         recovery = adapted.recovery;
         abandon = adapted.abandon;
-        for (mut definition, handler) in adapted.tools {
-            crate::instructions::upstream_tool(
-                &builder.claude.model,
-                builder.codesign,
-                builder.headless,
-                &mut definition,
-            );
+        for (definition, handler) in adapted.tools {
             if definition.name.is_empty()
                 || !definition.input_schema.is_object()
                 || handlers.insert(definition.name.clone(), handler).is_some()
@@ -326,12 +366,14 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
             definitions.push(definition);
         }
         builder.dynamic_tools = adapted.dynamic;
+        builder.tools_ready.extend(adapted.tools_ready);
         adapter_cleanup.extend(adapted.adapter_cleanup);
         adapter_shutdown.extend(adapted.adapter_shutdown);
         code_turn_cleanup.extend(adapted.code_turn_cleanup);
         code_turn_preempt.extend(adapted.code_turn_preempt);
         code_turn_settle.extend(adapted.code_turn_settle);
         code_quiet.extend(adapted.code_quiet);
+        cells.extend(adapted.cells);
         agent_bound.extend(adapted.agent_bound);
         turn_hold.extend(adapted.turn_hold);
         round_notices.extend(adapted.round_notices);
@@ -370,6 +412,21 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
             }
         }
     }
+    let async_cells = if builder.async_tools {
+        super::async_tools::install(
+            &mut definitions,
+            &mut handlers,
+            &mut builder.dynamic_tools,
+            &builder.tool_hooks,
+            &mut cells,
+            builder.async_tool_yield,
+        )
+    } else {
+        None
+    };
+    for definition in &mut definitions {
+        super::canonicalize_tool_schema(definition);
+    }
     let mut names = handlers.keys().map(String::as_str).collect::<HashSet<_>>();
     for tool in &builder.server_tools {
         if tool.kind.is_empty() || tool.name.is_empty() || !names.insert(&tool.name) {
@@ -377,6 +434,11 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
                 "duplicate or empty Claude server tool name/type",
             ));
         }
+    }
+    if async_cells.is_some() {
+        builder
+            .server_tools
+            .push(ServerToolDefinition::async_wait(None));
     }
     if builder
         .session_id
@@ -394,7 +456,11 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
     }
     let restore_span =
         nanocode_trace::info_span!(target: "nanocode", "claude.build.restore").entered();
-    let mut restored = builder.restored.unwrap_or_default();
+    let mut restored = builder
+        .restored
+        .map(|restored| *restored)
+        .unwrap_or_default();
+    let summary_refused = restored.conversation.summary_refused;
     restored
         .developer_notices
         .extend(std::mem::take(&mut builder.initial_developer_notices));
@@ -410,7 +476,10 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
     let kept_prefix = restored
         .context
         .as_ref()
-        .filter(|kept| kept.build.is_some() && kept.build == crate::environment::build())
+        .filter(|kept| {
+            !crate::sim::mutated(crate::sim::Mutation::BuildMismatchDropsPrefix)
+                || (kept.build.is_some() && kept.build == crate::environment::build())
+        })
         .filter(|_| {
             restored
                 .model
@@ -423,8 +492,9 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
                 .or_else(|| kept.template.as_deref().and_then(crate::durability::prefix))
         })
         .filter(|kept| durable::is_code_only_catalog(&kept.tools) == builder.code_only);
-    match &mut restored.context {
-        Some(kept) if kept_prefix.is_some() => kept.prefix.clone_from(&kept_prefix),
+    match (&mut restored.context, &mut restored.conversation.deferred) {
+        (Some(kept), _) if kept_prefix.is_some() => kept.prefix.clone_from(&kept_prefix),
+        (_, Some(deferred)) => deferred.strip_on_restore(),
         _ => nanocode_trace::info_span!(target: "nanocode", "claude.build.strip")
             .in_scope(|| strip_tool_changes(&mut restored.conversation.messages)),
     }
@@ -434,7 +504,11 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
             || !restored.conversation.summary.is_empty()
             || !restored.conversation.admitted_tool_ids.is_empty()
             || !restored.conversation.recovery_notices.is_empty()
-            || restored.conversation.previous_message_id.is_some(),
+            || restored.conversation.previous_message_id.is_some()
+            || restored
+                .conversation
+                .deferred
+                .is_some_and(durable::Deferred::holds_messages),
     );
     #[cfg(not(target_family = "wasm"))]
     if let Some(tasks) = &restored.tasks {
@@ -499,41 +573,133 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         || !(builder.skip_finish_check
             || (builder.codesign
                 && (builder.claude.model.starts_with("claude-opus-")
-                    || builder.claude.model.starts_with("claude-sonnet-"))
+                    || builder.claude.model.starts_with("claude-sonnet-")
+                    || builder.claude.model.starts_with("claude-fable-")
+                    || crate::openai_responses::is_openai_model(&builder.claude.model))
                 && builder.late_finish_check.is_none()
                 && builder.finish_check_min_requests.is_none()));
+    let memory_budget = builder
+        .policy
+        .as_deref()
+        .and_then(crate::execution::ClaudeExecutionPolicy::memory_budget)
+        .filter(nanocode_sync::Budget::is_bounded);
+    let uses_subscription = builder.claude.client.uses_subscription();
     let state = Arc::new(State {
         session_events,
         subagent_type: builder.subagent_type,
         subagent_type_resolver: builder.subagent_type_resolver,
         lifecycle_opened: Atom::default(),
-        client: builder.claude.client.bind_subscription_session(&session_id),
+        client: {
+            let cache_key = if crate::sim::mutated(crate::sim::Mutation::OpenAiForkChangesCacheKey)
+                || conversation_id.is_empty()
+            {
+                session_id.as_str()
+            } else {
+                conversation_id.as_str()
+            };
+            builder
+                .claude
+                .client
+                .bind_subscription_session(&session_id)
+                .with_prompt_cache_key(cache_key)
+        },
         model: builder.claude.model,
         max_tokens: builder.max_tokens,
         effort: Atom::new(builder.effort),
         automatic_cache: builder.automatic_cache,
-        cache_one_hour: AtomicBool::new(builder.cache_one_hour),
+        cache_one_hour: AtomicBool::new(
+            builder.cache_one_hour
+                || (!builder.cache_one_hour_explicit
+                    && uses_subscription
+                    && !crate::sim::mutated(
+                        crate::sim::Mutation::SubscriptionDropsDefaultOneHourCache,
+                    )),
+        ),
+        cache_one_hour_explicit: builder.cache_one_hour_explicit,
         requested: Atom::default(),
         requested_at: AtomicU64::new(requested_at),
         parking: parked::Parking::default(),
         thinking_mode: AtomicThinkingMode::new(builder.thinking_mode),
         keep_thinking: builder.keep_thinking,
+        thinking_retention: builder.thinking_retention,
         fast_mode: AtomicBool::new(builder.fast_mode),
         message_diagnostics: builder.message_diagnostics,
         tool_input_deltas: builder.tool_input_deltas,
         hedging: builder.hedging,
-        message_thread: builder.message_threads.then(Atom::default),
+        message_thread: builder.message_threads.then(|| {
+            if !crate::sim::mutated(crate::sim::Mutation::MessageThreadNotRestored)
+                && let Some(previous_message_id) = restored
+                    .conversation
+                    .previous_message_id
+                    .as_ref()
+                    .filter(|id| !id.is_empty())
+                && let Some(sent_len) = restored
+                    .conversation
+                    .messages
+                    .iter()
+                    .rposition(|message| message.role() == Role::Assistant)
+                    .map(|index| index + 1)
+            {
+                Atom::new(crate::MessageThread::restored(
+                    previous_message_id.clone(),
+                    sent_len,
+                ))
+            } else {
+                Atom::default()
+            }
+        }),
         omit_custom_model_thinking: builder.omit_custom_model_thinking,
         refusal_continuations: builder.refusal_continuations,
         output_continuations: builder.output_continuations,
         omit_media_on_empty_cut: builder.omit_media_on_empty_cut,
         refusal_fallback_scope: builder.refusal_fallback_scope,
         steer_preempts_model: builder.steer_preempts_model,
-        wire_cache: crate::WireCache::default(),
+        wire_cache: {
+            let cache = crate::WireCache::default();
+            if let Some(store) = &builder.wire_chunk_store {
+                cache.set_chunk_store(Arc::clone(store));
+            }
+            if let Some(seed) = builder.folded_wire_seed.clone() {
+                cache.plant_seed(
+                    seed,
+                    !crate::sim::mutated(crate::sim::Mutation::WireSeedUnverified),
+                );
+                if let Some(body) = builder.folded_wire_body.clone() {
+                    cache.plant_wire_body(body);
+                }
+            }
+
+            #[cfg(not(nanocode_gates_only))]
+            match (&builder.policy, &memory_budget) {
+                (Some(policy), Some(budget)) if policy.pages_messages() => {
+                    cache.plan_bodies(Some(Arc::new(super::durable::StoredRecords::new(
+                        Arc::clone(policy),
+                        budget.clone(),
+                    ))))
+                }
+                _ if builder.plan_request_bodies => cache.plan_bodies(None),
+                _ => {}
+            }
+            #[cfg(nanocode_gates_only)]
+            if builder.plan_request_bodies {
+                cache.plan_bodies(None);
+            }
+            cache
+        },
         context_window_tokens: builder.context_window_tokens,
         auto_compact_window_tokens: builder.auto_compact_window_tokens,
         auto_compact_token_limit: Atom::default(),
-        images: builder.images,
+        images: match builder
+            .policy
+            .as_deref()
+            .and_then(ClaudeExecutionPolicy::facts)
+            .is_some_and(crate::durability::ClaudeFacts::facts_only)
+            && !crate::sim::mutated(crate::sim::Mutation::ImagesKeptAsBlobs)
+        {
+            true => builder.images.inlined(),
+            false => builder.images,
+        },
+        blob_sizes: Atom::default(),
         session_id,
         lineage,
         conversation_id,
@@ -553,6 +719,7 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         code_turn_preempt,
         code_turn_settle,
         code_quiet,
+        cells,
         turn_hold,
         round_notices,
         deadline: builder.deadline.map(if builder.stop_at_target {
@@ -568,7 +735,7 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         lean_cells: builder.lean_cells,
         low_effort_rounds: builder.low_effort_rounds,
         persist_finish: builder.persist_finish,
-        persistence_nudge: builder.persistence_nudge,
+        persistence_nudge: builder.persistence_nudge || builder.headless,
         codesign: builder.codesign,
         finish_ambiguity: builder.finish_ambiguity,
         finish_tool_truth: builder.finish_tool_truth,
@@ -583,15 +750,15 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         stop_at_target: builder.stop_at_target,
         tool_result_tokens: builder.tool_result_tokens,
         direct_tool_result_tokens: builder.direct_tool_result_tokens,
-        tool_result_clearing: builder.tool_result_clearing,
-        clearing_cache_floors: builder.clearing_cache_floors,
         working_directory: working_directory.map(crate::environment::WorkingDirectory::new),
         nested_tools,
         recovery,
         abandon,
         dynamic_tools: builder.dynamic_tools,
+        tools_ready: builder.tools_ready,
         tool_hooks: builder.tool_hooks,
         server_tools: builder.server_tools,
+        async_cells,
         handlers,
         discovered,
         client_tool_search: builder.client_tool_search,
@@ -602,10 +769,41 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         parallel_safe_tools: builder.parallel_safe_tools,
         developer_notices: Atom::new(restored.developer_notices),
         persistence_ready: Notify::new(),
+        #[cfg(not(nanocode_gates_only))]
         paging: Slot::default(),
+        words: Slot::default(),
+        facts_head: Slot::default(),
+        facts_held: std::sync::atomic::AtomicUsize::new(
+            if builder
+                .policy
+                .as_deref()
+                .and_then(|policy| policy.facts())
+                .is_some_and(crate::durability::ClaudeFacts::facts_only)
+            {
+                restored.conversation.messages.len()
+            } else {
+                0
+            },
+        ),
+        wire_sent: Slot::default(),
+        wire_lineage: Atom::new(WireLineage {
+            list: history::fresh_list_id(),
+            edits: 1,
+            ..WireLineage::default()
+        }),
+        wire_traits: Slot::default(),
+        wire_checks: Slot::default(),
+        held: Slot::default(),
+        held_lists: Slot::default(),
+        round_lists: Slot::default(),
+        cursor_lists: Slot::default(),
+        held_response: Slot::default(),
+        memory_budget,
         conversation: Desk::spawn(restored.conversation)?,
         round_boundary: Atom::new(round_boundary),
+        boundary_spare: Slot::default(),
         side_view: Atom::default(),
+        side_spares: Slot::default(),
         side_request: Atom::default(),
         kept: Atom::default(),
         keeping: AtomicBool::new(false),
@@ -620,13 +818,14 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         environment: builder.environment,
         fixed_date,
         kept_context,
+        folded_system: builder.folded_system,
         kept_prefix: Atom::new(kept_prefix),
         sent_prefix: Atom::default(),
         offered: std::sync::OnceLock::new(),
         boundary_stale: AtomicBool::new(false),
-        summary_refused: AtomicBool::new(false),
+        summary_refused: AtomicBool::new(summary_refused),
         policy: builder.policy,
-        session: crate::session::Session::spawn()?,
+        session: std::sync::OnceLock::new(),
         idle: Notify::new(),
         attempts: std::sync::atomic::AtomicUsize::new(0),
         admission_order: AtomicU64::new(0),
@@ -637,7 +836,7 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         cancellations: Atom::default(),
         life: AgentLife::new(),
         accepted_turns: AtomicU64::new(accepted_turns),
-        steering: Owner::spawn(HashMap::new())?,
+        steering: std::sync::OnceLock::new(),
         live_nested_starts: Atom::default(),
         code_call_summaries: Atom::default(),
     });
@@ -652,7 +851,7 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
             };
             let owner = Arc::clone(&state);
             let accepted = state
-                .steering
+                .steering()
                 .run(move |turns| {
                     Box::pin(async move {
                         let (_, turn) = turns
@@ -666,12 +865,17 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
             matches!(accepted, Ok(Some(Ok(()))))
         })
     });
-    let client = state.client.clone();
-    spawn_task(Box::pin(async move { drop(client.preconnect().await) }));
-    let driver = Driver { state, handle };
+    if state.client.can_preconnect() {
+        let client = state.client.clone();
+        spawn_task(Box::pin(async move { drop(client.preconnect().await) }));
+    }
+    let driver = Driver {
+        state: Arc::clone(&state),
+        handle,
+    };
     let agent = runtime.bind(driver);
     for bound in &agent_bound {
         bound(&agent, &steer);
     }
-    Ok((agent, events))
+    Ok((state, agent, events))
 }

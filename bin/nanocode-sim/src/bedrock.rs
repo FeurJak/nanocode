@@ -322,7 +322,7 @@ fn check_request(sent: &Request, id: &str, stats: &mut BedrockStats) -> Result<(
     if sent.headers.contains_key("x-api-key") || sent.headers.contains_key("anthropic-beta") {
         return Err("the Bedrock request kept x-api-key or anthropic-beta".to_owned());
     }
-    let body: Value = serde_json::from_slice(&sent.body)
+    let body: Value = serde_json::from_slice(sent.body.as_bytes().map_or(&[][..], |body| &body[..]))
         .map_err(|error| format!("the Bedrock body is not JSON: {error}"))?;
     let first = body
         .as_object()

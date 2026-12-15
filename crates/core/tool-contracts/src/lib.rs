@@ -9,11 +9,23 @@ use std::{
     time::Duration,
 };
 
+pub const EFFECT_KEY_BYTES: usize = 16;
+
+pub type EffectKey = [u8; EFFECT_KEY_BYTES];
+
 #[cfg(not(target_family = "wasm"))]
 pub type ToolCallFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 #[cfg(target_family = "wasm")]
 pub type ToolCallFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+
+pub trait CellGate: Send + Sync {
+    fn needs_row(&self, tool: &str) -> bool;
+
+    fn gated(&self) -> bool;
+
+    fn gate(&self) -> ToolCallFuture<'_, Result<(), String>>;
+}
 
 pub trait HistorySource: Send + Sync {
     fn items(&self) -> Vec<ResponseItem>;
@@ -63,6 +75,7 @@ enum History<'a> {
 pub struct ToolContext<'a> {
     model: &'a str,
     session_id: &'a str,
+    root_session_id: Option<&'a str>,
     call_id: &'a str,
     turn_id: Option<&'a str>,
     deferred_output: bool,
@@ -73,6 +86,8 @@ pub struct ToolContext<'a> {
     run_time: Option<Duration>,
     directory: Option<&'a std::path::Path>,
     tool_settings: ToolSettings,
+    effect_key: Option<EffectKey>,
+    cell_gate: Option<&'a Arc<dyn CellGate>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -107,6 +122,7 @@ impl<'a> ToolContext<'a> {
         Self {
             model,
             session_id,
+            root_session_id: None,
             call_id,
             turn_id: None,
             deferred_output: false,
@@ -117,6 +133,8 @@ impl<'a> ToolContext<'a> {
             run_time: None,
             directory: None,
             tool_settings: ToolSettings::DEFAULT,
+            effect_key: None,
+            cell_gate: None,
         }
     }
 
@@ -168,6 +186,30 @@ impl<'a> ToolContext<'a> {
     }
 
     #[must_use]
+    pub const fn with_effect_key(mut self, effect_key: Option<EffectKey>) -> Self {
+        self.effect_key = effect_key;
+        self
+    }
+
+    #[must_use]
+    pub const fn effect_key(self) -> Option<EffectKey> {
+        self.effect_key
+    }
+
+    #[must_use]
+    pub const fn with_cell_gate(mut self, cell_gate: Option<&'a Arc<dyn CellGate>>) -> Self {
+        if cell_gate.is_some() {
+            self.cell_gate = cell_gate;
+        }
+        self
+    }
+
+    #[must_use]
+    pub const fn cell_gate(self) -> Option<&'a Arc<dyn CellGate>> {
+        self.cell_gate
+    }
+
+    #[must_use]
     pub const fn with_tool_settings(mut self, tool_settings: ToolSettings) -> Self {
         self.tool_settings = tool_settings;
         self
@@ -199,6 +241,20 @@ impl<'a> ToolContext<'a> {
     #[must_use]
     pub const fn session_id(self) -> &'a str {
         self.session_id
+    }
+
+    #[must_use]
+    pub const fn with_root_session_id(mut self, root_session_id: Option<&'a str>) -> Self {
+        self.root_session_id = root_session_id;
+        self
+    }
+
+    #[must_use]
+    pub const fn root_session_id(self) -> &'a str {
+        match self.root_session_id {
+            Some(root_session_id) => root_session_id,
+            None => self.session_id,
+        }
     }
 
     #[must_use]
@@ -252,24 +308,97 @@ pub enum ToolInput {
     Function(Box<RawValue>),
 
     Freeform(String),
+
+    /// Function arguments whose JSON lies in text shared with its owner, such as the recorded
+    /// model response that called the tool, read in place rather than copied.
+    SharedFunction(SharedJson),
+}
+
+/// One JSON value within text it shares with its owner.
+#[derive(Clone)]
+pub struct SharedJson {
+    text: Arc<str>,
+    range: std::ops::Range<usize>,
+}
+
+impl SharedJson {
+    /// The JSON value the bytes of range within text hold. It refuses a range off text's char
+    /// boundaries and bytes that are not one JSON value, and keeps only the value's own bytes,
+    /// without the whitespace around it.
+    pub fn new(text: Arc<str>, range: std::ops::Range<usize>) -> Result<Self, serde_json::Error> {
+        use serde::de::Error as _;
+        let Some(slice) = text.get(range.clone()) else {
+            return Err(serde_json::Error::custom(
+                "shared JSON lies on its text's char boundaries",
+            ));
+        };
+        let value = serde_json::from_str::<&RawValue>(slice)?.get();
+        let start = range.start + (value.as_ptr() as usize - slice.as_ptr() as usize);
+        let range = start..start + value.len();
+        Ok(Self { text, range })
+    }
+
+    #[must_use]
+    pub fn get(&self) -> &str {
+        &self.text[self.range.clone()]
+    }
+
+    /// The value as a raw value, read in place: it parses the bytes again, without copying them.
+    pub fn raw(&self) -> Result<&RawValue, serde_json::Error> {
+        serde_json::from_str(self.get())
+    }
+
+    /// An owned copy of the value's bytes.
+    #[must_use]
+    pub fn to_raw(&self) -> Box<RawValue> {
+        RawValue::from_string(self.get().to_owned()).expect("shared JSON holds one JSON value")
+    }
 }
 
 impl ToolInput {
     pub fn function_json(&self) -> Result<&RawValue, ToolInputError> {
         match self {
             Self::Function(input) => Ok(input),
+            Self::SharedFunction(input) => input.raw().map_err(ToolInputError::Decode),
+            Self::Freeform(_) => Err(ToolInputError::ExpectedFunction),
+        }
+    }
+
+    /// The function arguments' JSON text, read in place.
+    pub fn function_str(&self) -> Result<&str, ToolInputError> {
+        match self {
+            Self::Function(input) => Ok(input.get()),
+            Self::SharedFunction(input) => Ok(input.get()),
             Self::Freeform(_) => Err(ToolInputError::ExpectedFunction),
         }
     }
 
     pub fn decode_json<T: DeserializeOwned>(&self) -> Result<T, ToolInputError> {
-        serde_json::from_str(self.function_json()?.get()).map_err(ToolInputError::Decode)
+        serde_json::from_str(self.function_str()?).map_err(ToolInputError::Decode)
+    }
+
+    /// The function arguments as an owned raw value, copying shared ones.
+    pub fn function_raw(&self) -> Result<Box<RawValue>, ToolInputError> {
+        match self {
+            Self::Function(input) => Ok(input.clone()),
+            Self::SharedFunction(input) => Ok(input.to_raw()),
+            Self::Freeform(_) => Err(ToolInputError::ExpectedFunction),
+        }
+    }
+
+    /// The input with shared function arguments copied into their own raw value.
+    #[must_use]
+    pub fn into_owned(self) -> Self {
+        match self {
+            Self::SharedFunction(input) => Self::Function(input.to_raw()),
+            input => input,
+        }
     }
 
     pub fn into_freeform(self) -> Result<String, ToolInputError> {
         match self {
             Self::Freeform(input) => Ok(input),
-            Self::Function(_) => Err(ToolInputError::ExpectedFreeform),
+            Self::Function(_) | Self::SharedFunction(_) => Err(ToolInputError::ExpectedFreeform),
         }
     }
 }
@@ -318,6 +447,10 @@ pub trait Tool: Send + Sync + 'static {
 
     fn running_tasks(&self) -> Vec<RunningTask> {
         Vec::new()
+    }
+
+    fn background_tasks(&self) -> Vec<RunningTask> {
+        self.running_tasks()
     }
 
     #[cfg(not(target_family = "wasm"))]

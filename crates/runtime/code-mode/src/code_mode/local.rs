@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        Arc, LazyLock, Weak,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -160,7 +160,9 @@ impl CodeModeToolset for LocalTools {
                         "function"
                     }
                     ToolDefinition::Custom { .. } => "freeform",
-                    ToolDefinition::Namespace { .. } => return None,
+                    ToolDefinition::Namespace { .. } | ToolDefinition::WebSearch { .. } => {
+                        return None;
+                    }
                 };
                 let name = definition.name();
                 Some(json!({
@@ -173,26 +175,6 @@ impl CodeModeToolset for LocalTools {
                 }))
             })
             .collect()
-    }
-
-    fn shared_nested_tool_metadata(&self) -> Arc<[Value]> {
-        static LIVE: LazyLock<Atom<Vec<Weak<[Value]>>>> = LazyLock::new(Atom::default);
-        let metadata = self.nested_tool_metadata();
-        let live = LIVE.read(|live| {
-            live.iter()
-                .filter_map(Weak::upgrade)
-                .find(|shared| **shared == *metadata)
-        });
-        if let Some(shared) = live {
-            return shared;
-        }
-        let shared: Arc<[Value]> = metadata.into();
-        let weak = Arc::downgrade(&shared);
-        LIVE.update(|live| {
-            live.retain(|entry| entry.strong_count() > 0);
-            live.push(Weak::clone(&weak));
-        });
-        shared
     }
 
     fn execute_nested<'a>(
@@ -222,6 +204,30 @@ impl CodeModeToolset for LocalTools {
         input: Value,
         context: ToolContext<'a>,
     ) -> HostFuture<'a, ToolOutput> {
+        if name == crate::embedded::COPY_HOST_TOOL {
+            let Some((here, hands)) = &self.hands else {
+                return Box::pin(async {
+                    ToolOutput::error("cross-hand copy is not available in this host")
+                });
+            };
+            let here = Arc::clone(here);
+            let hands = Arc::clone(hands);
+            return Box::pin(async move {
+                let req = match crate::remote::parse_copy_request(input) {
+                    Ok(req) => req,
+                    Err(err) => return ToolOutput::error(err.to_string()),
+                };
+                hands
+                    .copy(
+                        req.from_hand.as_deref().or(Some(here.as_ref())),
+                        &req.from_path,
+                        req.to_hand.as_deref().or(Some(here.as_ref())),
+                        &req.to_path,
+                        context,
+                    )
+                    .await
+            });
+        }
         let found = find(&self.host, name).or_else(|| find(&self.tools, name));
         execute(found, name, input, context)
     }
@@ -375,6 +381,23 @@ impl CodeModeHost for LocalCells {
             Ok(session
                 .runtime
                 .recover_with_updates(tools, context, &mut IgnoreCodeModeUpdates)
+                .await)
+        })
+    }
+
+    fn recover_with_local_tools<'a>(
+        &'a self,
+        context: ToolContext<'a>,
+        tools: Vec<Arc<dyn Tool>>,
+    ) -> HostFuture<'a, Result<Option<CodeModeExecution>, CodeModeHostError>> {
+        let session = self.session(context.session_id());
+        let toolset = self.toolset(tools.clone());
+        let owned = OwnedToolContext::from_context(context);
+        Box::pin(async move {
+            self.adopt(context, tools).await;
+            Ok(session
+                .runtime
+                .recover_with_updates(toolset, owned, &mut IgnoreCodeModeUpdates)
                 .await)
         })
     }

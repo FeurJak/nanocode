@@ -12,10 +12,12 @@ use crate::client::{
     ResponsesRetryPolicy, ResponsesTransport, transport::ResponsesGateway,
 };
 
-pub use config::CyberAccessProgram;
 #[doc(hidden)]
 pub use config::ModelConfig;
 pub use config::ModelConfig as ResponsesServiceConfig;
+#[doc(hidden)]
+pub use config::PersistentTurnBudget;
+pub use config::{CyberAccessProgram, PromptCacheRetention, PromptCacheTtl};
 
 #[derive(Clone)]
 pub struct StandardServiceFactory {
@@ -238,6 +240,8 @@ pub fn validate(config: &ModelConfig) -> Result<(), OpenAiError> {
                 "GPT-6.2 Sol requires low, medium, high, xhigh, or max reasoning effort"
             } else if config.model == Model::Sol {
                 "GPT-6.1 Sol requires low, medium, high, xhigh, or max reasoning effort"
+            } else if config.model == Model::Astra63 {
+                "GPT-6.3 Astra requires low, medium, high, xhigh, max, ultra, or persistent reasoning effort"
             } else if config.model == Model::Astra62 {
                 "GPT-6.2 Astra requires low, medium, high, xhigh, or max reasoning effort"
             } else {

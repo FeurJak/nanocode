@@ -3,9 +3,19 @@ use std::fmt;
 use super::{AgentRuntime, catalog_error};
 use crate::{
     Agent, ExecutionPolicyDisposition, HarnessFamily, NanocodeError, PromptRequest,
-    durability::TurnStatus, input::Prompt,
+    durability::{StoreError, TurnStatus},
+    input::Prompt,
+    session_log::{TurnRecord, TurnState},
+    turn_log::TurnLog,
 };
-use nanocode_subagents::COMPLETION_REQUEST_PREFIX;
+use crate::durability::facts::COMPLETION_REQUEST_PREFIX;
+
+fn gate_error(error: StoreError) -> NanocodeError {
+    NanocodeError::Backend {
+        backend: "gate log",
+        source: std::sync::Arc::new(error),
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DurableOutcome {
@@ -100,6 +110,14 @@ impl AgentRuntime {
             Ok(Some(TurnStatus::Failed)) => DurableOutcome::Failed(error.to_string()),
             Ok(Some(TurnStatus::Cancelled)) => DurableOutcome::Cancelled,
             Ok(Some(TurnStatus::Pending) | None) if blocked => DurableOutcome::Waiting,
+            Ok(Some(TurnStatus::Pending) | None)
+                if error.rejected()
+                    && !crate::turn_inbox::sim::mutated(
+                        crate::turn_inbox::sim::Mutation::RejectedTurnRetries,
+                    ) =>
+            {
+                DurableOutcome::Failed(error.to_string())
+            }
             Ok(None) if matches!(error, NanocodeError::InvalidRequest(_)) => {
                 DurableOutcome::Failed(error.to_string())
             }
@@ -119,15 +137,80 @@ impl AgentRuntime {
         Ok(turn.result().await?.final_message().to_owned())
     }
 
+    pub(crate) async fn request_pending(
+        &self,
+        session_id: &str,
+        request_id: &str,
+    ) -> Result<bool, NanocodeError> {
+        if let Some(turns) = self.gate_turns(session_id).await?
+            && let Some(record) = TurnLog::turn(turns.log(), request_id)
+                .await
+                .map_err(gate_error)?
+        {
+            if record.state == TurnState::Running {
+                return Ok(true);
+            }
+            if record.state.is_terminal() {
+                return Ok(false);
+            }
+        }
+        let Some(store) = self.inner.durability.as_ref() else {
+            return Ok(false);
+        };
+        Ok(store
+            .pending_turns(session_id)
+            .await
+            .map_err(catalog_error)?
+            .iter()
+            .any(|turn| turn.id == request_id))
+    }
+
     pub async fn pending_turns(&self, session_id: &str) -> Result<Vec<String>, NanocodeError> {
-        Ok(self
+        let mut pending: Vec<String> = self
             .durable_store()?
             .pending_turns(session_id)
             .await
             .map_err(catalog_error)?
             .into_iter()
             .map(|turn| turn.id)
+            .collect();
+        for record in self.gate_pending(session_id).await? {
+            if !pending.contains(&record.request_id) {
+                pending.push(record.request_id);
+            }
+        }
+        Ok(pending)
+    }
+
+    async fn gate_turns(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<crate::GateTurns>, NanocodeError> {
+        let Some(gated) = &self.inner.gated else {
+            return Ok(None);
+        };
+        if crate::gate_log::sim::mutated(crate::gate_log::sim::Mutation::TurnsUnread) {
+            return Ok(None);
+        }
+        gated.turns(session_id).await.map(Some)
+    }
+
+    async fn gate_pending(&self, session_id: &str) -> Result<Vec<TurnRecord>, NanocodeError> {
+        let Some(turns) = self.gate_turns(session_id).await? else {
+            return Ok(Vec::new());
+        };
+        let pending = TurnLog::pending(turns.log()).await.map_err(gate_error)?;
+        Ok(pending
+            .into_iter()
+            .filter(|record| record.state == TurnState::Running)
             .collect())
+    }
+
+    pub(crate) fn durable_turns(&self) -> bool {
+        self.inner
+            .durability
+            .as_ref()
+            .is_some_and(|store| !store.facts_only())
     }
 
     pub async fn durable_prompt(
@@ -135,17 +218,29 @@ impl AgentRuntime {
         agent: &Agent,
         request_id: &str,
     ) -> Result<Option<Prompt>, NanocodeError> {
-        match self
-            .durable_store()?
-            .turn(agent.session_id(), request_id)
-            .await
-            .map_err(catalog_error)?
-        {
+        let store = self.durable_store()?;
+        let stored = match store.facts_only() {
+            true => None,
+            false => store
+                .turn(agent.session_id(), request_id)
+                .await
+                .map_err(catalog_error)?,
+        };
+        match stored {
             Some(turn) => agent.decode_durable_prompt(turn.input).map(Some),
-            None => Ok(None),
+            None => {
+                let Some(turns) = self.gate_turns(agent.session_id()).await? else {
+                    return Ok(None);
+                };
+                Ok(TurnLog::turn(turns.log(), request_id)
+                    .await
+                    .map_err(gate_error)?
+                    .and_then(|record| record.prompt))
+            }
         }
     }
 
+    #[cfg(feature = "full")]
     pub(crate) async fn completed_after(
         &self,
         session_id: &str,
@@ -153,6 +248,18 @@ impl AgentRuntime {
     ) -> Result<Vec<String>, NanocodeError> {
         self.durable_store()?
             .completed_after(session_id, request_id)
+            .await
+            .map_err(catalog_error)
+    }
+
+    #[cfg(feature = "full")]
+    pub(crate) async fn answers_after(
+        &self,
+        session_id: &str,
+        request_id: &str,
+    ) -> Result<Option<Vec<(String, String)>>, NanocodeError> {
+        self.durable_store()?
+            .answers_after(session_id, request_id)
             .await
             .map_err(catalog_error)
     }
@@ -168,24 +275,53 @@ impl AgentRuntime {
             .map_err(catalog_error)
     }
 
-    pub async fn settle(&self, session_id: &str) -> Result<bool, NanocodeError> {
-        let Some(control) = self.delegates() else {
-            return Ok(self.pending_turns(session_id).await?.is_empty());
+    pub(crate) async fn steers_read(
+        &self,
+        session_id: &str,
+        message_ids: &[String],
+    ) -> Result<Vec<String>, NanocodeError> {
+        let Some(store) = self.inner.durability.as_ref() else {
+            return Ok(Vec::new());
         };
-        let before = control.activity(session_id).await;
-        if !before.is_quiescent() || !self.pending_turns(session_id).await?.is_empty() {
-            return Ok(false);
+        let mut read = Vec::with_capacity(message_ids.len());
+        for message_id in message_ids {
+            let answer = store
+                .steer_read(session_id, message_id)
+                .await
+                .map_err(catalog_error)?;
+            if answer == Some(true) {
+                read.push(message_id.clone());
+            }
         }
-        control
-            .persist(session_id)
-            .await
-            .map_err(|error| NanocodeError::Backend {
-                backend: "subagents",
-                source: std::sync::Arc::new(error),
-            })?;
-        let after = control.activity(session_id).await;
-        Ok(after.revision == before.revision
-            && after.is_quiescent()
-            && self.pending_turns(session_id).await?.is_empty())
+        assert!(read.len() <= message_ids.len());
+        Ok(read)
+    }
+
+    pub async fn settle(&self, session_id: &str) -> Result<bool, NanocodeError> {
+        #[cfg(feature = "full")]
+        {
+            let Some(control) = self.delegates() else {
+                return Ok(self.pending_turns(session_id).await?.is_empty());
+            };
+            let before = control.activity(session_id).await;
+            if !before.is_quiescent() || !self.pending_turns(session_id).await?.is_empty() {
+                return Ok(false);
+            }
+            control
+                .persist(session_id)
+                .await
+                .map_err(|error| NanocodeError::Backend {
+                    backend: "subagents",
+                    source: std::sync::Arc::new(error),
+                })?;
+            let after = control.activity(session_id).await;
+            Ok(after.revision == before.revision
+                && after.is_quiescent()
+                && self.pending_turns(session_id).await?.is_empty())
+        }
+        #[cfg(not(feature = "full"))]
+        {
+            Ok(self.pending_turns(session_id).await?.is_empty())
+        }
     }
 }

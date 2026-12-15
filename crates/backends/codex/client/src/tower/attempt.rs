@@ -12,7 +12,7 @@ use crate::client::{
     AgentEventKind, EventError, EventSink, Model, ResponseEvent, ResponseItem, ResponsesTransport,
     Thinking,
     pricing::ServiceTier,
-    responses::{RequestProfile, ResponseHistory, ResponsesInput, WarmupResponse},
+    responses::{Continuation, RequestProfile, ResponseHistory, ResponsesInput, WarmupResponse},
     session::state::RequestHistory,
     tower::transport_policy::SessionTransport,
 };
@@ -159,7 +159,6 @@ pub struct ResponsesAttempt {
     pub(crate) kind: ResponsesAttemptKind,
     pub(crate) call_index: Option<u32>,
     full_history: ResponseHistory,
-    incremental_history: ResponseHistory,
     incremental_start: usize,
     tail: Option<ResponseItem>,
     replay: Replay,
@@ -215,7 +214,6 @@ impl ResponsesAttempt {
             kind: ResponsesAttemptKind::Warmup,
             call_index: None,
             full_history: ResponseHistory::default(),
-            incremental_history: ResponseHistory::default(),
             incremental_start: 0,
             tail: None,
             replay: Replay::Incremental(None),
@@ -241,7 +239,6 @@ impl ResponsesAttempt {
     fn generation(
         call_index: u32,
         full_history: ResponseHistory,
-        incremental_history: ResponseHistory,
         incremental_start: usize,
         previous_response_id: Option<&str>,
         model: Model,
@@ -255,7 +252,6 @@ impl ResponsesAttempt {
             kind: ResponsesAttemptKind::Generation,
             call_index: Some(call_index),
             full_history,
-            incremental_history,
             incremental_start,
             tail: None,
             replay: Replay::after(previous_response_id),
@@ -281,7 +277,6 @@ impl ResponsesAttempt {
     fn compaction(
         call_index: u32,
         full_history: ResponseHistory,
-        incremental_history: ResponseHistory,
         incremental_start: usize,
         previous_response_id: Option<&str>,
         trigger: ResponseItem,
@@ -296,7 +291,6 @@ impl ResponsesAttempt {
             kind: ResponsesAttemptKind::Compaction,
             call_index: Some(call_index),
             full_history,
-            incremental_history,
             incremental_start,
             tail: Some(trigger),
             replay: Replay::after(previous_response_id),
@@ -336,6 +330,16 @@ impl ResponsesAttempt {
     }
 
     pub(crate) fn trace_encoded_input(&self, request: &str) {
+        self.trace_input(encoded_input(request));
+    }
+
+    pub(crate) fn traces_input(&self) -> bool {
+        self.input_trace
+            .as_ref()
+            .is_some_and(|trace| !trace.traced.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn trace_input(&self, encoded: Option<&str>) {
         let Some(trace) = &self.input_trace else {
             return;
         };
@@ -343,16 +347,11 @@ impl ResponsesAttempt {
             return;
         }
         let input = if trace.full_replay == self.is_full_replay() {
-            encoded_input(request).map(Cow::Borrowed)
+            encoded.map(Cow::Borrowed)
         } else {
-            serde_json::to_string(&ResponsesInput::history_suffix(
-                &[],
-                &self.incremental_history,
-                self.incremental_start,
-                self.tail.as_ref(),
-            ))
-            .ok()
-            .map(Cow::Owned)
+            serde_json::to_string(&self.canonical_input().after(self.sent()))
+                .ok()
+                .map(Cow::Owned)
         };
         let Some(input) = input else {
             return;
@@ -368,27 +367,36 @@ impl ResponsesAttempt {
         });
     }
 
-    pub(crate) fn input(&self) -> ResponsesInput<'_> {
+    pub(crate) fn canonical_input(&self) -> ResponsesInput<'_> {
         if matches!(
             self.kind,
             ResponsesAttemptKind::Warmup | ResponsesAttemptKind::Connect
         ) {
             return ResponsesInput::new(self.profile.prefix(), &[], None);
         }
-        if self.is_full_replay() {
-            ResponsesInput::history(
-                self.profile.prefix(),
-                &self.full_history,
-                self.tail.as_ref(),
-            )
-        } else {
-            ResponsesInput::history_suffix(
-                &[],
-                &self.incremental_history,
-                self.incremental_start,
-                self.tail.as_ref(),
-            )
-        }
+        ResponsesInput::history(
+            self.profile.prefix(),
+            &self.full_history,
+            self.tail.as_ref(),
+        )
+    }
+
+    fn sent(&self) -> usize {
+        self.profile.prefix().len() + self.incremental_start
+    }
+
+    pub(crate) fn continuation(&self) -> Option<Continuation<'_>> {
+        self.previous_response_id()
+            .map(|previous_response_id| Continuation {
+                previous_response_id,
+                sent: self.sent(),
+            })
+    }
+
+    pub(crate) fn input(&self) -> ResponsesInput<'_> {
+        let canonical = self.canonical_input();
+        self.continuation()
+            .map_or(canonical, |continuation| canonical.after(continuation.sent))
     }
 
     pub(crate) fn freeform_calls(
@@ -397,12 +405,7 @@ impl ResponsesAttempt {
     ) -> Option<crate::client::transport::freeform::FreeformCalls> {
         gateway.filter(|gateway| gateway.sends_custom_tools_as_functions(self.model))?;
         Some(crate::client::transport::freeform::FreeformCalls::new(
-            ResponsesInput::history(
-                self.profile.prefix(),
-                &self.full_history,
-                self.tail.as_ref(),
-            )
-            .iter(),
+            self.canonical_input().iter(),
         ))
     }
 
@@ -509,9 +512,13 @@ impl ResponsesAttempt {
         self.replay = Replay::Full;
     }
 
-    pub(crate) fn prepare_transport_fallback(&mut self) {
+    pub(crate) fn prepare_transport_fallback(&mut self, store_responses: bool) {
         self.attempt = 1;
-        self.replay = Replay::Full;
+        if !store_responses
+            || crate::sim::mutated(crate::sim::Mutation::StoredWsRenewalDropsContinuation)
+        {
+            self.force_full_replay();
+        }
     }
 
     pub(crate) fn effective_transport(&self, preferred: ResponsesTransport) -> ResponsesTransport {
@@ -529,9 +536,14 @@ impl ResponsesAttempt {
     pub(crate) fn force_full_replay(&mut self) {
         self.replay = Replay::Full;
     }
+
+    pub fn prepare_transport_fallback_for_sim(&mut self, store_responses: bool) -> bool {
+        self.prepare_transport_fallback(store_responses);
+        self.is_full_replay()
+    }
 }
 
-fn encoded_input(request: &str) -> Option<&str> {
+pub(crate) fn encoded_input(request: &str) -> Option<&str> {
     const INPUT_KEY: &str = "\"input\":";
     let start = request.find(INPUT_KEY)? + INPUT_KEY.len();
     let mut deserializer = serde_json::Deserializer::from_str(&request[start..]);
@@ -731,7 +743,6 @@ impl ResponsesAttemptFactory {
         let mut attempt = ResponsesAttempt::generation(
             call_index,
             history.full.clone(),
-            history.incremental.clone(),
             history.incremental_start,
             history.previous_response_id.as_deref(),
             model,
@@ -758,7 +769,6 @@ impl ResponsesAttemptFactory {
         let mut attempt = ResponsesAttempt::compaction(
             call_index,
             history.full.clone(),
-            history.incremental.clone(),
             history.incremental_start,
             history.previous_response_id.as_deref(),
             trigger,

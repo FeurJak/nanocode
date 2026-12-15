@@ -104,6 +104,7 @@ pub(super) struct CompactionEffort {
 pub(super) struct CompactionContext<'a> {
     pub(super) snapshot: Option<&'a ContextSnapshot>,
     pub(super) phase: CompactionPhase,
+    pub(super) has_subagents: bool,
 }
 
 impl ModelRun {
@@ -112,7 +113,12 @@ impl ModelRun {
         self.config
             .auto_compact_token_limit
             .map(|limit| limit.min(window))
-            .or(Some(compaction::context_window_compact_token_limit(window)))
+            .or_else(|| {
+                Some(compaction::default_auto_compact_token_limit(
+                    self.model.as_str(),
+                    window,
+                ))
+            })
     }
 
     pub(super) fn compaction_effort(
@@ -140,7 +146,11 @@ impl ModelRun {
         factory: &ResponsesAttemptFactory,
         context: CompactionContext<'_>,
     ) -> Result<bool> {
-        let CompactionContext { snapshot, phase } = context;
+        let CompactionContext {
+            snapshot,
+            phase,
+            has_subagents,
+        } = context;
         if let Some(policy) = self.config.working_state {
             conversation.managed.apply_working_state(policy);
         }
@@ -171,14 +181,30 @@ impl ModelRun {
                     detail: "mid-turn compaction is missing its context snapshot",
                 })?;
                 let canonical_context = snapshot.full_item();
+                let budget = self.turn_budget(conversation, BudgetPhase::Compact)?;
                 conversation.install_mid_turn_compaction(
                     item,
-                    developer_context(&self.config),
+                    developer_context(&self.config, self.thinking, has_subagents),
                     canonical_context,
                     factory.profile().prefix(),
                 );
+                if let Some(item) = budget {
+                    conversation.append([item]);
+                }
             }
         }
+        super::facts::fact_compaction(
+            self.execution_steps.as_ref(),
+            factory.profile().logical_turn(),
+            self.defaults,
+            &sent_history(
+                &conversation.managed.generation_request(),
+                self.model,
+                &self.config,
+            ),
+            matches!(phase, CompactionPhase::PreTurn),
+        )
+        .await?;
         self.force_compaction = false;
         Ok(true)
     }
@@ -460,7 +486,7 @@ impl ModelRun {
                 model.wire_thinking(effort.effort),
             ));
         }
-        let history = evict_images(&history, model);
+        let history = sent_history(&history, model, &self.config);
         let started_at = Instant::now();
         self.stats.compactions += 1;
         self.events.emit(
@@ -472,12 +498,12 @@ impl ModelRun {
                 previous_response_id: history.previous_response_id(),
             },
         )?;
-        let local = !compaction::remote_compaction(model.as_str());
-        let build = |history: &RequestHistory| {
+        let mut local = !compaction::remote_compaction(model.as_str());
+        let build = |history: &RequestHistory, use_local: bool| {
             factory.compaction(
                 after_model_call_index,
                 history,
-                if local {
+                if use_local {
                     compaction::local_trigger()
                 } else {
                     compaction::trigger()
@@ -489,7 +515,7 @@ impl ModelRun {
         };
         let span = compaction_span(
             after_model_call_index,
-            build(&history).input_item_count(),
+            build(&history, local).input_item_count(),
             effort.effort,
         );
         let trace = trace_content_enabled().then(|| span.clone());
@@ -525,7 +551,7 @@ impl ModelRun {
             } else {
                 let mut history = history;
                 let success = loop {
-                    let request = build(&inline_images(&images, history.clone()).await?)
+                    let request = build(&inline_images(&images, history.clone()).await?, local)
                         .with_input_trace(trace.clone());
                     match self.client.execute(request).instrument(span.clone()).await {
                         Ok(success) => break success,
@@ -534,14 +560,31 @@ impl ModelRun {
                             let Some(source) = error.responses_error() else {
                                 return Err(error);
                             };
-                            if local
-                                && source.is_context_window_exceeded()
-                                && history.remove_first_item()
-                            {
+                            if source.is_context_window_exceeded() && history.remove_first_item() {
                                 continue;
                             }
                             if source.retry_advice().is_some() {
                                 return Err(error);
+                            }
+                            if !local
+                                && !source.is_misalignment_policy_violation()
+                                && !error.requires_image_repair()
+                                && matches!(
+                                    source,
+                                    ResponsesError::HttpRejected {
+                                        status: 400 | 404 | 405 | 422 | 501,
+                                        ..
+                                    } | ResponsesError::GatewayUnsupported { .. }
+                                )
+                            {
+                                nanocode_trace::warn!(
+                                    target: "nanocode",
+                                    after_model_call_index,
+                                    error = %source,
+                                    "remote compaction endpoint rejected request; falling back to local compaction"
+                                );
+                                local = true;
+                                continue;
                             }
                             let requires_session_stop = source.is_misalignment_policy_violation();
                             let recovery = if error.requires_image_repair() {

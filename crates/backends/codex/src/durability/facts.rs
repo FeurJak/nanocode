@@ -1,8 +1,10 @@
 use std::{future::Future, pin::Pin, sync::Arc};
 
 use nanocode_agent_core::{NanocodeError, Result};
-use nanocode_durability::facts::{FactLog, Folded, OwnedFact, commit_fact, fold_facts};
-use nanocode_sync::{future, mpsc, oneshot};
+use nanocode_durability::facts::{
+    FactLog, FoldError, Folded, OwnedFact, commit_fact, commit_fact_with, fold_facts,
+};
+use nanocode_sync::{Slot, future, mpsc, oneshot};
 
 use super::{CodexDecision, fold::CodexFold};
 
@@ -16,6 +18,9 @@ type Job = Box<dyn for<'a> FnOnce(&'a mut Owner) -> Work<'a, ()> + Send>;
 #[doc(hidden)]
 pub struct CodexFacts {
     jobs: mpsc::UnboundedSender<Job>,
+    only: bool,
+    reconciles: bool,
+    replay: Slot<String>,
 }
 
 struct Owner {
@@ -35,7 +40,8 @@ async fn serve(mut owner: Owner, mut jobs: mpsc::UnboundedReceiver<Job>) {
     while let Some(job) = jobs.recv().await {
         job(&mut owner).await;
     }
-    if let Some(folded) = owner.folded.take()
+    if owner.log.remembers()
+        && let Some(folded) = owner.folded.take()
         && let Ok(snapshot) = folded.snapshot()
     {
         owner.log.remember(snapshot);
@@ -82,11 +88,72 @@ impl Owner {
 
     async fn commit(&mut self, fact: OwnedFact<CodexDecision>) -> Result<u64> {
         let folded = self.taken().await?;
-        let (folded, seq) = commit_fact(&*self.log, folded, fact)
+        let at = folded.seq();
+        let again = fact.clone();
+        let refused = match commit_fact(&*self.log, folded, fact).await {
+            Ok((folded, seq)) => {
+                self.folded = Some(folded);
+                return Ok(seq);
+            }
+            Err(error) => error,
+        };
+        if !matches!(refused, nanocode_durability::StoreError::NotCommitted(_))
+            || crate::sim::mutated(crate::sim::Mutation::FactsStaleFoldKept)
+        {
+            return Err(store_error(refused));
+        }
+        let folded = fold_facts::<CodexFold>(&*self.log)
+            .await
+            .map_err(store_error)?;
+        if folded.seq() == at {
+            self.folded = Some(folded);
+            return Err(store_error(refused));
+        }
+        let (folded, seq) = commit_fact(&*self.log, folded, again)
             .await
             .map_err(store_error)?;
         self.folded = Some(folded);
         Ok(seq)
+    }
+
+    async fn commit_with(
+        &mut self,
+        decide: impl FnOnce(
+            &CodexFold,
+        ) -> std::result::Result<Option<OwnedFact<CodexDecision>>, FoldError>
+        + Send
+        + 'static,
+    ) -> Result<Option<u64>> {
+        let folded = self.taken().await?;
+        let (folded, seq) = commit_fact_with(&*self.log, folded, decide)
+            .await
+            .map_err(store_error)?;
+        self.folded = Some(folded);
+        Ok(seq)
+    }
+
+    async fn close(&mut self) -> Result<()> {
+        if !self.log.persists() {
+            return Ok(());
+        }
+        let Some(folded) = self.folded.take() else {
+            return Ok(());
+        };
+        let folded = match commit_fact_with(&*self.log, folded, |_| Ok(None::<OwnedFact<_>>)).await
+        {
+            Ok((folded, _)) => folded,
+            Err(nanocode_durability::StoreError::NotCommitted(_)) => {
+                fold_facts::<CodexFold>(&*self.log)
+                    .await
+                    .map_err(store_error)?
+            }
+            Err(error) => return Err(store_error(error)),
+        };
+        let snapshot = folded
+            .snapshot()
+            .map_err(|error| NanocodeError::InvalidExecutionPolicy(error.to_string()))?;
+        self.folded = Some(folded);
+        self.log.persist(snapshot).await.map_err(store_error)
     }
 
     async fn refresh(&mut self) -> Result<()> {
@@ -100,13 +167,44 @@ impl Owner {
 
 impl CodexFacts {
     #[doc(hidden)]
-    pub async fn open(log: Arc<dyn FactLog>) -> Result<Self> {
-        let folded = fold_facts::<CodexFold>(&*log).await.map_err(store_error)?;
-        let jobs = spawn(Owner {
-            log,
-            folded: Some(folded),
-        })?;
-        Ok(Self { jobs })
+    pub fn open(log: Arc<dyn FactLog>) -> Result<Self> {
+        let reconciles = log.reconciles();
+        let jobs = spawn(Owner { log, folded: None })?;
+        Ok(Self {
+            jobs,
+            only: false,
+            reconciles,
+            replay: Slot::new(None),
+        })
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn keeping_only_facts(mut self, only: bool) -> Self {
+        self.only = only;
+        self
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn keeps_only_facts(&self) -> bool {
+        self.only
+    }
+
+    pub(crate) const fn reconciles(&self) -> bool {
+        self.reconciles
+    }
+
+    pub(crate) fn replay_model(&self, recorded: String) {
+        drop(self.replay.put(recorded));
+    }
+
+    pub(crate) fn take_replay(&self) -> Option<String> {
+        self.replay.take()
+    }
+
+    pub(crate) fn replays(&self) -> bool {
+        !self.replay.is_empty()
     }
 
     async fn run<R: Send + 'static>(
@@ -136,6 +234,13 @@ impl CodexFacts {
         replied.await.map_err(|_| stopped())
     }
 
+    pub(crate) async fn holds(&self, input: nanocode_durability::facts::InputKind) -> Result<bool> {
+        self.run(move |owner| {
+            Box::pin(async move { owner.log.holds(&input).await.map_err(store_error) })
+        })
+        .await?
+    }
+
     #[doc(hidden)]
     pub async fn read<R: Send + 'static>(
         &self,
@@ -162,7 +267,23 @@ impl CodexFacts {
         self.run(move |owner| Box::pin(owner.commit(fact))).await?
     }
 
+    pub(crate) async fn commit_with(
+        &self,
+        decide: impl FnOnce(
+            &CodexFold,
+        ) -> std::result::Result<Option<OwnedFact<CodexDecision>>, FoldError>
+        + Send
+        + 'static,
+    ) -> Result<Option<u64>> {
+        self.run(move |owner| Box::pin(owner.commit_with(decide)))
+            .await?
+    }
+
     pub(crate) async fn refresh(&self) -> Result<()> {
         self.run(|owner| Box::pin(owner.refresh())).await?
+    }
+
+    pub(crate) async fn close(&self) -> Result<()> {
+        self.run(|owner| Box::pin(owner.close())).await?
     }
 }

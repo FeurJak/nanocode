@@ -10,12 +10,11 @@ use nanocode_agent_core::{
         LifecycleBackend, ParkedCall, TurnBoundary,
     },
     events::{AgentEventKind, AgentEventPublisher, AgentEvents},
-    input::{Prompt, PromptInput, UserInput},
+    input::{Prompt, PromptInput},
 };
-use nanocode_backend_antigravity_client::{Client, Content, ExplicitCache, FunctionCall, Part};
-use nanocode_backend_antigravity_tools::Engine;
+use nanocode_backend_antigravity_client::{Client, Content, FunctionCall, Part};
 use nanocode_durability::{DurableOwner, EncodedPayload, agent_error};
-use nanocode_sync::{Atom, Signal};
+use nanocode_sync::{Atom, Signal, watch};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use std::collections::BTreeMap;
@@ -30,13 +29,11 @@ pub struct Config {
     pub profile: Profile,
     pub prefix: Prefix,
     pub ids: Ids,
-    pub engine: Engine,
     pub nano: NanoTools,
     pub model: ModelSelection,
     pub thinking: Thinking,
     pub session: String,
     pub host_context: Option<Arc<str>>,
-    pub cache: Option<Arc<ExplicitCache>>,
     pub logs: Option<PathBuf>,
     pub notice: Option<String>,
     pub durable: Option<DurableOwner>,
@@ -47,6 +44,12 @@ pub struct Config {
     pub handle: nanocode_agent_core::AgentHandle,
     pub committed: bool,
     pub facts: Option<crate::facts::AntigravityFacts>,
+    pub host_reinvokes_root: bool,
+    pub steer_preempts_model: bool,
+    pub tool_result_clearing: Option<(u32, u64)>,
+    pub images: nanocode_tool_host::image::ImageHistory,
+    pub pinned_template: crate::fold::PinnedTemplate,
+    pub pending_system_notice: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -76,7 +79,7 @@ pub(crate) struct Progress {
 
 #[derive(Clone, Default)]
 pub struct State {
-    pub(crate) contents: Vec<Content>,
+    pub(crate) contents: Arc<Vec<Content>>,
     pub(crate) step: u64,
     pub(crate) calls: u64,
     pub(crate) streak: u32,
@@ -87,7 +90,7 @@ pub struct State {
     pub(crate) executions: u64,
     pub(crate) operation: Option<String>,
     pub(crate) progress: Progress,
-    pub(crate) transcript: Vec<Content>,
+    pub(crate) transcript: Option<Vec<Content>>,
 }
 
 pub(crate) const OPEN: u8 = 0;
@@ -99,6 +102,8 @@ pub(crate) type Job = Box<dyn FnOnce() -> BackendFuture<()> + Send>;
 #[derive(Clone)]
 pub(crate) struct Steer {
     pub(crate) index: Option<u32>,
+    pub(crate) after: Option<u32>,
+    pub(crate) bound: Option<u32>,
     pub(crate) id: Option<String>,
     pub(crate) prompt: Prompt,
 }
@@ -109,13 +114,15 @@ pub(crate) struct Turn {
     pub(crate) host_context: Arc<str>,
     pub(crate) pending: bool,
     pub(crate) automatic: bool,
-    pub(crate) cancel_on_admission: bool,
     pub(crate) cancel: Signal,
     pub(crate) stop: Signal,
     pub(crate) started: AtomicBool,
     pub(crate) accepting: AtomicBool,
     pub(crate) calls: AtomicU32,
+    pub(crate) steered: AtomicU32,
     pub(crate) steers: Atom<Vec<Steer>>,
+    pub(crate) preempt: watch::Sender<u64>,
+    pub(crate) carried: Vec<(String, Prompt)>,
     pub(crate) settled: Signal,
     pub(crate) events: AgentEventPublisher,
 }
@@ -128,12 +135,15 @@ pub(crate) struct Inner {
     pub(crate) thinking: Atom<Thinking>,
     pub(crate) turns: Atom<BTreeMap<u64, Arc<Turn>>>,
     pub(crate) jobs: nanocode_sync::mpsc::UnboundedSender<Job>,
+    pub(crate) steer_jobs: nanocode_sync::mpsc::UnboundedSender<Job>,
     pub(crate) life: AtomicU8,
     pub(crate) noticed: AtomicBool,
     pub(crate) notices: Atom<Vec<String>>,
+    pub(crate) pending_system_notice: Atom<Option<String>>,
     pub(crate) initialized: AtomicBool,
     pub(crate) pages: nanocode_sync::Slot<crate::pages::Pages>,
     pub(crate) auto_compact: Atom<Option<u64>>,
+    pub(crate) unplaced: nanocode_sync::Slot<Vec<(String, String)>>,
 }
 
 pub struct Driver {
@@ -150,26 +160,25 @@ pub(crate) fn emit(events: &AgentEventPublisher, kind: AgentEventKind, mut value
         );
     }
     if let Ok(raw) = RawValue::from_string(value.to_string()) {
-        drop(events.publish_next(kind, Arc::from(raw)));
+        drop(events.publish_next(kind, raw.into()));
     }
 }
 
 pub(crate) fn prompt_text(input: &PromptInput) -> String {
-    match input {
-        PromptInput::Text(text) => text.clone(),
-        PromptInput::Content(items) => items
-            .iter()
-            .filter_map(|item| match item {
-                UserInput::Text { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-    }
+    crate::images::prompt_text(input)
 }
 
 pub(crate) fn response(call: &FunctionCall, key: &str, body: String) -> Part {
-    let mut part = Part::response(call.name.clone(), key, body);
+    response_with_parts(call, key, body, Vec::new())
+}
+
+pub(crate) fn response_with_parts(
+    call: &FunctionCall,
+    key: &str,
+    body: String,
+    parts: Vec<Part>,
+) -> Part {
+    let mut part = Part::response_with_parts(call.name.clone(), key, body, parts);
     if let Some(response) = part.function_response.as_mut() {
         response.id.clone_from(&call.id);
     }
@@ -178,8 +187,17 @@ pub(crate) fn response(call: &FunctionCall, key: &str, body: String) -> Part {
 
 impl State {
     pub(crate) fn push(&mut self, content: Content) {
-        self.transcript.push(content.clone());
-        self.contents.push(content);
+        if let Some(transcript) = self.transcript.as_mut() {
+            transcript.push(content.clone());
+        }
+        let contents = Arc::make_mut(&mut self.contents);
+        if crate::sim::mutated(crate::sim::Mutation::ContentsCopied) {
+            for content in contents.iter_mut() {
+                let parts = (*content.parts).clone();
+                content.parts = Arc::new(parts);
+            }
+        }
+        contents.push(content);
     }
 
     pub(crate) fn settle(&mut self) {
@@ -197,8 +215,7 @@ impl State {
         }
         let contents: Vec<Content> = payload
             .get("contents")
-            .cloned()
-            .map(serde_json::from_value)
+            .map(Vec::<Content>::deserialize)
             .transpose()
             .map_err(invalid)?
             .unwrap_or_default();
@@ -233,8 +250,8 @@ impl State {
             .unwrap_or(!contents.is_empty());
         Ok(Self {
             settings_sent,
-            transcript: contents.clone(),
-            contents,
+            transcript: None,
+            contents: Arc::new(contents),
             step: number("step"),
             calls: number("calls"),
             streak,
@@ -334,6 +351,25 @@ impl Inner {
         }
     }
 
+    pub(crate) fn facts_only(&self) -> bool {
+        self.config
+            .facts
+            .as_ref()
+            .is_some_and(crate::facts::AntigravityFacts::keeps_only_facts)
+    }
+
+    pub(crate) async fn pin_facts(&self) -> Result<()> {
+        let Some(facts) = self
+            .config
+            .facts
+            .as_ref()
+            .filter(|facts| facts.keeps_only_facts())
+        else {
+            return Ok(());
+        };
+        facts.pin().await
+    }
+
     pub(crate) async fn write<T, F, Fut>(
         &self,
         state: &State,
@@ -343,6 +379,10 @@ impl Inner {
         F: FnOnce(EncodedPayload) -> Fut,
         Fut: std::future::Future<Output = nanocode_durability::Result<T>>,
     {
+        if self.facts_only() {
+            let unset = EncodedPayload::encode(&Value::Null).map_err(agent_error)?;
+            return Ok(write(unset).await);
+        }
         let (mut pages, held) = match self.pages.take() {
             Some(pages) => (pages, true),
             None => (crate::pages::Pages::default(), false),
@@ -406,23 +446,37 @@ impl Driver {
                 job().await;
             }
         });
+        let (steer_jobs, mut steer_queue) = nanocode_sync::mpsc::unbounded_channel::<Job>();
+        nanocode_platform::spawn(async move {
+            while let Some(job) = steer_queue.recv().await {
+                job().await;
+            }
+        });
         let profile = config.profile.clone();
         let thinking = config.thinking;
+        let pending_system_notice = config.pending_system_notice.clone();
+        let fresh = State {
+            transcript: config.logs.is_some().then(Vec::new),
+            ..State::default()
+        };
         Self {
             inner: Arc::new(Inner {
                 config,
-                state: Atom::default(),
-                settled: Atom::default(),
+                state: Atom::new(fresh.clone()),
+                settled: Atom::new(fresh),
                 profile: Atom::new(profile),
                 thinking: Atom::new(thinking),
                 turns: Atom::default(),
                 jobs,
+                steer_jobs,
                 life: AtomicU8::new(OPEN),
+                pending_system_notice: Atom::new(pending_system_notice),
                 noticed: AtomicBool::new(false),
                 notices: Atom::default(),
                 initialized: AtomicBool::new(false),
                 pages: nanocode_sync::Slot::new(Some(crate::pages::Pages::default())),
                 auto_compact: Atom::default(),
+                unplaced: nanocode_sync::Slot::default(),
             }),
         }
     }
@@ -430,6 +484,12 @@ impl Driver {
     pub fn restore_payload(self, payload: &Value) -> Result<Self> {
         let mut state = State::restored(payload)?;
         state.settle();
+        state.transcript = self
+            .inner
+            .config
+            .logs
+            .is_some()
+            .then(|| state.contents.to_vec());
         if let Some(thinking) = payload
             .get("thinking")
             .filter(|thinking| !thinking.is_null())
@@ -443,6 +503,14 @@ impl Driver {
         self.inner.state.set(state.clone());
         self.inner.settled.set(state);
         Ok(self)
+    }
+
+    pub(crate) fn restore_facts(self, mut resumed: crate::fold::Resumed) -> Self {
+        self.inner.unplaced.put(std::mem::take(&mut resumed.steers));
+        let state = self.inner.folded(resumed, None);
+        self.inner.state.set(state.clone());
+        self.inner.settled.set(state);
+        self
     }
 
     pub fn seed_notice(&self, text: &str) {
@@ -515,29 +583,47 @@ impl LifecycleBackend for Driver {
             .map(|_| Persistence::durable(self.inner.config.session.clone()))
     }
 
-    fn submit(&self, prompt: BackendPrompt) -> BackendFuture<Result<BackendTurn>> {
+    fn submit(&self, mut prompt: BackendPrompt) -> BackendFuture<Result<BackendTurn>> {
         let inner = Arc::clone(&self.inner);
-        Box::pin(async move { inner.admit(prompt).await })
+        Box::pin(async move {
+            crate::images::store_prompt_images(&inner.config.images, &mut prompt.prompt).await?;
+            for (_, carried) in &mut prompt.carried_steers {
+                crate::images::store_prompt_images(&inner.config.images, carried).await?;
+            }
+            inner.admit(prompt).await
+        })
     }
 
-    fn route(&self, prompt: BackendPrompt) -> BackendFuture<Result<BackendPromptRoute>> {
+    fn route(&self, mut prompt: BackendPrompt) -> BackendFuture<Result<BackendPromptRoute>> {
         let inner = Arc::clone(&self.inner);
-        Box::pin(async move { inner.route(prompt).await })
+        Box::pin(async move {
+            crate::images::store_prompt_images(&inner.config.images, &mut prompt.prompt).await?;
+            for (_, carried) in &mut prompt.carried_steers {
+                crate::images::store_prompt_images(&inner.config.images, carried).await?;
+            }
+            inner.route(prompt).await
+        })
     }
 
-    fn steer(&self, key: BackendTurnKey, prompt: Prompt) -> BackendFuture<Result<()>> {
+    fn steer(&self, key: BackendTurnKey, mut prompt: Prompt) -> BackendFuture<Result<()>> {
         let inner = Arc::clone(&self.inner);
-        Box::pin(async move { inner.steer(key.0, None, prompt).await })
+        Box::pin(async move {
+            crate::images::store_prompt_images(&inner.config.images, &mut prompt).await?;
+            inner.steer(key.0, None, prompt).await
+        })
     }
 
     fn steer_with_id(
         &self,
         key: BackendTurnKey,
         id: String,
-        prompt: Prompt,
+        mut prompt: Prompt,
     ) -> BackendFuture<Result<()>> {
         let inner = Arc::clone(&self.inner);
-        Box::pin(async move { inner.steer(key.0, Some(id), prompt).await })
+        Box::pin(async move {
+            crate::images::store_prompt_images(&inner.config.images, &mut prompt).await?;
+            inner.steer(key.0, Some(id), prompt).await
+        })
     }
 
     fn withdraw_steer(&self, key: BackendTurnKey, id: String) -> BackendFuture<Result<bool>> {
@@ -548,13 +634,17 @@ impl LifecycleBackend for Driver {
     fn steer_receipt(
         &self,
         id: String,
-        prompt: Prompt,
+        mut prompt: Prompt,
     ) -> BackendFuture<Result<SteerReceiptStatus>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
-            match &inner.config.durable {
-                Some(owner) => owner.steer_receipt(id, &prompt).await.map_err(agent_error),
-                None => Ok(SteerReceiptStatus::Unknown),
+            crate::images::store_prompt_images(&inner.config.images, &mut prompt).await?;
+            match (&inner.config.durable, &inner.config.facts) {
+                (Some(owner), Some(facts)) if facts.keeps_only_facts() => {
+                    crate::steers::receipt(owner, facts, id, &prompt).await
+                }
+                (Some(owner), _) => owner.steer_receipt(id, &prompt).await.map_err(agent_error),
+                (None, _) => Ok(SteerReceiptStatus::Unknown),
             }
         })
     }
@@ -564,6 +654,16 @@ impl LifecycleBackend for Driver {
         Box::pin(async move {
             match &inner.config.durable {
                 Some(owner) => owner.unfinished_operation(id).await.map_err(agent_error),
+                None => Ok(false),
+            }
+        })
+    }
+
+    fn finished_request(&self, id: String) -> BackendFuture<Result<bool>> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            match &inner.config.durable {
+                Some(owner) => owner.finished_operation(id).await.map_err(agent_error),
                 None => Ok(false),
             }
         })
@@ -642,8 +742,18 @@ impl LifecycleBackend for Driver {
         })
     }
 
-    fn set_fast_mode(&self, _enabled: bool) -> BackendFuture<Result<()>> {
-        done()
+    fn set_fast_mode(&self, enabled: bool) -> BackendFuture<Result<()>> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            if inner.life() != OPEN {
+                return Err(NanocodeError::AgentStopped);
+            }
+            inner
+                .config
+                .model
+                .capabilities(ModelTransport::Native)
+                .check_fast_mode(enabled)
+        })
     }
 
     fn compact(&self) -> BackendFuture<Result<()>> {

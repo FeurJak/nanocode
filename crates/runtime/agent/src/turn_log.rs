@@ -69,12 +69,31 @@ impl<T> Guarded<T> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Dispatch {
+    Undispatched,
+    Dispatched,
+    Untracked,
+}
+
 pub trait TurnLog: EventLog {
     fn turn<'a>(&'a self, request_id: &'a str) -> Logged<'a, Option<TurnRecord>>;
 
     fn pending(&self) -> Logged<'_, Vec<TurnRecord>>;
 
     fn start<'a>(&'a self, request_id: &'a str) -> Logged<'a, Option<Started>>;
+
+    fn start_unacked<'a>(&'a self, request_id: &'a str) -> Logged<'a, Option<Started>> {
+        self.start(request_id)
+    }
+
+    fn acknowledge(&self) -> Logged<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn acknowledge_start<'a>(&'a self, _request_id: &'a str) -> Logged<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
 
     fn finish<'a>(
         &'a self,
@@ -110,5 +129,9 @@ pub trait TurnLog: EventLog {
                 "this log does not edit queued requests".into(),
             ))
         })
+    }
+
+    fn dispatch<'a>(&'a self, _request_id: &'a str) -> Logged<'a, Dispatch> {
+        Box::pin(async { Ok(Dispatch::Untracked) })
     }
 }

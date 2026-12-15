@@ -11,7 +11,7 @@ pub(super) fn compact(this: &Driver) -> BackendFuture<Result<()>> {
             let cleanup_cancellation = cancellation.clone();
             let admitted = Arc::clone(&state);
             let result = admitted
-                .session
+                .session()
                 .admit(move || {
                     Box::pin(async move {
                         state.compaction_cancel.set(Some(cancellation.clone()));
@@ -31,7 +31,7 @@ pub(super) fn compact(this: &Driver) -> BackendFuture<Result<()>> {
                             }
                             notified.await;
                         }
-                        let mut conversation = state.conversation.lend().await?;
+                        let mut conversation = state.lend_conversation().await?;
                         compact_held(Arc::clone(&state), &mut conversation, cancellation).await
                     })
                 })
@@ -84,7 +84,7 @@ pub(super) fn submit(
         let task = async move {
             let admitted = Arc::clone(&state);
             let result = state
-                .session
+                .session()
                 .admit(move || Box::pin(admit_prompt(admitted, request)))
                 .await
                 .and_then(std::convert::identity)
@@ -103,7 +103,9 @@ async fn admit_prompt(state: Arc<State>, mut request: BackendPrompt) -> Result<A
     }
     let resolution = crate::prompt::ImageResolution::of(&state.model());
     let Some(policy) = state.policy.clone() else {
-        if request.request_id.is_some() {
+        if request.request_id.is_some()
+            && crate::sim::mutated(crate::sim::Mutation::IdentifiedRefused)
+        {
             return Err(unsupported(
                 "Claude request_id requires an attached durability policy",
             ));
@@ -232,7 +234,7 @@ pub(super) fn shutdown(this: &Driver) -> BackendFuture<Result<()>> {
         }
         let admitted = Arc::clone(&state);
         state
-            .session
+            .session()
             .admit(move || {
                 Box::pin(async move {
                     let state = admitted;
@@ -259,7 +261,7 @@ pub(super) fn shutdown(this: &Driver) -> BackendFuture<Result<()>> {
                             .iter()
                             .any(|hook| hook.handles_lifecycle(&end_event))
                     {
-                        let mut conversation = state.conversation.lend().await?;
+                        let mut conversation = state.lend_conversation().await?;
                         end_session(Arc::clone(&state), &mut conversation).await?;
                     }
                     state.release_local().await
@@ -285,7 +287,7 @@ pub(super) fn route(
         }
         let owner = Arc::clone(&state);
         let accepted = state
-            .steering
+            .steering()
             .run(move |turns| {
                 Box::pin(async move {
                     if let (Some(policy), Some(id)) = (&owner.policy, &request_id)
@@ -335,7 +337,7 @@ pub(super) fn cancel(this: &Driver, key: BackendTurnKey) -> BackendFuture<Result
                 .cancel();
         }
         state
-            .steering
+            .steering()
             .call(move |turns| {
                 if let Some(turn) = turns.get_mut(&key) {
                     turn.accepting = false;

@@ -1,5 +1,6 @@
 use std::{borrow::Cow, collections::BTreeMap};
 
+#[cfg(feature = "full")]
 use nanocode_subagents::{AgentId, AgentUpdate, ScopedAgentUpdate};
 use serde::{Serialize, Serializer, de::Error as _, ser::SerializeMap};
 use serde_json::{
@@ -40,6 +41,7 @@ impl Serialize for Stored<'_> {
                 )?;
                 map.end()
             }
+            #[cfg(feature = "full")]
             (
                 SessionEvent::Subagent(ScopedAgentUpdate {
                     detach,
@@ -66,17 +68,20 @@ impl Serialize for Stored<'_> {
                 )?;
                 map.end()
             }
+            #[cfg(feature = "full")]
             (event, _) => event.serialize(serializer),
         }
     }
 }
 
+#[cfg(feature = "full")]
 struct ChildEvent<'a> {
     id: &'a AgentId,
     parent: Option<AgentId>,
     event: Event<'a>,
 }
 
+#[cfg(feature = "full")]
 impl Serialize for ChildEvent<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(Some(4))?;

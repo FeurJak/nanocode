@@ -4,7 +4,7 @@ use super::*;
 pub(super) fn prepare<'a>(
     args: &'a SessionArgs,
     clients: ModelClients,
-    notify: &'a mut (dyn FnMut(&str) + Send),
+    notify: &'a mut (dyn FnMut(&str) -> Result<()> + Send),
     headless: bool,
 ) -> nanocode_sync::future::BoxFuture<'a, Result<Prepared>> {
     Box::pin(async move {
@@ -45,6 +45,7 @@ pub(super) fn prepare<'a>(
         let requested_harness = args
             .harness
             .or_else(|| saved_harness.filter(|_| args.model.is_none()));
+        let pi = requested_harness == Some(crate::HarnessArg::Pi);
         let antigravity = match requested_harness {
             Some(harness) => harness == crate::HarnessArg::Antigravity,
             None => requested_model
@@ -52,6 +53,7 @@ pub(super) fn prepare<'a>(
                 .is_some_and(|model| model.starts_with("gemini-")),
         };
         if !antigravity
+            && !pi
             && requested_model
                 .as_deref()
                 .is_none_or(|model| clients.resolve(model).is_err())
@@ -59,6 +61,14 @@ pub(super) fn prepare<'a>(
             clients.listed().await?;
         }
         let (route, model) = match (&requested_model, requested_harness) {
+            (model, _) if pi => (
+                host::Route::Native,
+                nanocode::pi::PiHarness::selection(
+                    model
+                        .clone()
+                        .unwrap_or_else(|| nanocode::pi::DEFAULT_MODEL.to_owned()),
+                ),
+            ),
             (model, _) if antigravity => (
                 host::Route::Native,
                 nanocode::antigravity::AntigravityHarness::selection(
@@ -78,7 +88,7 @@ pub(super) fn prepare<'a>(
                         None => error,
                     })?;
                 let model = match harness {
-                    Some(harness) if host::follows_harness(route, &model) => {
+                    Some(harness) if host::follows_harness(route, &model, &family(harness)) => {
                         host::on_harness(&model, &family(harness))
                     }
                     _ => model,
@@ -145,15 +155,11 @@ pub(super) fn prepare<'a>(
         model
             .capabilities(nanocode::ModelTransport::Native)
             .check_service_tier(tier)?;
-        let (store, archiver) = if args.ephemeral {
+        let (store, gates) = if args.ephemeral {
             (None, None)
         } else {
-            let (store, archiver) = if headless {
-                host::open_headless_store(&home).await?
-            } else {
-                host::open_store(&home).await?
-            };
-            (Some(store), Some(archiver))
+            let (store, gates) = host::open_gate_store(&home, &model, headless).await?;
+            (Some(store), Some(gates))
         };
         nanocode::codex_tools::apply_patch::set_lenient_matching(args.lenient_patches);
         if let Some(min_wait_ms) = args.min_wait_ms {
@@ -192,10 +198,14 @@ pub(super) fn prepare<'a>(
                     workspace.clone(),
                 ))
             });
+        let tab_notice = runner_configs.tab.as_deref().map(host::tab_notice);
+        if let Some(message) = &tab_notice {
+            notify(message)?;
+        }
         let config = HostConfig {
             workspace,
             store,
-            archiver,
+            gates,
             subagents: match (args.no_subagents, args.subagents) {
                 (true, _) => host::Subagents::Off,
                 (false, false) => host::Subagents::NativeModels,
@@ -203,9 +213,8 @@ pub(super) fn prepare<'a>(
             },
             runners: runner_configs.runners,
             runner_servers: runner_configs.servers,
-            tab: runner_configs.tab,
             gateway,
-            google: args.google.resolved_config().await?,
+            google: args.google.clone(),
             clients,
             headless,
             cyber_access_program: args.cyber_access_program.map(Into::into),
@@ -218,6 +227,14 @@ pub(super) fn prepare<'a>(
             compact_instructions: args.compact_instructions,
             codex_direct: args.codex_orchestration == Some(cli::CodexOrchestrationArg::Direct),
             claude_direct: args.claude_orchestration == Some(cli::ClaudeOrchestrationArg::Direct),
+            direct_tools: args
+                .direct_tools
+                .iter()
+                .flat_map(|names| names.split(','))
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .collect(),
             codesign: !args.no_codesign,
             no_reasoning_replay: args.no_reasoning_replay,
             tool_output_token_limit: args
@@ -265,11 +282,10 @@ pub(super) fn prepare<'a>(
                 false => failures.join("; ").into(),
             });
         }
-        for server in host.runtime.runner_servers() {
-            notify(&host::listener_notice(&server));
-        }
-        if let Some(link) = &host.config.tab {
-            notify(&host::tab_notice(link));
+        if headless {
+            for server in host.runtime.runner_servers() {
+                notify(&host::listener_notice(&server))?;
+            }
         }
         Ok(Prepared {
             host,
@@ -279,6 +295,7 @@ pub(super) fn prepare<'a>(
             tier,
             home,
             runner_events,
+            tab_notice,
         })
     })
 }

@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     io::{self, Stdout, Write, stdout},
     panic,
     sync::{
@@ -31,7 +32,9 @@ pub use device::{Tty, disable_raw_mode, enable_raw_mode, raw_mode_enabled, size,
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static MODES: AtomicU8 = AtomicU8::new(0);
+static REPAINT: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK: Once = Once::new();
+pub(crate) static PROGRAM_STATUS: AtomicBool = AtomicBool::new(false);
 
 const MOUSE: u8 = 1;
 const KEYBOARD: u8 = 2;
@@ -42,6 +45,7 @@ pub struct TerminalOptions {
     pub mouse_capture: bool,
     pub keyboard_enhancement: bool,
     pub alternate_screen: bool,
+    pub notifications: Notifications,
 }
 
 impl Default for TerminalOptions {
@@ -50,8 +54,19 @@ impl Default for TerminalOptions {
             mouse_capture: true,
             keyboard_enhancement: true,
             alternate_screen: true,
+            notifications: Notifications::Auto,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Notifications {
+    #[default]
+    Auto,
+    Osc9,
+    Osc777,
+    Bell,
+    Off,
 }
 
 pub struct Canvas<'a> {
@@ -100,6 +115,48 @@ pub struct FrameStats {
     pub bytes: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProgramStatus {
+    Idle,
+    Working,
+    Done,
+    Blocked(Blocker),
+    Error,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct ProgramStatusRecord {
+    status: ProgramStatus,
+    title: String,
+    message: String,
+}
+
+impl ProgramStatusRecord {
+    pub fn new(status: ProgramStatus, title: &str, message: &str) -> Self {
+        use crate::format::sanitize_terminal_text_inline;
+
+        Self {
+            status,
+            title: sanitize_terminal_text_inline(title).into_owned(),
+            message: sanitize_terminal_text_inline(message).into_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Blocker {
+    Auth,
+    Hand,
+    Permission,
+    Question,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ProgramResume<'a> {
+    Command { argv: &'a [String], cwd: &'a str },
+    Clear,
+}
+
 #[derive(Debug)]
 pub enum SelectionEvent {
     Ignored,
@@ -119,12 +176,17 @@ pub struct TerminalSession {
     monochrome: bool,
     stats: FrameStats,
     options: TerminalOptions,
-    active: bool,
+    phase: Phase,
     regions: Vec<Rect>,
     spinners: Vec<Position>,
     selection: Option<Selection>,
     changed: Vec<usize>,
     scrollback: Vec<Line<'static>>,
+    status: Option<(String, ProgramStatusRecord)>,
+    status_children: BTreeMap<String, ProgramStatusRecord>,
+    attention: ProgramStatus,
+    focused: bool,
+    window_title: Option<String>,
 }
 
 impl TerminalSession {
@@ -132,7 +194,7 @@ impl TerminalSession {
         install_panic_hook();
         enable_raw_mode()?;
         let mut output = stdout();
-        let started = activate(&mut output, options).and_then(|()| {
+        let started = activate(&mut output, modes(options)).and_then(|()| {
             if options.alternate_screen {
                 Ok(())
             } else {
@@ -154,12 +216,17 @@ impl TerminalSession {
             monochrome: no_color(),
             stats: FrameStats::default(),
             options,
-            active: true,
+            phase: Phase::Active,
             regions: Vec::new(),
             spinners: Vec::new(),
             selection: None,
             changed: Vec::new(),
             scrollback: Vec::new(),
+            status: None,
+            status_children: BTreeMap::new(),
+            attention: ProgramStatus::Idle,
+            focused: true,
+            window_title: None,
         })
     }
 
@@ -180,6 +247,7 @@ impl TerminalSession {
             frame.changed_cells = nanocode_trace::field::Empty
         );
         let _entered = span.enter();
+        self.take_repaint();
         let area = Rect::new(0, 0, columns, rows);
         if area != self.previous.area {
             self.stale = true;
@@ -279,7 +347,8 @@ impl TerminalSession {
     }
 
     pub fn animate(&mut self, spinner: &str) -> io::Result<bool> {
-        if self.stale || !self.active || self.spinners.is_empty() {
+        self.take_repaint();
+        if self.stale || self.phase != Phase::Active || self.spinners.is_empty() {
             return Ok(false);
         }
         let (columns, rows) = size()?;
@@ -334,7 +403,7 @@ impl TerminalSession {
     }
 
     pub fn close(mut self, lines: &[Line<'_>]) -> io::Result<()> {
-        if !self.active || self.options.alternate_screen {
+        if self.phase != Phase::Active || self.options.alternate_screen {
             return Ok(());
         }
         let (columns, rows) = size()?;
@@ -366,23 +435,33 @@ impl TerminalSession {
     }
 
     pub fn suspend(&mut self) -> io::Result<()> {
-        if self.active {
+        if self.phase == Phase::Active {
+            let stops = pause_stops()?;
             restore(&mut self.output);
-            self.active = false;
+            self.phase = Phase::Suspended { stops };
             self.selection = None;
+            self.status = None;
+            self.status_children.clear();
         }
         Ok(())
     }
 
     pub fn resume(&mut self) -> io::Result<()> {
-        if !self.active {
+        if let Phase::Suspended { stops } = self.phase {
+            if stops {
+                resume_stops()?;
+            }
             enable_raw_mode()?;
-            activate(&mut self.output, self.options)?;
+            activate(&mut self.output, modes(self.options))?;
             self.stale = true;
             self.cursor = None;
-            self.active = true;
+            self.phase = Phase::Active;
         }
         Ok(())
+    }
+
+    pub const fn set_notifications(&mut self, notifications: Notifications) {
+        self.options.notifications = notifications;
     }
 
     pub fn set_mouse_capture(&mut self, enabled: bool) -> io::Result<()> {
@@ -479,8 +558,144 @@ impl TerminalSession {
         execute(&mut self.output, &bytes)
     }
 
-    pub fn report(&mut self, sequence: &str) -> io::Result<()> {
-        execute(&mut self.output, sequence.as_bytes())
+    pub fn report_status(
+        &mut self,
+        app: &str,
+        status: ProgramStatus,
+        title: Option<&str>,
+    ) -> io::Result<()> {
+        self.report_status_with_message(app, status, ansi::reportable_title(title), "")
+    }
+
+    pub fn supports_program_status(&self) -> bool {
+        self.phase == Phase::Active && PROGRAM_STATUS.load(Ordering::Acquire)
+    }
+
+    pub fn report_status_with_message(
+        &mut self,
+        app: &str,
+        status: ProgramStatus,
+        title: Option<&str>,
+        message: &str,
+    ) -> io::Result<()> {
+        if !self.supports_program_status() {
+            return Ok(());
+        }
+        self.take_repaint();
+        let record = ProgramStatusRecord::new(status, title.unwrap_or_default(), message);
+        if self
+            .status
+            .as_ref()
+            .is_some_and(|(reported_app, reported)| reported_app == app && *reported == record)
+        {
+            return Ok(());
+        }
+        let mut bytes = Vec::new();
+        ansi::program_status(&mut bytes, ansi::StatusAddress::Root(app), &record);
+        execute(&mut self.output, &bytes)?;
+        self.status = Some((app.to_owned(), record));
+        Ok(())
+    }
+
+    pub fn report_status_children(
+        &mut self,
+        mut children: BTreeMap<String, ProgramStatusRecord>,
+    ) -> io::Result<()> {
+        if !self.supports_program_status() {
+            return Ok(());
+        }
+        self.take_repaint();
+        children.retain(|id, record| ansi::reportable_status_child(id, record));
+        if children.len() >= ansi::PROGRAM_STATUS_MAX_RECORDS {
+            nanocode_trace::warn!(
+                target: "nanocode", children = children.len(),
+                limit = ansi::PROGRAM_STATUS_MAX_RECORDS - 1,
+                "OSC 7501 child record limit exceeded"
+            );
+            children = children
+                .into_iter()
+                .take(ansi::PROGRAM_STATUS_MAX_RECORDS - 1)
+                .collect();
+        }
+        let cleared_ancestor = |id: &str| {
+            id.match_indices('/').any(|(separator, _)| {
+                id.get(..separator).is_some_and(|ancestor| {
+                    self.status_children.contains_key(ancestor) && !children.contains_key(ancestor)
+                })
+            })
+        };
+        let mut bytes = Vec::new();
+        for id in self.status_children.keys() {
+            if !children.contains_key(id) && !cleared_ancestor(id) {
+                ansi::clear_status_child(&mut bytes, id);
+            }
+        }
+        for (id, record) in &children {
+            if self.status_children.get(id) != Some(record) || cleared_ancestor(id) {
+                ansi::program_status(&mut bytes, ansi::StatusAddress::Child(id), record);
+            }
+        }
+        if !bytes.is_empty() {
+            execute(&mut self.output, &bytes)?;
+        }
+        self.status_children = children;
+        Ok(())
+    }
+
+    pub fn set_window_title(&mut self, title: &str) -> io::Result<()> {
+        if title.is_empty()
+            || title.chars().any(char::is_control)
+            || self.window_title.as_deref() == Some(title)
+        {
+            return Ok(());
+        }
+        self.window_title = Some(title.to_owned());
+        execute(&mut self.output, format!("\x1b]2;{title}\x07").as_bytes())
+    }
+
+    pub const fn set_focused(&mut self, focused: bool) {
+        self.focused = focused;
+    }
+
+    pub fn notify(
+        &mut self,
+        app: &str,
+        status: ProgramStatus,
+        title: Option<&str>,
+    ) -> io::Result<()> {
+        let previous = std::mem::replace(&mut self.attention, status);
+        if previous == status
+            || self.focused
+            || matches!(status, ProgramStatus::Idle | ProgramStatus::Working)
+        {
+            return Ok(());
+        }
+        let alert = match self.options.notifications {
+            Notifications::Off => return Ok(()),
+            Notifications::Auto
+                if self.supports_program_status()
+                    && std::env::var("TERM_PROGRAM").as_deref() == Ok("rex") =>
+            {
+                return Ok(());
+            }
+            Notifications::Auto => auto_alert(),
+            Notifications::Osc9 => Alert::Osc9,
+            Notifications::Osc777 => Alert::Osc777,
+            Notifications::Bell => Alert::Bell,
+        };
+        let mut bytes = Vec::new();
+        ansi::notification(&mut bytes, alert, app, status, title);
+        execute(&mut self.output, &bytes)
+    }
+
+    pub fn report_resume(&mut self, token: &str, resume: ProgramResume<'_>) -> io::Result<()> {
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_secs();
+        let mut bytes = Vec::new();
+        ansi::program_resume(&mut bytes, token, std::process::id(), time, resume);
+        execute(&mut self.output, &bytes)
     }
 
     #[must_use]
@@ -492,11 +707,21 @@ impl TerminalSession {
     pub const fn truecolor(&self) -> bool {
         self.truecolor
     }
+
+    fn take_repaint(&mut self) {
+        if REPAINT.swap(false, Ordering::AcqRel) {
+            self.stale = true;
+            self.cursor = None;
+            self.status = None;
+            self.status_children.clear();
+            self.window_title = None;
+        }
+    }
 }
 
 impl Drop for TerminalSession {
     fn drop(&mut self) {
-        if self.active {
+        if self.phase == Phase::Active {
             restore(&mut self.output);
         }
     }
@@ -699,6 +924,28 @@ fn execute(output: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     output.flush()
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Alert {
+    Osc9,
+    Osc777,
+    Bell,
+}
+
+fn auto_alert() -> Alert {
+    let variable = |name| std::env::var(name).unwrap_or_default();
+    let program = variable("TERM_PROGRAM");
+    let term = variable("TERM");
+    if PROGRAM_STATUS.load(Ordering::Acquire) || program == "ghostty" || term == "xterm-ghostty" {
+        Alert::Osc777
+    } else if ["iTerm.app", "WezTerm", "WarpTerminal"].contains(&program.as_str())
+        || term == "xterm-kitty"
+    {
+        Alert::Osc9
+    } else {
+        Alert::Bell
+    }
+}
+
 fn no_color() -> bool {
     static NO_COLOR: OnceLock<bool> = OnceLock::new();
     *NO_COLOR.get_or_init(|| std::env::var("NO_COLOR").is_ok_and(|value| !value.is_empty()))
@@ -779,22 +1026,123 @@ const fn ansi256(red: u8, green: u8, blue: u8) -> u8 {
     }
 }
 
-fn activate(output: &mut impl Write, options: TerminalOptions) -> io::Result<()> {
-    ACTIVE.store(true, Ordering::Release);
+const fn modes(options: TerminalOptions) -> u8 {
     let mut modes = 0;
     if options.alternate_screen {
-        output.write_all(ansi::ENTER_ALTERNATE_SCREEN.as_bytes())?;
         modes |= ALTERNATE;
     }
-    output.write_all(ansi::ENABLE_BRACKETED_PASTE.as_bytes())?;
-    output.write_all(ansi::HIDE_CURSOR.as_bytes())?;
     if options.mouse_capture {
-        output.write_all(ansi::ENABLE_MOUSE_CAPTURE.as_bytes())?;
         modes |= MOUSE;
     }
     if options.keyboard_enhancement {
-        output.write_all(ansi::PUSH_DISAMBIGUATE_ESCAPE_CODES.as_bytes())?;
         modes |= KEYBOARD;
+    }
+    modes
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum Held {
+    Session(u8),
+    Raw,
+    Nothing,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Phase {
+    Active,
+    Suspended { stops: bool },
+}
+
+#[cfg(unix)]
+fn pause_stops() -> io::Result<bool> {
+    nanocode_sys::unix::signal::unlisten(nanocode_sys::libc::SIGTSTP)
+}
+
+#[cfg(windows)]
+const fn pause_stops() -> io::Result<bool> {
+    Ok(false)
+}
+
+#[cfg(unix)]
+fn resume_stops() -> io::Result<()> {
+    nanocode_sys::unix::signal::listen(nanocode_sys::libc::SIGTSTP)
+}
+
+#[cfg(windows)]
+const fn resume_stops() -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn stop() -> io::Result<()> {
+    let held = release()?;
+    let stopped = pause_stops().and_then(|paused| {
+        let raised = nanocode_sys::unix::signal::raise(nanocode_sys::libc::SIGTSTP);
+        if paused {
+            resume_stops()?;
+        }
+        raised
+    });
+    reacquire(held)?;
+    stopped
+}
+
+#[cfg(unix)]
+pub(crate) fn refresh() -> io::Result<()> {
+    reacquire(release()?)
+}
+
+#[cfg(unix)]
+fn release() -> io::Result<Held> {
+    if ACTIVE.load(Ordering::Acquire) {
+        let modes = MODES.load(Ordering::Acquire);
+        restore(&mut stdout());
+        return Ok(Held::Session(modes));
+    }
+    if raw_mode_enabled() {
+        disable_raw_mode()?;
+        return Ok(Held::Raw);
+    }
+    Ok(Held::Nothing)
+}
+
+#[cfg(unix)]
+fn reacquire(held: Held) -> io::Result<()> {
+    if let Held::Nothing = held {
+        return Ok(());
+    }
+    enable_raw_mode()?;
+    if let Held::Session(modes) = held {
+        activate(&mut stdout(), modes)?;
+        REPAINT.store(true, Ordering::Release);
+    }
+    Ok(())
+}
+
+fn activate(output: &mut impl Write, modes: u8) -> io::Result<()> {
+    ACTIVE.store(true, Ordering::Release);
+    if modes & ALTERNATE != 0 {
+        output.write_all(ansi::ENTER_ALTERNATE_SCREEN.as_bytes())?;
+    }
+    output.write_all(ansi::ENABLE_BRACKETED_PASTE.as_bytes())?;
+    output.write_all(ansi::ENABLE_FOCUS_REPORTING.as_bytes())?;
+    output.write_all(ansi::PUSH_WINDOW_TITLE.as_bytes())?;
+    output.write_all(ansi::HIDE_CURSOR.as_bytes())?;
+    #[cfg(unix)]
+    for sequence in [
+        ansi::ENABLE_COLOR_SCHEME_UPDATES,
+        ansi::QUERY_BACKGROUND_COLOR,
+        ansi::QUERY_COLOR_SCHEME,
+        ansi::QUERY_PROGRAM_STATUS,
+    ] {
+        output.write_all(sequence.as_bytes())?;
+    }
+    if modes & MOUSE != 0 {
+        output.write_all(ansi::ENABLE_MOUSE_CAPTURE.as_bytes())?;
+    }
+    if modes & KEYBOARD != 0 {
+        output.write_all(ansi::PUSH_DISAMBIGUATE_ESCAPE_CODES.as_bytes())?;
     }
     output.flush()?;
     MODES.store(modes, Ordering::Release);
@@ -812,7 +1160,17 @@ fn restore(output: &mut impl Write) {
     if modes & MOUSE != 0 {
         bytes.extend_from_slice(ansi::DISABLE_MOUSE_CAPTURE.as_bytes());
     }
-    for sequence in [ansi::END_SYNCHRONIZED_UPDATE, ansi::DISABLE_BRACKETED_PASTE] {
+    #[cfg(unix)]
+    bytes.extend_from_slice(ansi::DISABLE_COLOR_SCHEME_UPDATES.as_bytes());
+    if PROGRAM_STATUS.load(Ordering::Acquire) {
+        bytes.extend_from_slice(ansi::CLEAR_PROGRAM_STATUS.as_bytes());
+    }
+    for sequence in [
+        ansi::END_SYNCHRONIZED_UPDATE,
+        ansi::DISABLE_BRACKETED_PASTE,
+        ansi::DISABLE_FOCUS_REPORTING,
+        ansi::POP_WINDOW_TITLE,
+    ] {
         bytes.extend_from_slice(sequence.as_bytes());
     }
     if modes & ALTERNATE != 0 {

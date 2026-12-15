@@ -190,7 +190,9 @@ impl RunnerAgents {
         };
         if !executors.is_empty() {
             summary.push_str(&format!(
-                " Hands connected: {}. The runners tool with action=select runs a session's exec cells on one hand, several, or every hand at once.",
+                " Hands connected: {}. Each Code Mode cell runs on one machine. \
+                 In a cell, call `tools.hands()` to list attached hands. \
+                 Pass `hand: \"<name>\"` in a tool call's arguments to run it on that hand.",
                 executors.join("; ")
             ));
         }
@@ -209,7 +211,7 @@ impl RunnerAgents {
                             self.status_summary()
                         ),
                         RunnerProtocol::CodeMode => format!(
-                            "Hand {} status: {:?}. {}",
+                            "Runner hand {} status: {:?}. {}",
                             info.name,
                             info.status,
                             self.status_summary()

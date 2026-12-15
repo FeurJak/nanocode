@@ -23,6 +23,7 @@ pub struct Header {
     pub kind: Cell<Kind>,
     pub queued: Cell<bool>,
     pub parked: Cell<bool>,
+    pub tracked: Cell<bool>,
     pub link: Cell<*const PyObject>,
 }
 
@@ -37,6 +38,9 @@ pub fn allocate(size: usize, zeroed: bool) -> *mut c_void {
     let Some(layout) = layout(size) else {
         return null_mut();
     };
+    if layout.size() > rustpython_vm::vm::limit::room() {
+        return null_mut();
+    }
     let base = unsafe {
         if zeroed {
             alloc_zeroed(layout)
@@ -53,6 +57,7 @@ pub fn allocate(size: usize, zeroed: bool) -> *mut c_void {
             kind: Cell::new(Kind::Plain),
             queued: Cell::new(false),
             parked: Cell::new(false),
+            tracked: Cell::new(false),
             link: Cell::new(std::ptr::null()),
         });
         base.add(HEADER).cast()
@@ -191,6 +196,7 @@ pub unsafe fn header<'a, T>(pointer: *mut T) -> &'a Header {
                     kind: Cell::new(Kind::Plain),
                     queued: Cell::new(false),
                     parked: Cell::new(false),
+                    tracked: Cell::new(false),
                     link: Cell::new(std::ptr::null()),
                 }))
             })
@@ -204,7 +210,11 @@ pub unsafe fn release(pointer: *mut c_void) {
         return;
     }
     let base = unsafe { pointer.cast::<u8>().sub(HEADER) };
-    let size = unsafe { (*base.cast::<Header>()).size };
+    let header = unsafe { &*base.cast::<Header>() };
+    if header.tracked.replace(false) {
+        crate::bridge::untrack_gc(pointer);
+    }
+    let size = header.size;
     if let Some(layout) = layout(size) {
         unsafe { dealloc(base, layout) };
     }
@@ -215,18 +225,28 @@ pub unsafe fn resize(pointer: *mut c_void, size: usize) -> *mut c_void {
         return allocate(size, false);
     }
     let base = unsafe { pointer.cast::<u8>().sub(HEADER) };
-    let old = unsafe { (*base.cast::<Header>()).size };
+    let (old, was_tracked) = unsafe {
+        let header = &*base.cast::<Header>();
+        (header.size, header.tracked.get())
+    };
     let (Some(from), Some(to)) = (layout(old), layout(size)) else {
         return null_mut();
     };
+    if to.size().saturating_sub(from.size()) > rustpython_vm::vm::limit::room() {
+        return null_mut();
+    }
     let moved = unsafe { realloc(base, from, to.size()) };
     if moved.is_null() {
         return null_mut();
     }
-    unsafe {
+    let next = unsafe {
         (*moved.cast::<Header>()).size = size;
         moved.add(HEADER).cast()
+    };
+    if was_tracked && next != pointer {
+        crate::bridge::retrack_gc(pointer, next);
     }
+    next
 }
 
 #[unsafe(no_mangle)]

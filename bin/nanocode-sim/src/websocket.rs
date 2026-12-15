@@ -15,6 +15,11 @@ use std::{
     time::Duration,
 };
 
+use nanocode_code_mode::remote::{
+    PeerEntryKind, PeerFrameDecoder, PeerFrameEncoder, PeerPacket, WIRE_CHUNK_BYTES_MAX,
+    WIRE_ZSTD_STREAM, WireDecoder, WireEncoder, base64_decode, base64_encode, constant_time_eq,
+    negotiate_wire,
+};
 use nanocode_sync::{SinkExt as _, StreamExt as _};
 use nanocode_websocket::{CloseCode, CloseFrame, Message, Utf8Bytes, client_async_with_config};
 
@@ -631,6 +636,300 @@ fn check_sends(client: &ClientLog, server: &ServerLog) -> Result<(), String> {
     ))
 }
 
+fn check_wire_stream(seed: u64) -> Result<(), String> {
+    if negotiate_wire(Some("gzip, zstd-stream")) != Some(WIRE_ZSTD_STREAM)
+        || negotiate_wire(Some("ZSTD-STREAM")) != Some(WIRE_ZSTD_STREAM)
+        || negotiate_wire(Some("deflate")) != None
+        || negotiate_wire(None) != None
+    {
+        return Err("wire negotiation mismatch".to_owned());
+    }
+    let mut rng = Rng::derive(seed, "wire-stream");
+    let limit = 256 * 1024;
+    let mut enc = WireEncoder::new();
+    let mut dec = WireDecoder::new(limit);
+    let mut total_raw = 0_usize;
+    let batches = 36 + rng.pick(24);
+    for step in 0..batches {
+        let count = 1 + rng.pick(6);
+        let mut batch = Vec::with_capacity(count);
+        for item in 0..count {
+            let kind = rng.pick(5);
+            let frame = match kind {
+                0 => format!("{{\"type\":\"ack\",\"ids\":[{},{}]}}", step, item),
+                1 => format!(
+                    "{{\"type\":\"request\",\"id\":{step},\"item\":{item},\"session_id\":\"019b1234-5678-7abc-def0-123456789abc\",\"compact\":true,\"resumable\":true}}"
+                ),
+                2 => {
+                    let reps = 40 + rng.pick(240);
+                    let mut body = String::with_capacity(reps * 32 + 64);
+                    body.push_str("{\"type\":\"reply\",\"output\":\"");
+                    for _ in 0..reps {
+                        body.push_str("fn check_wire(x: usize) -> bool ");
+                    }
+                    body.push_str("\"}");
+                    body
+                }
+                3 => {
+                    let len = 1200 + rng.pick(16_384);
+                    let mut body = String::with_capacity(len + 64);
+                    body.push_str("{\"type\":\"reply\",\"unique\":\"");
+                    const ALPHA: &[u8] =
+                        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+                    for _ in 0..len {
+                        body.push(ALPHA[rng.pick(ALPHA.len())] as char);
+                    }
+                    body.push_str("\"}");
+                    body
+                }
+                _ => {
+                    let len = 8192 + rng.pick(24_576);
+                    let mut body = String::with_capacity(len + 64);
+                    body.push_str("{\"type\":\"reply\",\"code\":\"");
+                    let words = [
+                        "pub fn execute(",
+                        "context: OwnedToolContext",
+                        "Result<ToolOutput, Error>",
+                        "serde_json::from_str",
+                        "nanocode_sync::Map",
+                        "WireEncoder::encode_batch",
+                    ];
+                    while body.len() < len {
+                        body.push_str(words[rng.pick(words.len())]);
+                        body.push(' ');
+                    }
+                    body.push_str("\"}");
+                    body
+                }
+            };
+            total_raw += frame.len();
+            batch.push(frame);
+        }
+        let encoded = enc.encode_batch(&batch);
+        let decoded = if encoded.len() > 8 && rng.pick(3) == 0 {
+            let cut = 1 + rng.pick(encoded.len() - 1);
+            let mut out = dec
+                .decode(&encoded[..cut])
+                .map_err(|err| format!("wire decode split-1 failed at step {step}: {err}"))?;
+            out.extend(
+                dec.decode(&encoded[cut..])
+                    .map_err(|err| format!("wire decode split-2 failed at step {step}: {err}"))?,
+            );
+            out
+        } else {
+            dec.decode(&encoded)
+                .map_err(|err| format!("wire decode failed at step {step}: {err}"))?
+        };
+        if decoded != batch {
+            return Err(format!(
+                "wire stream mismatch at step {step}: sent {} frames, got {}",
+                batch.len(),
+                decoded.len()
+            ));
+        }
+    }
+    if total_raw < 128 * 1024 {
+        return Err(format!(
+            "wire stream test did not cross window: {total_raw}"
+        ));
+    }
+    let mut small_enc = WireEncoder::new();
+    let mut small_dec = WireDecoder::new(64);
+    let too_big = small_enc.encode_one(&"x".repeat(128));
+    if small_dec.decode(&too_big).is_ok() {
+        return Err("oversized wire frame was not rejected".to_owned());
+    }
+    check_wire_chunking(seed)?;
+    check_peer_codec(seed)
+}
+
+fn check_wire_chunking(seed: u64) -> Result<(), String> {
+    const ALPHA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut rng = Rng::derive(seed, "wire-chunking");
+    let frame_limit = 64 * 1024;
+    let chunk_limit = frame_limit.min(WIRE_CHUNK_BYTES_MAX);
+    let mut enc = WireEncoder::new();
+    let mut dec = WireDecoder::new(frame_limit);
+    let mut batch = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let mut payload = String::with_capacity(frame_limit);
+        for _ in 0..(frame_limit - 32) {
+            payload.push(ALPHA[rng.pick(ALPHA.len())] as char);
+        }
+        batch.push(payload);
+    }
+    let chunks = enc.encode_batch_chunks(&batch, chunk_limit);
+    if chunks.len() < 2 {
+        return Err(format!(
+            "expected multiple wire chunks, got {}",
+            chunks.len()
+        ));
+    }
+    let mut decoded = Vec::new();
+    for chunk in &chunks {
+        if chunk.len() > chunk_limit {
+            return Err(format!(
+                "wire chunk of {} bytes exceeded chunk limit {}",
+                chunk.len(),
+                chunk_limit
+            ));
+        }
+        decoded.extend(
+            dec.decode(chunk)
+                .map_err(|err| format!("chunked wire decode failed: {err}"))?,
+        );
+    }
+    if decoded != batch {
+        return Err(format!(
+            "chunked wire roundtrip mismatch: sent {}, got {}",
+            batch.len(),
+            decoded.len()
+        ));
+    }
+    let mut single = String::with_capacity(frame_limit);
+    for _ in 0..frame_limit {
+        single.push(ALPHA[rng.pick(ALPHA.len())] as char);
+    }
+    let split_limit = chunk_limit / 2;
+    let single_chunks = enc.encode_one_chunks(&single, split_limit);
+    if single_chunks.len() < 2 {
+        return Err(format!(
+            "expected split single wire frame, got {} chunks",
+            single_chunks.len()
+        ));
+    }
+    let mut single_decoded = Vec::new();
+    for chunk in &single_chunks {
+        if chunk.len() > split_limit {
+            return Err(format!(
+                "single-frame chunk of {} bytes exceeded split limit {}",
+                chunk.len(),
+                split_limit
+            ));
+        }
+        single_decoded.extend(
+            dec.decode(chunk)
+                .map_err(|err| format!("split single wire decode failed: {err}"))?,
+        );
+    }
+    if single_decoded != vec![single] {
+        return Err("split single wire frame roundtrip mismatch".to_owned());
+    }
+    let compressible: Vec<String> = (0..12).map(|_| "a".repeat(frame_limit)).collect();
+    let comp_chunks = enc.encode_batch_chunks(&compressible, chunk_limit);
+    let mut comp_decoded = Vec::new();
+    for chunk in &comp_chunks {
+        if chunk.len() > chunk_limit {
+            return Err(format!(
+                "compressible wire chunk of {} bytes exceeded limit {}",
+                chunk.len(),
+                chunk_limit
+            ));
+        }
+        comp_decoded.extend(
+            dec.decode(chunk)
+                .map_err(|err| format!("compressible chunked decode failed: {err}"))?,
+        );
+    }
+    if comp_decoded != compressible {
+        return Err("compressible chunked wire roundtrip mismatch".to_owned());
+    }
+    Ok(())
+}
+
+fn check_peer_codec(seed: u64) -> Result<(), String> {
+    if !constant_time_eq(b"secret-token", b"secret-token")
+        || constant_time_eq(b"secret-token", b"secret-tokeN")
+        || constant_time_eq(b"short", b"longer")
+    {
+        return Err("constant_time_eq mismatch".to_owned());
+    }
+    let mut rng = Rng::derive(seed, "peer-codec");
+    let mut enc = PeerFrameEncoder::new();
+    let mut dec = PeerFrameDecoder::new();
+    let entry_frame = enc.encode_entry(PeerEntryKind::Directory, 0o755, 65_536, "src/lib.rs");
+    if dec
+        .decode(&entry_frame)
+        .map_err(|e| format!("peer entry decode: {e}"))?
+        != (PeerPacket::Entry {
+            kind: PeerEntryKind::Directory,
+            mode: 0o755,
+            size: 65_536,
+            rel_path: "src/lib.rs".to_owned(),
+        })
+    {
+        return Err("peer entry roundtrip mismatch".to_owned());
+    }
+    for step in 0..16 {
+        let len = match step % 4 {
+            0 => 128,
+            1 => 24 * 1024,
+            2 => 32 * 1024,
+            _ => 20 * 1024,
+        };
+        let mut payload = vec![0_u8; len];
+        if step % 2 == 0 {
+            for (idx, slot) in payload.iter_mut().enumerate() {
+                *slot = b'a' + ((idx / 16 + step) % 26) as u8;
+            }
+        } else {
+            for slot in &mut payload {
+                *slot = rng.pick(256) as u8;
+            }
+        }
+        let encoded = enc.encode_chunk(&payload);
+        let decoded = dec
+            .decode(&encoded)
+            .map_err(|e| format!("peer chunk decode step {step}: {e}"))?;
+        if decoded != PeerPacket::Chunk(payload.clone()) {
+            return Err(format!("peer chunk mismatch at step {step}"));
+        }
+        if step < 4 {
+            let b64 = base64_encode(&payload[..payload.len().min(333 + step)]);
+            let back = base64_decode(&b64).map_err(|e| format!("base64 decode: {e}"))?;
+            if back != payload[..payload.len().min(333 + step)] {
+                return Err(format!("base64 roundtrip mismatch at step {step}"));
+            }
+        }
+    }
+    let sha = [0xab_u8; 32];
+    for (frame, expected) in [
+        (
+            enc.encode_entry_end(sha),
+            PeerPacket::EntryEnd { sha256: sha },
+        ),
+        (
+            enc.encode_done(PeerEntryKind::File, 1, 42, sha),
+            PeerPacket::Done {
+                kind: PeerEntryKind::File,
+                files: 1,
+                bytes: 42,
+                sha256: sha,
+            },
+        ),
+        (
+            enc.encode_ack(1, 42, sha),
+            PeerPacket::Ack {
+                files: 1,
+                bytes: 42,
+                sha256: sha,
+            },
+        ),
+        (
+            enc.encode_error("disk full"),
+            PeerPacket::Error("disk full".to_owned()),
+        ),
+    ] {
+        let got = dec
+            .decode(&frame)
+            .map_err(|e| format!("peer control decode: {e}"))?;
+        if got != expected {
+            return Err(format!("peer control mismatch: {got:?} != {expected:?}"));
+        }
+    }
+    Ok(())
+}
+
 fn judge_run(
     expected: &Expected,
     client: &ClientLog,
@@ -739,7 +1038,15 @@ fn simulate(seed: u64, mutation: WebSocketMutation, verbose: bool) -> WebSocketO
     let ended = Executor::new(Arc::clone(&clock), Rng::derive(seed, "scheduler")).run(tasks, None);
     let client_log = client_log.into_inner();
     let server_log = server_log.into_inner();
-    let wrong = judge_run(&expected, &client_log, &server_log, ended, clock.now_ns()).err();
+    let wrong = judge_run(&expected, &client_log, &server_log, ended, clock.now_ns())
+        .and_then(|()| {
+            if mutation == WebSocketMutation::None {
+                check_wire_stream(seed)
+            } else {
+                Ok(())
+            }
+        })
+        .err();
     trace.line(&format!("verdict {wrong:?}"));
     WebSocketOutcome {
         digest: trace.digest.get(),

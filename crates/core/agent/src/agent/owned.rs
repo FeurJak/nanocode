@@ -2,7 +2,7 @@ use super::backend::{
     BackendFuture, BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey,
     ContinuationAhead, LifecycleBackend, Prefetched, SteerReceiptStatus,
 };
-use super::handle::{Interrupted, OwnershipProbe, Signal};
+use super::handle::{Interrupted, OwnershipProbe, Requests, Signal};
 use super::*;
 use nanocode_sync::{Swap, SwapOption};
 use std::sync::atomic::AtomicU8;
@@ -67,6 +67,7 @@ pub async fn adopt(agent: Agent, owner: &Arc<dyn AgentOwner>) -> Result<Agent> {
         session_id: Arc::from(agent.session_id()),
         events: agent.events.downgrade(),
         interrupted: Arc::clone(&agent.interrupted),
+        requests: Arc::clone(&agent.requests),
         next_turn: Arc::clone(&agent.next_turn),
         healing: SwapOption::empty(),
         life: Lifecycle::new(),
@@ -82,6 +83,7 @@ pub async fn adopt(agent: Agent, owner: &Arc<dyn AgentOwner>) -> Result<Agent> {
         interrupted: Arc::clone(&agent.interrupted),
         requests: Arc::clone(&agent.requests),
         ownership: None,
+        turns: agent.turns.clone(),
     };
     if owner.adopt(key, owned.clone()) {
         return Ok(owned);
@@ -122,6 +124,7 @@ struct Shared {
     session_id: Arc<str>,
     events: nanocode_types::events::WeakAgentEventPublisher,
     interrupted: Arc<Interrupted>,
+    requests: Arc<Requests>,
     next_turn: Arc<AtomicU64>,
     healing: SwapOption<Signal>,
     life: Lifecycle,
@@ -258,19 +261,49 @@ impl Shared {
         };
         for ((id, _), prompt) in turns.into_iter().zip(prompts) {
             let (turn_events, _turn) = events.mirrored_channel();
-            backend
-                .submit(BackendPrompt {
-                    key: BackendTurnKey(self.next_turn.fetch_add(1, Ordering::Relaxed)),
-                    prompt,
-                    request_id: Some(id.clone()),
-                    carried_steers: Vec::new(),
-                    cancel_on_admission: false,
-                    events: turn_events.with_turn_id(id),
-                })
-                .await?;
+            drop(
+                backend
+                    .submit(BackendPrompt {
+                        key: BackendTurnKey(self.next_turn.fetch_add(1, Ordering::Relaxed)),
+                        prompt,
+                        request_id: Some(id.clone()),
+                        carried_steers: Vec::new(),
+                        cancel_on_admission: false,
+                        events: turn_events.with_turn_id(id),
+                        begun: None,
+                    })
+                    .await?,
+            );
         }
         self.interrupted.replace(later);
         Ok(backend)
+    }
+
+    fn refresh_cancel(&self, prompt: &mut BackendPrompt) {
+        if prompt
+            .request_id
+            .as_deref()
+            .is_some_and(|id| self.requests.is_cancelled(id))
+        {
+            prompt.cancel_on_admission = true;
+        }
+    }
+
+    async fn route_healed(
+        &self,
+        backend: &Arc<dyn LifecycleBackend>,
+        mut prompt: BackendPrompt,
+    ) -> Result<BackendPromptRoute> {
+        self.refresh_cancel(&mut prompt);
+        if !prompt.cancel_on_admission {
+            return backend.route(prompt).await;
+        }
+        let begun = prompt.begun.take();
+        let turn = backend.submit(prompt).await?;
+        if let Some(begun) = begun {
+            begun().await?;
+        }
+        Ok(BackendPromptRoute::Started(turn))
     }
 }
 
@@ -315,6 +348,9 @@ impl LifecycleBackend for Owned {
     fn decode_durable_prompt(&self, input: serde_json::Value) -> Result<Prompt> {
         self.0.backend().decode_durable_prompt(input)
     }
+    fn encode_durable_prompt(&self, prompt: &Prompt) -> Result<serde_json::Value> {
+        self.0.backend().encode_durable_prompt(prompt)
+    }
     fn harness_family(&self) -> crate::HarnessFamily {
         self.0.backend().harness_family()
     }
@@ -334,6 +370,7 @@ impl LifecycleBackend for Owned {
                 Some(submitted) => (backend, submitted.await),
                 None => {
                     let backend = shared.healed(&mut retry).await;
+                    shared.refresh_cancel(&mut retry);
                     let submitted = backend.submit(retry.clone()).await;
                     (backend, submitted)
                 }
@@ -342,7 +379,10 @@ impl LifecycleBackend for Owned {
                 Err(error) if shared.heals(&error, &retry) => {
                     let events = retry.events.clone();
                     match shared.heal(&backend, &events, Some(&mut retry)).await {
-                        Ok(backend) => backend.submit(retry).await,
+                        Ok(backend) => {
+                            shared.refresh_cancel(&mut retry);
+                            backend.submit(retry).await
+                        }
                         Err(_) => Err(error),
                     }
                 }
@@ -361,7 +401,7 @@ impl LifecycleBackend for Owned {
                 Some(routed) => (backend, routed.await),
                 None => {
                     let backend = shared.healed(&mut retry).await;
-                    let routed = backend.route(retry.clone()).await;
+                    let routed = shared.route_healed(&backend, retry.clone()).await;
                     (backend, routed)
                 }
             };
@@ -369,7 +409,7 @@ impl LifecycleBackend for Owned {
                 Err(error) if shared.heals(&error, &retry) => {
                     let events = retry.events.clone();
                     match shared.heal(&backend, &events, Some(&mut retry)).await {
-                        Ok(backend) => backend.route(retry).await,
+                        Ok(backend) => shared.route_healed(&backend, retry).await,
                         Err(_) => Err(error),
                     }
                 }
@@ -388,9 +428,24 @@ impl LifecycleBackend for Owned {
     }
     fn owns_session(&self) -> BackendFuture<Result<bool>> {
         match self.0.probe.load_full() {
-            Some(probe) => probe(),
+            Some(probe) => probe.owns_session(),
             None => self.0.backend().owns_session(),
         }
+    }
+    fn title(&self) -> BackendFuture<Result<Option<String>>> {
+        match self.0.probe.load_full() {
+            Some(probe) => probe.title(),
+            None => self.0.backend().title(),
+        }
+    }
+    fn set_title(&self, title: crate::SessionTitle) -> BackendFuture<Result<Option<String>>> {
+        match self.0.probe.load_full() {
+            Some(probe) => probe.set_title(title),
+            None => self.0.backend().set_title(title),
+        }
+    }
+    fn generate_title(&self, prompt: String) -> BackendFuture<Result<Option<String>>> {
+        self.0.backend().generate_title(prompt)
     }
     fn reopen(
         &self,
@@ -429,6 +484,9 @@ impl LifecycleBackend for Owned {
     fn unfinished_request(&self, id: String) -> BackendFuture<Result<bool>> {
         self.0.backend().unfinished_request(id)
     }
+    fn finished_request(&self, id: String) -> BackendFuture<Result<bool>> {
+        self.0.backend().finished_request(id)
+    }
     fn prefetch_request(&self, id: String) -> BackendFuture<Result<bool>> {
         self.0.backend().prefetch_request(id)
     }
@@ -441,6 +499,9 @@ impl LifecycleBackend for Owned {
     }
     fn cancel(&self, key: BackendTurnKey) -> BackendFuture<Result<()>> {
         self.0.backend().cancel(key)
+    }
+    fn end_after_tools(&self, key: BackendTurnKey) -> BackendFuture<Result<()>> {
+        self.0.backend().end_after_tools(key)
     }
     fn cancel_active(&self) -> BackendFuture<Result<()>> {
         self.0.backend().cancel_active()
@@ -540,6 +601,9 @@ impl LifecycleBackend for Owned {
             }
             result
         })
+    }
+    fn snapshot(&self, gates: u64, bytes: u64) -> BackendFuture<Result<bool>> {
+        self.0.backend().snapshot(gates, bytes)
     }
     fn set_parking(&self, parking: bool) {
         self.0.backend().set_parking(parking);

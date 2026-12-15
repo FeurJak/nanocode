@@ -4,8 +4,9 @@ use super::*;
 pub(super) fn exec(
     args: Box<SessionArgs>,
     clients: ModelClients,
-) -> nanocode_sync::future::BoxFuture<'static, Result<()>> {
+) -> nanocode_sync::future::BoxFuture<'static, Result<ExitCode>> {
     Box::pin(async move {
+        let name = crate::naming::chosen_title(&args)?;
         let piped = match clients.answering() {
             Some(_) => None,
             None => piped_prompt().await?,
@@ -22,18 +23,46 @@ pub(super) fn exec(
         .ok_or("exec requires a prompt, as an argument or on stdin")?;
         if let Some(count) = args.attempts {
             let piped = piped.filter(|piped| !piped.trim().is_empty());
-            return attempts::run(&args, count, piped).boxed().await;
+            return attempts::run(&args, count, piped)
+                .boxed()
+                .await
+                .map(|()| ExitCode::SUCCESS);
         }
         let prepared = prepare(
             &args,
             clients,
             &mut |message| {
                 eprintln!("nanocode: {message}");
+                Ok(())
             },
             true,
         )
         .boxed()
         .await?;
+        let runtime = prepared.host.runtime.clone();
+        let usage = prepared.host.config.usage.clone();
+        let mut signals = Signals::listen()?;
+        let result = nanocode_sync::select! {
+            status = signals.recv() => Ok(status),
+            result = run(args, prepared, name, prompt) => result.map(|()| ExitCode::SUCCESS),
+        };
+        let shutdown = runtime.shutdown().await;
+        if let Some(usage) = &usage {
+            usage.flush().await;
+        }
+        let status = result?;
+        shutdown?;
+        Ok(status)
+    })
+}
+
+fn run(
+    args: Box<SessionArgs>,
+    prepared: Prepared,
+    name: Option<String>,
+    prompt: String,
+) -> nanocode_sync::future::BoxFuture<'static, Result<()>> {
+    Box::pin(async move {
         let mut runner_events = prepared.runner_events;
         nanocode_platform::spawn_task(async move {
             while let Some(event) = runner_events.recv().await {
@@ -99,11 +128,21 @@ pub(super) fn exec(
             _ => None,
         };
         let resume = match (&args.resume, args.continue_last) {
-            (Some(id), _) if !id.is_empty() => Some(id.clone()),
+            (Some(wanted), _) if !wanted.is_empty() => {
+                Some(resumed_session(&host, wanted).boxed().await?)
+            }
             (_, true) => Some(latest_session(&host).boxed().await?),
             _ => None,
         };
         let (mut agent, events, pending) = match resume.clone() {
+            Some(id) if host.config.gates.is_some() => {
+                let (agent, events) = host
+                    .reopen_gates(&id, &prepared.model, prepared.thinking, prepared.route)
+                    .boxed()
+                    .await?;
+                app::apply_tier(&agent, &prepared.model, prepared.tier).await?;
+                (agent, events, Vec::new())
+            }
             Some(id) => {
                 let ready = app::open_session(
                     &host,
@@ -163,26 +202,47 @@ pub(super) fn exec(
             ledger.command(agent.session_id(), span);
         }
         let outcome: Result<()> = async {
+            if let Some(title) = name {
+                agent
+                    .set_title(nanocode::SessionTitle::Chosen(title))
+                    .await?;
+            }
             for pending in pending {
                 eprintln!("nanocode: resuming interrupted turn {}", pending.id);
                 let turn = agent
                     .prompt(nanocode::PromptRequest::new(pending.prompt).request_id(&pending.id))
                     .await?;
-                stream_turn(
-                    turn,
-                    std::io::stderr(),
-                    std::io::stderr().is_terminal(),
-                    None,
-                    ledger.as_deref().map(|ledger| (ledger, agent.session_id())),
-                )
-                .await?;
+                if args.json {
+                    stream_turn(
+                        turn,
+                        std::io::stdout(),
+                        false,
+                        None,
+                        true,
+                        ledger.as_deref().map(|ledger| (ledger, agent.session_id())),
+                    )
+                    .await?;
+                } else {
+                    stream_turn(
+                        turn,
+                        std::io::stderr(),
+                        std::io::stderr().is_terminal(),
+                        None,
+                        false,
+                        ledger.as_deref().map(|ledger| (ledger, agent.session_id())),
+                    )
+                    .await?;
+                }
             }
             let terminal = std::io::stdout().is_terminal();
             let stalled = stream_turn(
-                agent.prompt(prompt.as_str()).await?,
+                agent
+                    .prompt(nanocode::PromptRequest::new(prompt.as_str()))
+                    .await?,
                 std::io::stdout(),
                 terminal,
                 escalation.as_ref().map(|(_, after)| *after),
+                args.json,
                 ledger.as_deref().map(|ledger| (ledger, agent.session_id())),
             )
             .await?;
@@ -200,10 +260,13 @@ pub(super) fn exec(
                     prepared.route.label(model)
                 );
                 stream_turn(
-                    agent.prompt(ESCALATION_PROMPT).await?,
+                    agent
+                        .prompt(nanocode::PromptRequest::new(ESCALATION_PROMPT))
+                        .await?,
                     std::io::stdout(),
                     terminal,
                     None,
+                    args.json,
                     ledger.as_deref().map(|ledger| (ledger, agent.session_id())),
                 )
                 .await?;
@@ -242,15 +305,8 @@ pub(super) fn exec(
         } else {
             drop(writeln!(stderr, "session {}", agent.session_id()));
         }
-        let shutdown = host.runtime.shutdown().await;
-        if let Some(ledger) = &ledger {
-            ledger.flush().await;
-        }
-        let archived = host::archive(&host.config).boxed().await;
         outcome?;
         flushed?;
-        shutdown?;
-        archived?;
         Ok(())
     })
 }
@@ -271,5 +327,45 @@ fn report(herdr: &nanocode::herdr::Reporter, state: nanocode::herdr::State, mess
     };
     if let Err(error) = written {
         nanocode_trace::debug!(%error, "the Herdr status was not written");
+    }
+}
+
+struct Signals {
+    #[cfg(unix)]
+    terminate: nanocode_executor::signal::unix::Signal,
+    #[cfg(unix)]
+    interrupt: nanocode_executor::signal::unix::Signal,
+    #[cfg(unix)]
+    hangup: nanocode_executor::signal::unix::Signal,
+}
+
+impl Signals {
+    fn listen() -> std::io::Result<Self> {
+        #[cfg(unix)]
+        use nanocode_executor::signal::unix::{SignalKind, signal};
+
+        Ok(Self {
+            #[cfg(unix)]
+            terminate: signal(SignalKind::terminate())?,
+            #[cfg(unix)]
+            interrupt: signal(SignalKind::interrupt())?,
+            #[cfg(unix)]
+            hangup: signal(SignalKind::hangup())?,
+        })
+    }
+
+    async fn recv(&mut self) -> ExitCode {
+        #[cfg(unix)]
+        {
+            use nanocode_sys::libc::{SIGHUP, SIGINT, SIGTERM};
+
+            nanocode_sync::select! {
+                _ = self.terminate.recv() => ExitCode::from(128 + SIGTERM as u8),
+                _ = self.interrupt.recv() => ExitCode::from(128 + SIGINT as u8),
+                _ = self.hangup.recv() => ExitCode::from(128 + SIGHUP as u8),
+            }
+        }
+        #[cfg(not(unix))]
+        std::future::pending().await
     }
 }

@@ -11,12 +11,13 @@ autotests = false
 autobenches = false
 
 [dependencies]
+nanocode-types-core.workspace = true
 nanocode-compression.workspace = true
+nanocode-digest.workspace = true
 nanocode-durability-core.workspace = true
 nanocode-partitions.workspace = true
 nanocode-platform.workspace = true
 nanocode-sync.workspace = true
-nanocode-trace.workspace = true
 nanocode-sys.workspace = true
 serde.workspace = true
 serde_json.workspace = true

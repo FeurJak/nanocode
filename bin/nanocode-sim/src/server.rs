@@ -200,7 +200,7 @@ fn read(messages: &[Value]) -> Option<Conversation> {
     })
 }
 
-fn plan(seed: u64, agent: &Agent) -> Vec<Action> {
+fn plan(seed: u64, agent: &Agent, forced_spawn: bool) -> Vec<Action> {
     let mut rng = match agent {
         Agent::Root { label, turn } => Rng::derive(seed, &format!("plan {label} {turn}")),
         Agent::Child { label, .. } => Rng::derive(seed, &format!("plan {label}")),
@@ -220,7 +220,8 @@ fn plan(seed: u64, agent: &Agent) -> Vec<Action> {
         Agent::Root { .. } => 2,
         Agent::Child { depth, .. } => *depth,
     };
-    if depth > 0 && rng.chance(SPAWN_PPM) {
+    let spawns = rng.chance(SPAWN_PPM) || forced_spawn;
+    if depth > 0 && spawns {
         let count = rng.range(1, CHILDREN_MAX);
         actions.push(Action::Spawn(
             (0..count)
@@ -263,10 +264,20 @@ pub(crate) fn events(
     delta: Option<Value>,
     stop: &str,
 ) -> String {
+    events_after(model, id, (block, delta), stop, 1)
+}
+
+pub(crate) fn events_after(
+    model: &str,
+    id: &str,
+    (block, delta): (&Value, Option<Value>),
+    stop: &str,
+    input_tokens: u64,
+) -> String {
     let mut list = vec![
         (
             "message_start",
-            json!({"type":"message_start","message":{"id":format!("msg_{id}"),"type":"message","role":"assistant","model":model,"content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":0}}}),
+            json!({"type":"message_start","message":{"id":format!("msg_{id}"),"type":"message","role":"assistant","model":model,"content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":input_tokens,"output_tokens":0}}}),
         ),
         (
             "content_block_start",
@@ -296,7 +307,6 @@ pub(crate) fn events(
 pub struct Reply {
     pub body: String,
     pub label: String,
-    pub held: bool,
 }
 
 pub struct ModelServer {
@@ -553,28 +563,17 @@ impl ModelServer {
                 "durable_receipt_rewound: the model saw {label}'s submit_result receipt marked durable in epoch {epoch}, then after a restart got a request for {label} without it"
             ));
         }
-        let held = receipted
-            && self.world.holds_receipt()
-            && accepted_receipt(
-                messages
-                    .last()
-                    .map(std::slice::from_ref)
-                    .unwrap_or_default(),
-            );
-        if held {
-            self.world.trace(&format!(
-                "model holds {label}'s answer to its receipt until the crash"
-            ));
-        }
         if let Agent::Root { turn, .. } = conversation.agent {
             self.world.see(&label, turn);
             self.check_root(&label, turn, &messages);
         }
         let id = format!("{:016x}", fnv(conversation.prefix, label.as_bytes()));
-        self.world.requested(
-            format!("msg_{id}"),
-            crate::claudefacts::normalized(request.clone()),
-        );
+        if request.get("max_tokens").and_then(Value::as_u64) != Some(0) {
+            self.world.requested(
+                format!("msg_{id}"),
+                crate::claudefacts::normalized(request.clone()),
+            );
+        }
         let (block, delta, stop, message) = self.decide(&conversation, &id);
         self.world.sent(&label, message_digest(&label, &message));
         self.world.trace(&format!(
@@ -585,7 +584,6 @@ impl ModelServer {
         Ok(Reply {
             body: events(&model, &id, &block, delta, stop),
             label,
-            held,
         })
     }
 
@@ -606,7 +604,13 @@ impl ModelServer {
             let input = json!({"code": code(&Action::Submit, label)});
             return tool_use(&tool_id, "exec", &input);
         }
-        let actions = plan(self.seed, &conversation.agent);
+        let forced = match &conversation.agent {
+            Agent::Root { label, turn } => {
+                self.world.cancel_target() == Some(format!("{label}.t{turn}."))
+            }
+            Agent::Child { .. } => false,
+        };
+        let actions = plan(self.seed, &conversation.agent, forced);
         let step = usize::try_from(conversation.steps).expect("a step count fits in usize");
         if let Some(action) = actions.get(step) {
             match action {

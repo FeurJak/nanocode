@@ -66,10 +66,21 @@ pub fn agent_error(error: Error) -> NanocodeError {
         return NanocodeError::InvalidRequest(error.to_string());
     }
     let disposition = match &error {
-        Error::Store(StoreError::NotCommitted(_))
+        Error::Store(StoreError::NotCommitted(_) | StoreError::Queued { .. })
         | Error::OperationBlocked { .. }
         | Error::OperationActive { .. } => ExecutionPolicyDisposition::Retry,
-        Error::Store(StoreError::Fenced | StoreError::Conflict { .. } | StoreError::Backend(_))
+        Error::Store(StoreError::Unadmitted { .. })
+            if crate::sim::mutated(crate::sim::Mutation::AdmissionBusyFatal) =>
+        {
+            ExecutionPolicyDisposition::Fatal
+        }
+        Error::Store(
+            StoreError::Fenced
+            | StoreError::Unadmitted { .. }
+            | StoreError::Conflict { .. }
+            | StoreError::Backend(_)
+            | StoreError::Unanswered { .. },
+        )
         | Error::ModelOwnerFenced
         | Error::DriverStopped => ExecutionPolicyDisposition::Reopen,
         _ => ExecutionPolicyDisposition::Fatal,

@@ -174,6 +174,10 @@ pub enum Prefetched {
     Seeded,
 }
 
+/// Runs once when the backend begins executing a turn, before its first
+/// model call, so a turn log records turns in the order they run.
+pub type TurnBegun = Arc<dyn Fn() -> BackendFuture<Result<()>> + Send + Sync>;
+
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct BackendPrompt {
@@ -188,6 +192,8 @@ pub struct BackendPrompt {
     pub cancel_on_admission: bool,
 
     pub events: nanocode_types::events::AgentEventPublisher,
+
+    pub begun: Option<TurnBegun>,
 }
 
 #[doc(hidden)]
@@ -263,6 +269,10 @@ pub trait ChildJournalStore: Send + Sync + 'static {
     fn verifies_records(&self) -> bool {
         false
     }
+
+    fn keeps_only_facts(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone)]
@@ -295,6 +305,10 @@ impl std::fmt::Debug for ChildJournal {
 }
 
 pub trait AgentFactory: Send + Sync + 'static {
+    fn working_directory(&self, _session_id: &str) -> Result<Option<std::path::PathBuf>> {
+        Ok(None)
+    }
+
     fn spawn(
         &self,
         parent: AgentHandle,
@@ -392,6 +406,74 @@ impl AgentFactory for CrossHarnessOnly {
     }
 }
 
+pub trait SessionDurability: Send + Sync {
+    fn owns_session(&self) -> BackendFuture<Result<bool>>;
+
+    fn title(&self) -> BackendFuture<Result<Option<String>>>;
+
+    fn set_title(&self, title: SessionTitle) -> BackendFuture<Result<Option<String>>>;
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TurnAdmission {
+    Run,
+    Finished {
+        report: serde_json::Map<String, serde_json::Value>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TurnEnding {
+    Completed {
+        final_message: String,
+        usage: Option<nanocode_agent_types::TurnUsage>,
+    },
+    Failed(String),
+    Cancelled,
+}
+
+pub trait DurableTurns: Send + Sync {
+    fn begin(&self, request_id: String, prompt: Prompt) -> BackendFuture<Result<TurnAdmission>>;
+
+    fn queue(&self, request_id: String, prompt: Prompt) -> BackendFuture<Result<TurnAdmission>>;
+
+    fn routed(&self, request_id: String, started: bool) -> BackendFuture<Result<()>>;
+
+    fn end(&self, request_id: String, ending: TurnEnding) -> BackendFuture<Result<()>>;
+
+    /// Makes the turns begun so far durable now instead of with their first
+    /// gate. A store that writes each admission durably needs nothing here.
+    fn acknowledge(&self) -> BackendFuture<Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+pub mod sim {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(u8)]
+    pub enum Mutation {
+        None,
+        RoutedUnhooked,
+        ResumedUnhooked,
+        DroppedUnfinished,
+        FinishedRerun,
+        ResumedOrderLost,
+    }
+
+    static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
+
+    pub fn mutate(mutation: Mutation) {
+        MUTATION.store(mutation as u8, Ordering::SeqCst);
+    }
+
+    #[must_use]
+    pub fn mutated(mutation: Mutation) -> bool {
+        MUTATION.load(Ordering::Relaxed) == mutation as u8
+    }
+}
+
 fn unsupported<T: 'static>(capability: &'static str) -> BackendFuture<Result<T>> {
     Box::pin(async move { Err(NanocodeError::UnsupportedCapability { capability }) })
 }
@@ -409,6 +491,11 @@ pub enum SteerReceiptStatus {
 pub trait LifecycleBackend: Send + Sync + 'static {
     fn decode_durable_prompt(&self, input: serde_json::Value) -> Result<Prompt> {
         serde_json::from_value(input)
+            .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))
+    }
+
+    fn encode_durable_prompt(&self, prompt: &Prompt) -> Result<serde_json::Value> {
+        serde_json::to_value(prompt)
             .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))
     }
 
@@ -451,6 +538,10 @@ pub trait LifecycleBackend: Send + Sync + 'static {
         Box::pin(async { Ok(false) })
     }
 
+    fn finished_request(&self, _id: String) -> BackendFuture<Result<bool>> {
+        Box::pin(async { Ok(false) })
+    }
+
     fn prefetch_request(&self, _id: String) -> BackendFuture<Result<bool>> {
         Box::pin(async { Ok(false) })
     }
@@ -472,6 +563,10 @@ pub trait LifecycleBackend: Send + Sync + 'static {
     }
 
     fn cancel(&self, key: BackendTurnKey) -> BackendFuture<Result<()>>;
+
+    fn end_after_tools(&self, _key: BackendTurnKey) -> BackendFuture<Result<()>> {
+        unsupported("end_after_tools")
+    }
 
     fn cancel_active(&self) -> BackendFuture<Result<()>> {
         unsupported("cancel_active_turn")
@@ -507,6 +602,18 @@ pub trait LifecycleBackend: Send + Sync + 'static {
 
     fn side_question(&self, _question: String) -> BackendFuture<Result<SideAnswer>> {
         unsupported("side_question")
+    }
+
+    fn generate_title(&self, _prompt: String) -> BackendFuture<Result<Option<String>>> {
+        unsupported("title_generation")
+    }
+
+    fn title(&self) -> BackendFuture<Result<Option<String>>> {
+        unsupported("session_title")
+    }
+
+    fn set_title(&self, _title: SessionTitle) -> BackendFuture<Result<Option<String>>> {
+        unsupported("session_title")
     }
 
     fn transcript(&self) -> BackendFuture<Result<Vec<nanocode_types::PromptMessage>>> {
@@ -561,6 +668,10 @@ pub trait LifecycleBackend: Send + Sync + 'static {
     }
 
     fn shutdown(&self) -> BackendFuture<Result<()>>;
+
+    fn snapshot(&self, _gates: u64, _bytes: u64) -> BackendFuture<Result<bool>> {
+        Box::pin(async { Ok(false) })
+    }
 
     fn set_parking(&self, _parking: bool) {}
 
@@ -665,6 +776,7 @@ impl BackendRuntime {
             interrupted: Arc::default(),
             requests: Arc::default(),
             ownership: None,
+            turns: None,
         }
     }
 }

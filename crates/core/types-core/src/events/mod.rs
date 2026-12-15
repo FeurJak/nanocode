@@ -3,6 +3,7 @@ pub use error::EventError;
 
 mod data;
 mod observed;
+mod payload;
 mod text;
 mod wire;
 
@@ -14,10 +15,11 @@ pub use data::{
     CompactionCompleted, CompactionFailed, CompactionStarted, ContextEvent, ContextNotice,
     EventUsage, ModelCallCompleted, ModelCallFailed, ModelCallPipeline, ModelCallStarted,
     ModelCallTiming, ModelEvent, ModelWarmupCompleted, ModelWarmupFailed, ModelWarmupStarted,
-    ReasoningEvent, ReasoningSummaryDelta, RunError, RunEvent, RunMetrics, RunStarted, RunStatus,
-    RunSteered, RunTerminal, TextDeltaRef, ToolCall, ToolEvent, ToolInputDelta, ToolNotification,
-    ToolResultEvent, ToolStatus, TransportEvent,
+    ReasoningEvent, ReasoningSummaryDelta, RunError, RunEvent, RunMetrics, RunNotice, RunStarted,
+    RunStatus, RunSteered, RunTerminal, TextDeltaRef, ToolCall, ToolEvent, ToolInputDelta,
+    ToolNotification, ToolResultEvent, ToolStatus, TransportEvent,
 };
 pub use observed::{MessagePhases, ModelRetries, Retry, Shown, Streaming};
+pub use payload::{EventPayload, exact_json, exact_raw_value};
 pub use text::{AssistantText, AssistantTextUpdate};
 pub use wire::{AGENT_EVENT_PROTOCOL_VERSION, AgentEvent, AgentEventKind};

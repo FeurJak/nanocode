@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::{EncodedPayload, Result, SessionRecord, StateReader, StateStore, StoreRecord};
 use nanocode_durability_core::{DurableCheckpoint, FirstReceipt, JournalState};
@@ -87,10 +87,6 @@ impl DurableState {
         self.journal.stage_records_unless(known)
     }
 
-    pub(crate) fn write_format(&mut self, format: u8) -> Result<()> {
-        self.journal.write_format(format)
-    }
-
     pub(crate) fn checkpoint_payload(&self) -> Result<String> {
         self.journal.checkpoint_payload(self.session.as_ref())
     }
@@ -116,6 +112,15 @@ impl DurableState {
         self.journal.receipts_exclude(operation_id)
     }
 
+    pub(crate) fn receipts_exclude_steer(&self, message_id: &str) -> bool {
+        self.journal.receipts_exclude_steer(message_id)
+    }
+
+    pub(crate) fn steer_receipts_complete(&self, message_id: &str) -> bool {
+        self.journal.receipts_exclude_steer(message_id)
+            && matches!(&self.session, Some(session) if !session.history_pruned)
+    }
+
     pub(crate) async fn first_input(
         &self,
         store: &mut dyn StateStore,
@@ -136,6 +141,114 @@ impl DurableState {
         }
     }
 
+    pub(crate) async fn sealed(
+        &mut self,
+        store: &mut dyn StateStore,
+        state_id: &str,
+    ) -> Result<BTreeMap<String, OperationState>> {
+        let mut sealed = BTreeMap::new();
+        let mut pages = self.journal.receipt_pages_oldest_first();
+        while let Some(page) = pages.pop() {
+            let loaded = page.load(store, state_id).await?;
+            let (operations, children) = JournalState::receipt_page(&loaded)?;
+            pages.extend(children);
+            sealed.extend(operations);
+        }
+        Ok(sealed)
+    }
+
+    pub(crate) async fn sealed_since(
+        &mut self,
+        store: &mut dyn StateStore,
+        state_id: &str,
+        operation_id: &str,
+    ) -> Result<BTreeMap<String, OperationState>> {
+        let mut sealed = BTreeMap::new();
+        if self.operation(operation_id).is_some() || self.receipts_exclude(operation_id) {
+            return Ok(sealed);
+        }
+        let mut pages = self.journal.receipt_pages_oldest_first();
+        while let Some(page) = pages.pop() {
+            let loaded = page.load(store, state_id).await?;
+            let (operations, children) = JournalState::receipt_page(&loaded)?;
+            pages.extend(children);
+            let found = operations.contains_key(operation_id);
+            sealed.extend(operations);
+            if found {
+                break;
+            }
+        }
+        Ok(sealed)
+    }
+
+    pub(crate) async fn index_steers(
+        &mut self,
+        store: &mut dyn StateStore,
+        state_id: &str,
+        read: &mut HashSet<String>,
+    ) -> Result<()> {
+        let Some(mut scan) = self.journal.steer_scan() else {
+            return Ok(());
+        };
+        loop {
+            let pages = scan.next_pages();
+            if pages.is_empty() {
+                break;
+            }
+            let loaded = EncodedPayload::load_many_noting(&pages, store, state_id, read).await?;
+            assert_eq!(
+                loaded.len(),
+                pages.len(),
+                "a steer scan loads every page it reads"
+            );
+            scan.absorb(&loaded)?;
+        }
+        self.journal.index_steers(scan)?;
+        assert!(
+            self.journal.receipts_indexed(),
+            "a steer scan leaves the receipts indexed"
+        );
+        Ok(())
+    }
+
+    /// Loads only the sealed receipt pages whose index filters claim this id, for a lookup that
+    /// the index cannot rule out: an id it holds is among them, and a filter's false positive
+    /// costs that filter's pages rather than every sealed page. Ok(false) when only a whole
+    /// hydrate can answer.
+    pub(crate) async fn hydrate_claimed(
+        &mut self,
+        store: &mut dyn StateStore,
+        state_id: &str,
+        read: &mut HashSet<String>,
+        operation_id: &str,
+    ) -> Result<bool> {
+        let Some(ranges) = self.journal.claimed_receipts(operation_id) else {
+            return Ok(false);
+        };
+        let mut pending = self.journal.receipt_pages_covering(&ranges)?;
+        let mut leaves = Vec::new();
+        while !pending.is_empty() {
+            crate::sim::hydrated(pending.len());
+            let pages = pending
+                .iter()
+                .map(|covered| covered.page.clone())
+                .collect::<Vec<_>>();
+            let loaded = EncodedPayload::load_many_noting(&pages, store, state_id, read).await?;
+            let mut next = Vec::new();
+            for (covered, page) in pending.into_iter().zip(loaded) {
+                if covered.level == 0 {
+                    leaves.push((covered, page));
+                } else {
+                    next.extend(JournalState::receipt_children_covering(
+                        &covered, &page, &ranges,
+                    )?);
+                }
+            }
+            pending = next;
+        }
+        self.journal.absorb_claimed(operation_id, leaves)
+    }
+
     pub(crate) async fn hydrate(
         &mut self,
         store: &mut dyn StateStore,
@@ -149,6 +262,7 @@ impl DurableState {
             Vec::new()
         };
         while !pages.is_empty() {
+            crate::sim::hydrated(pages.len());
             let loaded = EncodedPayload::load_many_noting(&pages, store, state_id, read).await?;
             pages = self.journal.absorb_receipt_pages(loaded)?;
         }

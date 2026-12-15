@@ -1,73 +1,15 @@
-#[cfg(target_family = "wasm")]
-use std::future::Future;
 use std::{
     cmp::{Ordering, Reverse},
     collections::{BinaryHeap, HashMap},
     sync::Arc,
 };
 
-use nanocode_sync::{mpsc, oneshot};
-
-#[cfg(not(target_family = "wasm"))]
-use crate::shared_store::spawn_driver;
 use crate::{
     Committed, EventCursor, EventHit, EventHits, EventOrder, EventPage, EventQuery, EventRange,
     IndexedState, OwnedState, OwnerId, OwnerToken, StateCommit, StateCursor, StatePage, StateQuery,
     StateReader, StateStore, StateSummary, StoreError, StoreEvent, StoreFuture, StoredEvent,
     StoredState, SummaryUpdate,
 };
-
-const COMMAND_CAPACITY: usize = 64;
-
-enum Command {
-    ReadRecord {
-        state_id: String,
-        key: String,
-        result: oneshot::Sender<Result<Option<String>, StoreError>>,
-    },
-    ReadRecords {
-        state_id: String,
-        keys: Vec<String>,
-        result: oneshot::Sender<Result<Vec<Option<String>>, StoreError>>,
-    },
-    AcquireOwner {
-        state_id: String,
-        owner_id: OwnerId,
-        result: oneshot::Sender<Result<OwnedState, StoreError>>,
-    },
-    Commit {
-        state_id: String,
-        owner: OwnerToken,
-        expected_revision: u64,
-        write: Write,
-        result: oneshot::Sender<Result<Committed, StoreError>>,
-    },
-    Peek {
-        state_id: String,
-        result: oneshot::Sender<Result<StoredState, StoreError>>,
-    },
-    Owner {
-        state_id: String,
-        result: oneshot::Sender<Result<Option<OwnerToken>, StoreError>>,
-    },
-    ListStates {
-        limit: usize,
-        result: oneshot::Sender<Result<Vec<String>, StoreError>>,
-    },
-    ReadEvents {
-        state_id: String,
-        range: EventRange,
-        result: oneshot::Sender<Result<EventPage, StoreError>>,
-    },
-    QueryStates {
-        query: StateQuery,
-        result: oneshot::Sender<Result<StatePage, StoreError>>,
-    },
-    QueryEvents {
-        query: EventQuery,
-        result: oneshot::Sender<Result<EventHits, StoreError>>,
-    },
-}
 
 struct Write {
     payload: String,
@@ -79,11 +21,15 @@ struct Write {
 #[derive(Default)]
 struct Tables {
     records: HashMap<(String, String), Arc<str>>,
+    record_order: std::collections::VecDeque<(String, String)>,
     states: HashMap<String, StoredState>,
     owners: HashMap<String, OwnerToken>,
     created: Vec<String>,
     events: HashMap<String, Vec<StoredEvent>>,
+    next_event_seq: HashMap<String, u64>,
     summaries: HashMap<String, (u64, Option<StateSummary>)>,
+    max_events: Option<usize>,
+    max_records: Option<usize>,
 }
 
 impl Tables {
@@ -138,20 +84,27 @@ impl Tables {
             let retained = self
                 .records
                 .get(&(state_id.to_owned(), record.key.clone()))
+                .map(|value| &**value)
                 .or_else(|| staged.get(&record.key).copied());
-            if retained.is_some_and(|value| *value != record.value) {
+            if retained.is_some_and(|value| value != record.value.as_str()) {
                 return Err(StoreError::NotCommitted(format!(
                     "durability record `{}` has conflicting content",
                     record.key
                 )));
             }
-            staged.insert(record.key.clone(), &record.value);
+            staged.insert(record.key.clone(), record.value.as_str());
         }
         let first_event = self
-            .events
+            .next_event_seq
             .get(state_id)
-            .and_then(|events| events.last())
-            .map_or(Some(1), |last| last.seq.checked_add(1))
+            .copied()
+            .or_else(|| {
+                self.events
+                    .get(state_id)
+                    .and_then(|events| events.last())
+                    .and_then(|last| last.seq.checked_add(1))
+            })
+            .or(Some(1))
             .filter(|first| first.checked_add(events.len() as u64).is_some())
             .ok_or_else(|| {
                 StoreError::NotCommitted("in-memory durability event sequence overflow".to_owned())
@@ -162,7 +115,18 @@ impl Tables {
             if record.value.is_empty() {
                 self.records.remove(&key);
             } else {
-                self.records.entry(key).or_insert(record.value);
+                let inserted = !self.records.contains_key(&key);
+                self.records
+                    .entry(key.clone())
+                    .or_insert(record.value.into_arc());
+                if inserted && let Some(limit) = self.max_records {
+                    self.record_order.push_back(key);
+                    while self.record_order.len() > limit {
+                        if let Some(evicted) = self.record_order.pop_front() {
+                            self.records.remove(&evicted);
+                        }
+                    }
+                }
             }
         }
         let state = self.states.entry(state_id.to_owned()).or_default();
@@ -178,6 +142,16 @@ impl Tables {
             revision,
             event,
         }));
+        if count > 0 {
+            self.next_event_seq
+                .insert(state_id.to_owned(), first_event + count);
+            if let Some(limit) = self.max_events
+                && stored.len() > limit
+            {
+                let drop_count = stored.len() - limit;
+                stored.drain(..drop_count);
+            }
+        }
         assert!(
             count == 0 || stored.last().map(|last| last.seq) == Some(first_event + count - 1),
             "a commit's events take consecutive sequence numbers from its first"
@@ -401,122 +375,63 @@ fn matches_text(patterns: &[String], text: Option<&str>) -> bool {
 
 #[derive(Clone)]
 pub struct MemoryStore {
-    commands: mpsc::Sender<Command>,
+    tables: nanocode_sync::Mailbox<Tables>,
+    owned: bool,
 }
 
 impl MemoryStore {
     pub fn new() -> crate::Result<Self> {
-        let (commands, mut receiver) = mpsc::channel(COMMAND_CAPACITY);
-        let driver = async move {
-            let mut tables = Tables::default();
-            while let Some(command) = receiver.recv().await {
-                match command {
-                    Command::ReadRecord {
-                        state_id,
-                        key,
-                        result,
-                    } => {
-                        drop(
-                            result.send(Ok(tables
-                                .records
-                                .get(&(state_id, key))
-                                .map(|value| value.to_string()))),
-                        );
-                    }
-                    Command::ReadRecords {
-                        state_id,
-                        keys,
-                        result,
-                    } => {
-                        drop(
-                            result.send(Ok(keys
-                                .into_iter()
-                                .map(|key| {
-                                    tables
-                                        .records
-                                        .get(&(state_id.clone(), key))
-                                        .map(|value| value.to_string())
-                                })
-                                .collect())),
-                        );
-                    }
-                    Command::AcquireOwner {
-                        state_id,
-                        owner_id,
-                        result,
-                    } => {
-                        drop(result.send(tables.acquire(state_id, owner_id)));
-                    }
-                    Command::Commit {
-                        state_id,
-                        owner,
-                        expected_revision,
-                        write,
-                        result,
-                    } => {
-                        drop(result.send(tables.commit(
-                            &state_id,
-                            &owner,
-                            expected_revision,
-                            write,
-                        )));
-                    }
-                    Command::Owner { state_id, result } => {
-                        drop(result.send(Ok(tables.owners.get(&state_id).cloned())));
-                    }
-                    Command::Peek { state_id, result } => {
-                        drop(result.send(Ok(
-                            tables.states.get(&state_id).cloned().unwrap_or_default(),
-                        )));
-                    }
-                    Command::ListStates { limit, result } => {
-                        drop(result.send(Ok(
-                            tables.created.iter().rev().take(limit).cloned().collect(),
-                        )));
-                    }
-                    Command::ReadEvents {
-                        state_id,
-                        range,
-                        result,
-                    } => {
-                        drop(result.send(Ok(tables.read_events(&state_id, &range))));
-                    }
-                    Command::QueryStates { query, result } => {
-                        drop(result.send(Ok(tables.query_states(&query))));
-                    }
-                    Command::QueryEvents { query, result } => {
-                        drop(result.send(Ok(tables.query_events(&query))));
-                    }
-                }
-            }
-        };
-        spawn_driver(driver)?;
-        Ok(Self { commands })
+        Ok(Self::with_owner(false))
     }
 
-    async fn request<T>(
+    pub(crate) fn new_bounded(max_events: usize, max_records: usize) -> crate::Result<Self> {
+        let tables = Tables {
+            max_events: Some(max_events),
+            max_records: Some(max_records),
+            ..Tables::default()
+        };
+        Ok(Self {
+            tables: nanocode_sync::Mailbox::new(tables),
+            owned: false,
+        })
+    }
+
+    pub fn owned() -> crate::Result<Self> {
+        Ok(Self::with_owner(true))
+    }
+
+    fn with_owner(owned: bool) -> Self {
+        Self {
+            tables: nanocode_sync::Mailbox::new(Tables::default()),
+            owned,
+        }
+    }
+
+    fn request<T, F>(
         &self,
-        command: impl FnOnce(oneshot::Sender<Result<T, StoreError>>) -> Command,
-    ) -> Result<T, StoreError> {
-        let (result, receiver) = oneshot::channel();
-        self.commands
-            .send(command(result))
-            .await
-            .map_err(|_| stopped())?;
-        receiver.await.map_err(|_| stopped())?
+        job: F,
+    ) -> impl std::future::Future<Output = Result<T, StoreError>> + Send + use<T, F>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Tables) -> Result<T, StoreError> + Send + 'static,
+    {
+        self.tables.call(job)
     }
 }
 
 impl StateStore for MemoryStore {
+    fn owned_by_caller(&self) -> bool {
+        self.owned
+    }
+
     fn read_record<'a>(
         &'a mut self,
         state_id: &'a str,
         key: &'a str,
     ) -> StoreFuture<'a, Result<Option<String>, StoreError>> {
-        Box::pin(self.request(|result| Command::ReadRecord {
-            state_id: state_id.to_owned(),
-            key: key.to_owned(),
-            result,
+        let key = (state_id.to_owned(), key.to_owned());
+        Box::pin(self.request(move |tables| {
+            Ok(tables.records.get(&key).map(|value| value.to_string()))
         }))
     }
 
@@ -525,11 +440,8 @@ impl StateStore for MemoryStore {
         state_id: &'a str,
         owner_id: OwnerId,
     ) -> StoreFuture<'a, Result<OwnedState, StoreError>> {
-        Box::pin(self.request(|result| Command::AcquireOwner {
-            state_id: state_id.to_owned(),
-            owner_id,
-            result,
-        }))
+        let state_id = state_id.to_owned();
+        Box::pin(self.request(move |tables| tables.acquire(state_id, owner_id)))
     }
 
     fn replace<'a>(
@@ -540,23 +452,18 @@ impl StateStore for MemoryStore {
         payload: &'a str,
         records: &'a [crate::StoreRecord],
     ) -> StoreFuture<'a, Result<u64, StoreError>> {
-        Box::pin(async move {
-            let committed = self
-                .request(|result| Command::Commit {
-                    state_id: state_id.to_owned(),
-                    owner: owner.clone(),
-                    expected_revision,
-                    write: Write {
-                        payload: payload.to_owned(),
-                        records: records.to_vec(),
-                        events: Vec::new(),
-                        summary: SummaryUpdate::Unchanged,
-                    },
-                    result,
-                })
-                .await?;
-            Ok(committed.revision)
-        })
+        let (state_id, owner) = (state_id.to_owned(), owner.clone());
+        let write = Write {
+            payload: payload.to_owned(),
+            records: records.to_vec(),
+            events: Vec::new(),
+            summary: SummaryUpdate::Unchanged,
+        };
+        Box::pin(self.request(move |tables| {
+            tables
+                .commit(&state_id, &owner, expected_revision, write)
+                .map(|committed| committed.revision)
+        }))
     }
 
     fn supports_events(&self) -> bool {
@@ -574,17 +481,15 @@ impl StateStore for MemoryStore {
         expected_revision: u64,
         commit: StateCommit<'a>,
     ) -> StoreFuture<'a, Result<Committed, StoreError>> {
-        Box::pin(self.request(move |result| Command::Commit {
-            state_id: state_id.to_owned(),
-            owner: owner.clone(),
-            expected_revision,
-            write: Write {
-                payload: commit.payload.to_owned(),
-                records: commit.records.to_vec(),
-                events: commit.events.to_vec(),
-                summary: commit.summary.clone(),
-            },
-            result,
+        let (state_id, owner) = (state_id.to_owned(), owner.clone());
+        let write = Write {
+            payload: commit.payload.to_owned(),
+            records: commit.records.to_vec(),
+            events: commit.events.to_vec(),
+            summary: commit.summary.clone(),
+        };
+        Box::pin(self.request(move |tables| {
+            tables.commit(&state_id, &owner, expected_revision, write)
         }))
     }
 
@@ -592,27 +497,34 @@ impl StateStore for MemoryStore {
         &'a mut self,
         state_id: &'a str,
     ) -> StoreFuture<'a, Result<StoredState, StoreError>> {
-        Box::pin(self.request(|result| Command::Peek {
-            state_id: state_id.to_owned(),
-            result,
-        }))
+        Box::pin(self.read_stored(state_id))
     }
 
     fn list_states<'a>(
         &'a mut self,
         limit: usize,
     ) -> StoreFuture<'a, Result<Vec<String>, StoreError>> {
-        Box::pin(self.request(move |result| Command::ListStates { limit, result }))
+        Box::pin(self.request(move |tables| {
+            Ok(tables.created.iter().rev().take(limit).cloned().collect())
+        }))
     }
 
     fn owner<'a>(
         &'a mut self,
         state_id: &'a str,
     ) -> StoreFuture<'a, Result<Option<OwnerToken>, StoreError>> {
-        Box::pin(self.request(|result| Command::Owner {
-            state_id: state_id.to_owned(),
-            result,
-        }))
+        let state_id = state_id.to_owned();
+        Box::pin(self.request(move |tables| Ok(tables.owners.get(&state_id).cloned())))
+    }
+}
+
+impl MemoryStore {
+    fn read_stored(
+        &self,
+        state_id: &str,
+    ) -> impl std::future::Future<Output = Result<StoredState, StoreError>> + Send + use<> {
+        let state_id = state_id.to_owned();
+        self.request(move |tables| Ok(tables.states.get(&state_id).cloned().unwrap_or_default()))
     }
 }
 
@@ -621,10 +533,7 @@ impl StateReader for MemoryStore {
         &'a mut self,
         state_id: &'a str,
     ) -> StoreFuture<'a, Result<StoredState, StoreError>> {
-        Box::pin(self.request(|result| Command::Peek {
-            state_id: state_id.to_owned(),
-            result,
-        }))
+        Box::pin(self.read_stored(state_id))
     }
 
     fn read_records<'a>(
@@ -632,10 +541,17 @@ impl StateReader for MemoryStore {
         state_id: &'a str,
         keys: &'a [String],
     ) -> StoreFuture<'a, Result<Vec<Option<String>>, StoreError>> {
-        Box::pin(self.request(|result| Command::ReadRecords {
-            state_id: state_id.to_owned(),
-            keys: keys.to_vec(),
-            result,
+        let (state_id, keys) = (state_id.to_owned(), keys.to_vec());
+        Box::pin(self.request(move |tables| {
+            Ok(keys
+                .into_iter()
+                .map(|key| {
+                    tables
+                        .records
+                        .get(&(state_id.clone(), key))
+                        .map(|value| value.to_string())
+                })
+                .collect())
         }))
     }
 
@@ -644,40 +560,23 @@ impl StateReader for MemoryStore {
         state_id: &'a str,
         range: &'a EventRange,
     ) -> StoreFuture<'a, Result<EventPage, StoreError>> {
-        Box::pin(self.request(|result| Command::ReadEvents {
-            state_id: state_id.to_owned(),
-            range: range.clone(),
-            result,
-        }))
+        let (state_id, range) = (state_id.to_owned(), range.clone());
+        Box::pin(self.request(move |tables| Ok(tables.read_events(&state_id, &range))))
     }
 
     fn query_states<'a>(
         &'a mut self,
         query: &'a StateQuery,
     ) -> StoreFuture<'a, Result<StatePage, StoreError>> {
-        Box::pin(self.request(|result| Command::QueryStates {
-            query: query.clone(),
-            result,
-        }))
+        let query = query.clone();
+        Box::pin(self.request(move |tables| Ok(tables.query_states(&query))))
     }
 
     fn query_events<'a>(
         &'a mut self,
         query: &'a EventQuery,
     ) -> StoreFuture<'a, Result<EventHits, StoreError>> {
-        Box::pin(self.request(|result| Command::QueryEvents {
-            query: query.clone(),
-            result,
-        }))
+        let query = query.clone();
+        Box::pin(self.request(move |tables| Ok(tables.query_events(&query))))
     }
-}
-
-fn stopped() -> StoreError {
-    StoreError::Backend("in-memory durability store stopped".to_owned())
-}
-
-#[cfg(target_family = "wasm")]
-fn spawn_driver(driver: impl Future<Output = ()> + 'static) -> crate::Result<()> {
-    nanocode_platform::spawn_local(driver);
-    Ok(())
 }

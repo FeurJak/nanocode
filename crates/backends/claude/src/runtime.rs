@@ -10,7 +10,7 @@ use nanocode_agent_core::{
 #[cfg(target_family = "wasm")]
 use std::path::PathBuf;
 use std::sync::Arc;
-type Hook = Arc<dyn Fn(ClaudeBuilder) -> Result<ClaudeBuilder> + Send + Sync>;
+type Hook = Arc<dyn Fn(&HarnessRequest, ClaudeBuilder) -> Result<ClaudeBuilder> + Send + Sync>;
 type Route = Arc<dyn Fn(&HarnessRequest) -> Option<ClaudeClient> + Send + Sync>;
 type Direct = Arc<dyn Fn(&HarnessRequest) -> bool + Send + Sync>;
 #[derive(Clone)]
@@ -22,6 +22,7 @@ pub struct ClaudeHarness {
     direct_tools_for: Option<Direct>,
     direct_subagents: bool,
     headless: bool,
+    host_reinvokes_root: bool,
     codesign: bool,
     deadline: Option<crate::Deadline>,
 }
@@ -36,6 +37,7 @@ impl ClaudeHarness {
             direct_tools_for: None,
             direct_subagents: false,
             headless: false,
+            host_reinvokes_root: false,
             codesign: true,
             deadline: None,
         }
@@ -44,6 +46,12 @@ impl ClaudeHarness {
     #[must_use]
     pub const fn headless(mut self, headless: bool) -> Self {
         self.headless = headless;
+        self
+    }
+
+    #[must_use]
+    pub const fn host_reinvokes_root(mut self, reinvokes: bool) -> Self {
+        self.host_reinvokes_root = reinvokes;
         self
     }
 
@@ -81,9 +89,17 @@ impl ClaudeHarness {
     }
 
     #[must_use]
-    pub fn configure<F>(mut self, configure: F) -> Self
+    pub fn configure<F>(self, configure: F) -> Self
     where
         F: Fn(ClaudeBuilder) -> Result<ClaudeBuilder> + Send + Sync + 'static,
+    {
+        self.configure_for(move |_, builder| configure(builder))
+    }
+
+    #[must_use]
+    pub fn configure_for<F>(mut self, configure: F) -> Self
+    where
+        F: Fn(&HarnessRequest, ClaudeBuilder) -> Result<ClaudeBuilder> + Send + Sync + 'static,
     {
         self.configure = Some(Arc::new(configure));
         self
@@ -145,8 +161,11 @@ impl RuntimeBackend for ClaudeHarness {
     fn validate_model(&self, model: &str) -> Result<()> {
         ModelSelection::new(self.id(), model).validate()
     }
-    fn checkpoint_format(&self) -> Option<Arc<dyn nanocode_durability::CheckpointFormat>> {
+    fn checkpoint_format(&self) -> Option<Arc<dyn crate::durability_rt::CheckpointFormat>> {
         Some(Arc::new(crate::durability::ClaudeCheckpointFormat))
+    }
+    fn gate_extract(&self, tools: Vec<String>) -> Option<Arc<dyn nanocode_gates::Extract>> {
+        Some(Arc::new(crate::durability::ClaudeExtract::new(tools)))
     }
     fn build(&self, request: RuntimeRequest) -> BackendFuture<AgentResult> {
         let RuntimeRequest {
@@ -171,6 +190,10 @@ impl RuntimeBackend for ClaudeHarness {
         let direct_subagents = self.direct_subagents;
         let deadline = self.deadline;
         let headless = self.headless;
+        let mode = crate::claude_tools::InstallMode {
+            headless,
+            host_reinvokes_root: self.host_reinvokes_root,
+        };
         let codesign = self.codesign;
         Box::pin(async move {
             let remote = settings
@@ -180,24 +203,28 @@ impl RuntimeBackend for ClaudeHarness {
             let subagents = subagents
                 .filter(|_| !direct || remote || direct_subagents || spec.parent.is_some());
             let direct = direct && (cfg!(target_family = "wasm") || !remote);
+            #[cfg(not(nanocode_gates_only))]
             let fold_notice = !remote
                 && configure.is_none()
                 && spec.checkpoint.is_none()
                 && !matches!(settings.tools, Some(AgentTools::PerAgent(_)));
+            #[cfg(not(nanocode_gates_only))]
             let host = services.clone();
+            let mixed = !services.direct_code_tools().is_empty();
             let shared = services.shared_tools(remote).await?;
             if spec.model.family() != HarnessFamily::Claude {
                 return Err(NanocodeError::InvalidRequest(
                     "the Claude harness requires a Claude model".into(),
                 ));
             }
+            let placement = Arc::clone(&spec.spawn_factory);
             let mut builder = nanocode_agent_core::Agent::builder(crate::Claude::new(
                 client,
                 spec.model.as_str(),
             ))
             .thinking(spec.thinking)?
-            .spawn_factory(spec.spawn_factory)
-            .host_context(spec.host_context)
+            .spawn_factory(Arc::clone(&spec.spawn_factory))
+            .host_context(spec.host_context.clone())
             .workspace(workspace.to_string_lossy().into_owned());
             if let Some(instructions) = settings.instructions {
                 builder = builder.system(instructions.to_string());
@@ -211,15 +238,19 @@ impl RuntimeBackend for ClaudeHarness {
                 builder = builder.images(images);
             }
             if let Some(configure) = configure {
-                builder = configure(builder)?.workspace(workspace.to_string_lossy().into_owned());
+                builder =
+                    configure(&spec, builder)?.workspace(workspace.to_string_lossy().into_owned());
             }
             if let Some(deadline) = deadline {
                 builder = builder.deadline(deadline);
             }
             builder = builder.headless(headless).codesign(codesign);
-            #[cfg(not(target_family = "wasm"))]
             if direct {
-                builder = builder.upstream_web().upstream_context();
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    builder = builder.upstream_web();
+                }
+                builder = builder.upstream_context();
             }
             if remote && let Some(AgentTools::Shared(hand)) = settings.tools.clone() {
                 let described = hand.clone();
@@ -249,6 +280,9 @@ impl RuntimeBackend for ClaudeHarness {
                 .as_ref()
                 .map(|state| state.shared_store());
             builder = builder.tools_factory(move |handle| {
+                let root = placement
+                    .working_directory(handle.session_id())?
+                    .unwrap_or_else(|| root.clone());
                 let selected = tools
                     .as_ref()
                     .map(|tools| tools.materialize(handle.clone()))
@@ -295,7 +329,7 @@ impl RuntimeBackend for ClaudeHarness {
                         services.runner_routing(),
                         services.process_executors().foreground(),
                         &providers,
-                        headless,
+                        mode,
                         direct,
                     )
                 }
@@ -307,17 +341,19 @@ impl RuntimeBackend for ClaudeHarness {
                         selected.map(prepare).transpose()?,
                         additive,
                         direct,
-                        headless,
+                        mode,
                     )
                 }
             });
-            builder = builder.code_only(!direct && (cfg!(not(target_family = "wasm")) || remote));
+            builder = builder
+                .code_only(!direct && !mixed && (cfg!(not(target_family = "wasm")) || remote));
             if let Some(checkpoint) = spec.checkpoint {
                 builder = builder.resume(checkpoint)?;
             }
 
             if let Some(state) = spec.durable_state {
-                use nanocode_durability::DurableAgentExt as _;
+                use crate::durability_rt::DurableAgentExt as _;
+                #[cfg(not(nanocode_gates_only))]
                 if fold_notice
                     && let Some(record) = state
                         .described_record()
@@ -328,16 +364,23 @@ impl RuntimeBackend for ClaudeHarness {
                         spec.parent.as_ref().map(AgentHandle::session_id),
                     )
                 {
-                    let (deferred, existing, _seed) =
-                        builder
-                            .clone()
-                            .deferred_durability(&state, record, text.clone())?;
+                    let (deferred, existing, _seed) = builder
+                        .clone()
+                        .deferred_durability(&state, record, text.clone())
+                        .await?;
+                    let deferred = if spec.parent.is_some() {
+                        deferred.subagent_defaults()
+                    } else {
+                        deferred
+                    };
                     match nanocode_agent_core::Agent::persist_created(deferred.build()).await {
                         Ok((agent, events)) => {
                             host.initial_notice_committed(&agent, text);
                             return Ok((agent, events));
                         }
-                        Err(_) if existing.load(std::sync::atomic::Ordering::SeqCst) => {}
+                        Err(_) if existing.load(std::sync::atomic::Ordering::SeqCst) => {
+                            builder = crate::sim::reopened(builder, &text);
+                        }
                         Err(error) => return Err(error),
                     }
                 }
@@ -346,6 +389,11 @@ impl RuntimeBackend for ClaudeHarness {
                     nanocode_trace::info_span!(target: "nanocode", "claude.open.durability"),
                 )
                 .await?;
+            } else if let Some(session_id) = spec.options.session_id.clone() {
+                builder = builder.session_id(session_id);
+            }
+            if spec.parent.is_some() {
+                builder = builder.subagent_defaults();
             }
             nanocode_trace::info_span!(target: "nanocode", "claude.open.build")
                 .in_scope(|| builder.build())
@@ -359,7 +407,7 @@ fn claude_tools(
     selected: Option<nanocode_tool_host::Tools>,
     additive: Vec<Arc<dyn nanocode_tool_contracts::Tool>>,
     direct: bool,
-    headless: bool,
+    mode: crate::claude_tools::InstallMode,
 ) -> Result<crate::ClaudeTools> {
     use nanocode_tool_contracts::ToolCollection as _;
     if let Some(selected) = selected {
@@ -372,7 +420,7 @@ fn claude_tools(
                 .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?,
             false => selected,
         };
-        return crate::claude_tools::install(&selected, workspace, handle, headless);
+        return crate::claude_tools::install(&selected, workspace, handle, mode);
     }
     crate::ClaudeTools::new().add_shared_tools(additive)
 }
@@ -391,7 +439,7 @@ impl nanocode_agent_config::configuration::DefaultRuntimeBackend for ClaudeHarne
             None
         }
     }
-    fn builtin_format() -> Arc<dyn nanocode_durability::CheckpointFormat> {
+    fn builtin_format() -> Arc<dyn crate::durability_rt::CheckpointFormat> {
         Arc::new(crate::durability::ClaudeCheckpointFormat)
     }
 }

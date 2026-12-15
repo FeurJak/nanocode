@@ -27,16 +27,17 @@ pub use uuid::{Simple, Uuid, UuidError, Variant};
 
 mod zone;
 pub use zone::{
-    civil_from_days, days_from_civil, local_date, time_zone_name, utc_date, utc_offset_seconds,
+    civil_from_days, days_from_civil, local_date, parse_utc_date_time, time_zone_name, utc_date, utc_date_time,
+    utc_offset_seconds,
 };
 
 #[cfg(not(target_family = "wasm"))]
 mod native;
 #[cfg(not(target_family = "wasm"))]
 pub use native::{
-    Handle, Host, HostFuture, Lent, Sleep, TryCurrentError, host, install, lend, now, sleep,
-    sleep_until, spawn, spawn_blocking, spawn_joined, spawn_on, spawn_task, system_time, timeout,
-    timeout_at,
+    Handle, Host, HostFuture, Lent, Sleep, TryCurrentError, block_on, build, executable_build,
+    host, install, lend, now, sleep, sleep_until, spawn, spawn_blocking, spawn_joined, spawn_on,
+    spawn_task, system_time, timeout, timeout_at,
 };
 
 #[cfg(not(target_family = "wasm"))]
@@ -99,12 +100,16 @@ pub async fn timeout<F: std::future::Future>(
     future: F,
 ) -> Result<F::Output, Elapsed> {
     let mut future = std::pin::pin!(future);
-    let mut delay = sleep(duration);
+    let mut delay = None;
     std::future::poll_fn(|context| {
         if let std::task::Poll::Ready(output) = future.as_mut().poll(context) {
             return std::task::Poll::Ready(Ok(output));
         }
-        delay.as_mut().poll(context).map(|()| Err(Elapsed))
+        delay
+            .get_or_insert_with(|| sleep(duration))
+            .as_mut()
+            .poll(context)
+            .map(|()| Err(Elapsed))
     })
     .await
 }

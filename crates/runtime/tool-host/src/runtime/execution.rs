@@ -3,11 +3,14 @@ use crate::embedded::{CodeModeHost, CodeModeHostError};
 use nanocode_code_mode::remote::{CodeModeExecutors, HandRoute, Placement};
 use nanocode_sync::Atom;
 
+use crate::effects::{Deferred, ended};
+
 pub struct ToolRuntime {
     inner: Runtime,
     recovery: Option<Arc<dyn crate::ToolRecovery>>,
     effect_gate: Option<Arc<dyn crate::effects::EffectGate>>,
     tool_settings: nanocode_tool_contracts::ToolSettings,
+    web_search: bool,
 }
 
 enum Runtime {
@@ -56,7 +59,13 @@ impl ToolRuntime {
             recovery: None,
             effect_gate: None,
             tool_settings: nanocode_tool_contracts::ToolSettings::DEFAULT,
+            web_search: false,
         }
+    }
+
+    #[must_use]
+    pub const fn web_search_enabled(&self) -> bool {
+        self.web_search
     }
 
     #[must_use]
@@ -83,7 +92,12 @@ impl ToolRuntime {
             recovery: tools.recovery(),
             effect_gate: tools.effect_gate(),
             tool_settings: tools.tool_settings(),
+            web_search: tools.web_search_enabled(),
         }
+    }
+
+    fn deferred(&self, context: ToolContext<'_>, source: &str) -> Option<Arc<Deferred>> {
+        Deferred::new(self.effect_gate.as_ref(), context, source)
     }
 
     const fn stamp<'call>(&self, context: ToolContext<'call>) -> ToolContext<'call> {
@@ -99,6 +113,24 @@ impl ToolRuntime {
             context
         } else {
             context.with_tool_settings(self.tool_settings)
+        }
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn holds_nested_metadata(&self) -> bool {
+        match &self.inner {
+            Runtime::Native(runtime) => runtime.holds_nested_metadata(),
+            Runtime::Host(_) => false,
+        }
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn nested_tool_metadata(&self) -> Arc<[Arc<Value>]> {
+        match &self.inner {
+            Runtime::Native(runtime) => runtime.nested_tool_metadata(),
+            Runtime::Host(_) => Arc::from([]),
         }
     }
 
@@ -169,6 +201,13 @@ impl ToolRuntime {
         }
     }
 
+    pub fn try_model_specs(&self, session_id: &str) -> Result<Vec<ToolDefinition>, String> {
+        match &self.inner {
+            Runtime::Native(runtime) => Ok(runtime.model_specs(session_id)),
+            Runtime::Host(runtime) => runtime.try_model_specs(session_id),
+        }
+    }
+
     pub(crate) fn model_contract(
         &self,
         session_id: &str,
@@ -176,6 +215,16 @@ impl ToolRuntime {
         match &self.inner {
             Runtime::Native(runtime) => runtime.model_contract(session_id),
             Runtime::Host(runtime) => runtime.model_contract(session_id),
+        }
+    }
+
+    pub(crate) fn try_model_contract(
+        &self,
+        session_id: &str,
+    ) -> Result<(Vec<ToolDefinition>, Vec<(String, String)>), String> {
+        match &self.inner {
+            Runtime::Native(runtime) => Ok(runtime.model_contract(session_id)),
+            Runtime::Host(runtime) => runtime.try_model_contract(session_id),
         }
     }
 
@@ -212,10 +261,15 @@ impl ToolRuntime {
         let context = self.stamp(context);
         Box::pin(async move {
             self.barrier().await?;
-            match &self.inner {
+            let deferred = self.deferred(context, source);
+            let hook = deferred.as_ref().map(Deferred::hook);
+            let context = context.with_cell_gate(hook.as_ref());
+            let execution = match &self.inner {
                 Runtime::Native(runtime) => runtime.execute_code(source, context).await,
                 Runtime::Host(runtime) => runtime.execute_code(source, context).await,
-            }
+            };
+            ended(deferred.as_deref(), &execution).await;
+            execution
         })
     }
 
@@ -231,7 +285,10 @@ impl ToolRuntime {
         let context = self.stamp(context);
         Box::pin(async move {
             self.barrier().await?;
-            match &self.inner {
+            let deferred = self.deferred(context, source);
+            let hook = deferred.as_ref().map(Deferred::hook);
+            let context = context.with_cell_gate(hook.as_ref());
+            let execution = match &self.inner {
                 Runtime::Native(runtime) => {
                     runtime
                         .execute_code_with_updates(source, context, observer)
@@ -242,7 +299,9 @@ impl ToolRuntime {
                         .execute_code_with_updates(source, context, observer)
                         .await
                 }
-            }
+            };
+            ended(deferred.as_deref(), &execution).await;
+            execution
         })
     }
 
@@ -257,10 +316,14 @@ impl ToolRuntime {
         let context = self.stamp_owned(context);
         Box::pin(async move {
             self.barrier().await?;
-            match &self.inner {
+            let deferred = self.deferred(context.as_context(), source);
+            let context = context.with_cell_gate(deferred.as_ref().map(Deferred::hook));
+            let execution = match &self.inner {
                 Runtime::Native(runtime) => runtime.execute_code_owned(source, context).await,
                 Runtime::Host(runtime) => runtime.execute_code_owned(source, context).await,
-            }
+            };
+            ended(deferred.as_deref(), &execution).await;
+            execution
         })
     }
 
@@ -276,7 +339,9 @@ impl ToolRuntime {
         let context = self.stamp_owned(context);
         Box::pin(async move {
             self.barrier().await?;
-            match &self.inner {
+            let deferred = self.deferred(context.as_context(), source);
+            let context = context.with_cell_gate(deferred.as_ref().map(Deferred::hook));
+            let execution = match &self.inner {
                 Runtime::Native(runtime) => {
                     runtime
                         .execute_code_owned_with_updates(source, context, observer)
@@ -287,7 +352,9 @@ impl ToolRuntime {
                         .execute_code_owned_with_updates(source, context, observer)
                         .await
                 }
-            }
+            };
+            ended(deferred.as_deref(), &execution).await;
+            execution
         })
     }
 
@@ -441,13 +508,30 @@ impl ToolRuntime {
         }
     }
 
+    pub async fn close_session(&self, session_id: &str) {
+        match &self.inner {
+            Runtime::Native(runtime) => {
+                for policy in &runtime.registry.policies {
+                    policy.close_session(session_id).await;
+                }
+            }
+            Runtime::Host(runtime) => runtime.close_session(session_id).await,
+        }
+    }
+
     pub async fn hand_notices(
         &self,
         session_id: &str,
         wait: std::time::Duration,
     ) -> Result<crate::embedded::JobNotices, crate::embedded::CodeModeHostError> {
         match &self.inner {
-            Runtime::Native(_) => Ok(crate::embedded::JobNotices::default()),
+            Runtime::Native(runtime) => match &runtime.executors {
+                Some(executors) => {
+                    nanocode_code_mode::embedded::CodeModeHost::notices(executors, session_id, wait)
+                        .await
+                }
+                None => Ok(crate::embedded::JobNotices::default()),
+            },
             Runtime::Host(runtime) => runtime.hand_notices(session_id, wait).await,
         }
     }
@@ -566,6 +650,7 @@ struct NativeToolRuntimeControl {
     current_turn: Arc<AtomicU64>,
     executors: Option<CodeModeExecutors>,
     sessions: Arc<Atom<HashSet<Arc<str>>>>,
+    metadata: Arc<super::registry::HeldMetadata>,
 }
 
 struct IgnoreUpdates;
@@ -636,7 +721,7 @@ impl NativeToolRuntime {
                 .iter()
                 .any(|existing| Arc::ptr_eq(existing, &policy))
             {
-                registry.policies.push(policy);
+                registry.add_policy(policy);
             }
         }
         if self.exposure.is_none() {
@@ -711,6 +796,7 @@ impl NativeToolRuntime {
             self.exec_yield = Some(after);
         }
         self.output_budget = tools.output_budget();
+        registry.also_direct(&tools.direct_code_tools);
         registry.hand_calls = tools
             .hand_calls
             .clone()
@@ -833,7 +919,20 @@ impl NativeToolRuntime {
             current_turn: Arc::clone(&self.current_turn),
             executors: self.executors.clone(),
             sessions: Arc::clone(&self.sessions),
+            metadata: self.registry.held_metadata(),
         }
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn holds_nested_metadata(&self) -> bool {
+        self.registry.holds_nested_metadata()
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn nested_tool_metadata(&self) -> Arc<[Arc<Value>]> {
+        self.registry.shared_nested_tool_metadata()
     }
 
     #[must_use]
@@ -871,7 +970,9 @@ impl NativeToolRuntime {
                 self.output_budget,
             ),
         ];
-        if let Some(pins) = &self.text_pins {
+        if let Some(pins) = &self.text_pins
+            && !crate::sim::mutated(crate::sim::Mutation::CodeModePinsSkipped)
+        {
             crate::pins::pin_code_mode(
                 pins.as_ref(),
                 &mut native,
@@ -883,28 +984,36 @@ impl NativeToolRuntime {
                 ),
             );
         }
-        if self.is_code_only() {
+        if self.is_code_only() && self.registry.direct_definitions().next().is_none() {
             return native;
         }
+        let mut direct_definitions: Vec<ToolDefinition> = self
+            .registry
+            .direct_definitions()
+            .filter(|definition| !matches!(definition, ToolDefinition::ToolSearch { .. }))
+            .cloned()
+            .collect();
+        if !crate::sim::mutated(crate::sim::Mutation::DirectToolsUnsorted) {
+            crate::code_mode_order::sort_definitions(&mut direct_definitions);
+        }
         let mut direct = group_direct_code_mode_definitions(
-            self.registry
-                .direct_definitions()
-                .filter(|definition| !matches!(definition, ToolDefinition::ToolSearch { .. }))
-                .cloned()
-                .collect(),
+            direct_definitions,
             &catalog.names,
+            &self.registry.policies,
         );
         if self.exposure.unwrap_or_default() == ToolExposure::DirectOnly {
             native.clear();
         }
         native.append(&mut direct);
-        native.extend(
-            self.registry
-                .definitions()
-                .iter()
-                .filter(|definition| matches!(definition, ToolDefinition::ToolSearch { .. }))
-                .cloned(),
-        );
+        if !self.is_code_only() {
+            native.extend(
+                self.registry
+                    .definitions()
+                    .iter()
+                    .filter(|definition| matches!(definition, ToolDefinition::ToolSearch { .. }))
+                    .cloned(),
+            );
+        }
         native
     }
 
@@ -1153,12 +1262,13 @@ impl NativeToolRuntime {
 fn group_direct_code_mode_definitions(
     definitions: Vec<ToolDefinition>,
     code_mode_names: &HashSet<String>,
+    policies: &[Arc<dyn crate::CodeModeToolPolicy>],
 ) -> Vec<ToolDefinition> {
     let mut grouped = Vec::<ToolDefinition>::new();
     for definition in definitions {
         let canonical_name = definition.name().to_owned();
         let mut definition = if code_mode_names.contains(&canonical_name) {
-            crate::code_mode_description::augment_definition_for_code_mode(definition)
+            crate::policy::augment_direct_definition(policies, definition)
         } else {
             definition
         };
@@ -1261,6 +1371,9 @@ impl NativeToolRuntimeControl {
                 Some(turn.saturating_add(1))
             });
         self.code_mode.begin_turn();
+        if !crate::sim::mutated(crate::sim::Mutation::TurnKeepsMetadata) {
+            self.metadata.release();
+        }
         for (session, host) in self.remote() {
             host.begin_turn(&session);
         }

@@ -21,6 +21,28 @@ const STEER_STATE_FORMAT: u8 = 9;
 
 const INDEX_STATE_FORMAT: u8 = 10;
 
+const STEER_INDEX_STATE_FORMAT: u8 = 11;
+
+const RECEIPT_FIRST_RELEASE: &str = "build-de300ce";
+
+const STEER_FIRST_RELEASE: &str = "build-a0221eb";
+
+const INDEX_FIRST_RELEASE: &str = "build-b9cf33f";
+
+const STEER_INDEX_FIRST_RELEASE: &str = "build-4de86a6";
+
+const DEFAULT_STATE_FORMAT: u8 = STEER_INDEX_STATE_FORMAT;
+
+const STATE_RELEASES: [(u8, Option<&str>); 7] = [
+    (STATE_FORMAT, Some(RECEIPT_FIRST_RELEASE)),
+    (INLINE_STATE_FORMAT, Some(RECEIPT_FIRST_RELEASE)),
+    (HEAD_STATE_FORMAT, Some(RECEIPT_FIRST_RELEASE)),
+    (RECEIPT_STATE_FORMAT, Some(RECEIPT_FIRST_RELEASE)),
+    (STEER_STATE_FORMAT, Some(STEER_FIRST_RELEASE)),
+    (INDEX_STATE_FORMAT, Some(INDEX_FIRST_RELEASE)),
+    (STEER_INDEX_STATE_FORMAT, Some(STEER_INDEX_FIRST_RELEASE)),
+];
+
 const RECEIPT_PAGE: usize = 16;
 
 const RECEIPT_LEAF: usize = 1;
@@ -418,6 +440,28 @@ impl OperationState {
             || !self.steers.is_empty()
     }
 
+    fn stages(&self) -> bool {
+        self.input.stages_step()
+            || self
+                .continuation
+                .as_ref()
+                .is_some_and(EncodedPayload::stages_head)
+            || match &self.status {
+                OperationStatus::Completed { checkpoint, output } => {
+                    checkpoint.stages() || output.stages_step()
+                }
+                OperationStatus::Failed { checkpoint, .. }
+                | OperationStatus::Cancelled {
+                    checkpoint: Some(checkpoint),
+                } => checkpoint.stages(),
+                _ => false,
+            }
+            || self.steps.values().any(|step| {
+                step.input.stages_step()
+                    || matches!(&step.status, StepStatus::Completed(output) if output.stages_step())
+            })
+    }
+
     fn stage_unless(&mut self, records: &mut Vec<StoreRecord>, known: &dyn Fn(&str) -> bool) {
         self.input.stage_step_unless(records, known);
         if let Some(value) = &mut self.continuation {
@@ -484,6 +528,7 @@ impl OperationState {
 struct SealedReceipts {
     count: u64,
     through: u64,
+    #[serde(default)]
     levels: Vec<Vec<EncodedPayload>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     index: Option<SealedIndex>,
@@ -499,6 +544,15 @@ impl SealedReceipts {
             .as_ref()
             .is_some_and(|index| !index.may_hold(operation_id))
     }
+}
+
+/// A sealed receipt page a claimed lookup reads, with the first sealed position it covers and
+/// its level (0 for a leaf).
+#[derive(Clone, Debug)]
+pub struct CoveredPage {
+    pub page: EncodedPayload,
+    pub first: u64,
+    pub level: usize,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -544,13 +598,71 @@ impl SealedIndex {
     }
 
     fn may_hold(&self, operation_id: &str) -> bool {
-        self.filters.iter().any(|bits| {
-            let mask = bits.len() as u64 * 8 - 1;
-            Self::probes(operation_id).all(|probe| {
-                let bit = probe & mask;
-                bits[(bit / 8) as usize] & (1 << (bit % 8)) != 0
-            })
+        self.filters
+            .iter()
+            .any(|bits| Self::filter_holds(bits, operation_id))
+    }
+
+    fn filter_holds(bits: &[u8], operation_id: &str) -> bool {
+        let mask = bits.len() as u64 * 8 - 1;
+        Self::probes(operation_id).all(|probe| {
+            let bit = probe & mask;
+            bits[(bit / 8) as usize] & (1 << (bit % 8)) != 0
         })
+    }
+
+    /// The first sealed position filter covers: every filter before it holds its capacity.
+    const fn filter_start(filter: usize) -> u64 {
+        (RECEIPT_PAGE as u64) * ((1 << filter) - 1)
+    }
+
+    /// The sealed positions, below count, whose filters may hold this id.
+    fn claimed(&self, operation_id: &str, count: u64) -> Vec<std::ops::Range<u64>> {
+        self.filters
+            .iter()
+            .enumerate()
+            .filter(|(_, bits)| Self::filter_holds(bits, operation_id))
+            .map(|(filter, _)| {
+                let start = Self::filter_start(filter);
+                start.min(count)..(start + Self::capacity(filter)).min(count)
+            })
+            .filter(|range| !range.is_empty())
+            .collect()
+    }
+
+    /// Whether a filter not yet loaded by a claimed lookup may hold this id: None when the
+    /// index has more filters than a claimed mask tracks.
+    fn claimed_by_unloaded(&self, operation_id: &str, loaded: u64) -> Option<bool> {
+        if self.filters.len() > u64::BITS as usize {
+            return None;
+        }
+        Some(self.filters.iter().enumerate().any(|(filter, bits)| {
+            loaded & (1 << filter) == 0 && Self::filter_holds(bits, operation_id)
+        }))
+    }
+
+    /// The filters that may hold this id, as a mask.
+    fn claiming(&self, operation_id: &str) -> u64 {
+        self.filters
+            .iter()
+            .enumerate()
+            .take(u64::BITS as usize)
+            .filter(|(_, bits)| Self::filter_holds(bits, operation_id))
+            .fold(0, |mask, (filter, _)| mask | 1 << filter)
+    }
+
+    /// Whether the filter of this sealed position may hold this id.
+    fn holds_at(&self, operation_id: &str, position: u64) -> bool {
+        self.filters
+            .get(Self::filter_of(position))
+            .is_some_and(|bits| Self::filter_holds(bits, operation_id))
+    }
+
+    fn insert_operation(&mut self, operation_id: &str, operation: &OperationState, position: u64) {
+        self.insert(operation_id, position);
+        for message_id in operation.steer_receipts.keys() {
+            self.insert(message_id, position);
+        }
     }
 
     fn insert(&mut self, operation_id: &str, position: u64) {
@@ -612,7 +724,7 @@ struct NodePage<'a> {
 
 struct PageOperations<'a> {
     ids: &'a [String],
-    operations: &'a BTreeMap<String, Box<OperationState>>,
+    operations: &'a BTreeMap<String, Arc<OperationState>>,
 }
 
 impl serde::Serialize for PageOperations<'_> {
@@ -635,6 +747,11 @@ struct Archive {
 }
 
 impl Archive {
+    fn empty() -> Arc<Self> {
+        static EMPTY: std::sync::OnceLock<Arc<Archive>> = std::sync::OnceLock::new();
+        Arc::clone(EMPTY.get_or_init(|| Arc::new(Archive::default())))
+    }
+
     fn insert(&mut self, operation_id: String, operation: OperationState) {
         if self
             .first
@@ -649,7 +766,7 @@ impl Archive {
 
 #[derive(Clone, Copy)]
 pub struct Operations<'a> {
-    head: &'a BTreeMap<String, Box<OperationState>>,
+    head: &'a BTreeMap<String, Arc<OperationState>>,
     archive: &'a Archive,
 }
 
@@ -705,19 +822,69 @@ pub enum FirstReceipt {
     Page(EncodedPayload),
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Debug)]
+pub struct SteerScan {
+    index: SealedIndex,
+    operations: u64,
+    pending: Vec<EncodedPayload>,
+    through: u64,
+}
+
+impl SteerScan {
+    #[must_use]
+    pub fn next_pages(&mut self) -> Vec<EncodedPayload> {
+        let start = self.pending.len().saturating_sub(RECEIPT_PAGE);
+        let pages = self.pending.split_off(start);
+        assert!(
+            pages.len() <= RECEIPT_PAGE,
+            "a steer scan reads at most one receipt page of pages at once"
+        );
+        pages
+    }
+
+    pub fn absorb(&mut self, pages: &[EncodedPayload]) -> Result<()> {
+        assert!(
+            pages.len() <= RECEIPT_PAGE,
+            "a steer scan absorbs the pages it asked for"
+        );
+        for page in pages {
+            let (operations, children) = JournalState::receipt_page(page)?;
+            self.pending.extend(children.into_iter().rev());
+            for (operation_id, operation) in &operations {
+                validate_operation(operation_id, operation, self.through)?;
+                if !operation.status.is_terminal() {
+                    return Err(Error::InvalidState(format!(
+                        "sealed receipt page {} holds unfinished operation `{operation_id}`",
+                        page.key()
+                    )));
+                }
+                self.index
+                    .insert_operation(operation_id, operation, self.operations);
+                self.operations += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct JournalState {
     revision: u64,
-    operations: BTreeMap<String, Box<OperationState>>,
+    operations: BTreeMap<String, Arc<OperationState>>,
     archive: Arc<Archive>,
     latest_checkpoint: Option<(u64, EncodedPayload)>,
     sealed: SealedReceipts,
     unloaded: u64,
     resident: u64,
+    /// The sealed index filters whose positions a claimed lookup loaded: an id they alone
+    /// claim is not among the unloaded receipts.
+    claimed_filters: u64,
     staged: Vec<StoreRecord>,
     sealing: Vec<OperationState>,
     inline_steers: bool,
     unindexed: bool,
+    steers_indexed: bool,
+    steers_unlabeled: bool,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -740,7 +907,7 @@ pub struct RetainedCheckpoint<R> {
     pub nanocode_session: Option<R>,
 }
 
-struct WireOperations<'a>(&'a BTreeMap<String, Box<OperationState>>);
+struct WireOperations<'a>(&'a BTreeMap<String, Arc<OperationState>>);
 
 impl serde::Serialize for WireOperations<'_> {
     fn serialize<S: serde::Serializer>(
@@ -749,6 +916,17 @@ impl serde::Serialize for WireOperations<'_> {
     ) -> std::result::Result<S::Ok, S::Error> {
         serializer.collect_map(self.0.iter().map(|(id, operation)| (id, operation.wire())))
     }
+}
+
+fn level_width(level: usize) -> Result<usize> {
+    u32::try_from(level)
+        .ok()
+        .and_then(|level| RECEIPT_PAGE.checked_pow(level))
+        .ok_or_else(|| {
+            Error::InvalidState(format!(
+                "sealed receipt level {level} is deeper than a count reaches"
+            ))
+        })
 }
 
 fn seal_page(
@@ -778,8 +956,8 @@ struct DurableCheckpointRef<'a> {
     format: u8,
     operations: WireOperations<'a>,
     latest_checkpoint: Option<&'a EncodedPayload>,
-    #[serde(skip_serializing_if = "SealedReceipts::is_empty")]
-    sealed: &'a SealedReceipts,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sealed: Option<&'a SealedReceipts>,
 }
 
 #[derive(serde::Serialize)]
@@ -789,17 +967,70 @@ struct RetainedCheckpointRef<'a, R> {
     nanocode_session: Option<&'a R>,
 }
 
+impl Default for JournalState {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            operations: BTreeMap::new(),
+            archive: Archive::empty(),
+            latest_checkpoint: None,
+            sealed: SealedReceipts::default(),
+            unloaded: 0,
+            resident: 0,
+            claimed_filters: 0,
+            staged: Vec::new(),
+            sealing: Vec::new(),
+            inline_steers: false,
+            unindexed: false,
+            steers_indexed: false,
+            steers_unlabeled: Self::writable_format() < STEER_INDEX_STATE_FORMAT,
+        }
+    }
+}
+
 impl JournalState {
-    pub const NEWEST_FORMAT: u8 = INDEX_STATE_FORMAT;
+    pub const NEWEST_FORMAT: u8 = STEER_INDEX_STATE_FORMAT;
+
+    #[must_use]
+    pub fn state_formats() -> Vec<(u8, Option<&'static str>)> {
+        let formats = STATE_RELEASES.to_vec();
+        assert_eq!(
+            formats.last().map(|(format, _)| *format),
+            Some(Self::NEWEST_FORMAT)
+        );
+        assert!(formats.is_sorted_by_key(|(format, _)| *format));
+        formats
+    }
+
+    #[must_use]
+    pub fn writable_format() -> u8 {
+        let released = STATE_RELEASES
+            .iter()
+            .any(|(format, release)| *format == DEFAULT_STATE_FORMAT && release.is_some());
+        assert!(released, "a release reads the default state format");
+        assert!(
+            DEFAULT_STATE_FORMAT <= Self::NEWEST_FORMAT,
+            "the default state format is registered"
+        );
+        DEFAULT_STATE_FORMAT
+    }
 
     pub fn write_format(&mut self, format: u8) -> Result<()> {
-        if !(RECEIPT_STATE_FORMAT..=INDEX_STATE_FORMAT).contains(&format) {
+        if !(RECEIPT_STATE_FORMAT..=Self::NEWEST_FORMAT).contains(&format) {
             return Err(Error::InvalidState(format!(
-                "state format {format} is not one this build writes ({RECEIPT_STATE_FORMAT} to {INDEX_STATE_FORMAT})"
+                "state format {format} is not one this build writes ({RECEIPT_STATE_FORMAT} to {})",
+                Self::NEWEST_FORMAT
+            )));
+        }
+        let writable = Self::writable_format();
+        if format > writable {
+            return Err(Error::InvalidState(format!(
+                "state format {format} is newer than the default state format {writable}, which formats.txt records as deployed"
             )));
         }
         self.inline_steers = format < STEER_STATE_FORMAT;
         self.unindexed = format < INDEX_STATE_FORMAT;
+        self.steers_unlabeled = format < STEER_INDEX_STATE_FORMAT;
         if self.unindexed {
             self.sealed.index = None;
         }
@@ -823,7 +1054,9 @@ impl JournalState {
             operation.stage_unless(&mut records, known);
         }
         for operation in self.operations.values_mut() {
-            operation.stage_unless(&mut records, known);
+            if operation.stages() {
+                Arc::make_mut(operation).stage_unless(&mut records, known);
+            }
         }
         if let Some((_, value)) = &mut self.latest_checkpoint {
             value.stage_unless(&mut records, known);
@@ -858,7 +1091,41 @@ impl JournalState {
 
     #[must_use]
     pub fn receipts_exclude(&self, operation_id: &str) -> bool {
-        self.unloaded == 0 || self.sealed.excludes(operation_id)
+        self.unloaded == 0
+            || self.sealed.excludes(operation_id)
+            || self.sealed.index.as_ref().is_some_and(|index| {
+                index.claimed_by_unloaded(operation_id, self.claimed_filters) == Some(false)
+            })
+    }
+
+    #[must_use]
+    pub fn receipts_exclude_steer(&self, message_id: &str) -> bool {
+        self.unloaded == 0 || self.steers_indexed && self.sealed.excludes(message_id)
+    }
+
+    fn sealable(&self) -> Vec<String> {
+        let mut head = self
+            .operations
+            .iter()
+            .map(|(id, operation)| (id.as_str(), &**operation))
+            .collect::<Vec<_>>();
+        sort_accepted(&mut head);
+        let settled = head
+            .iter()
+            .take_while(|(_, operation)| operation.status.is_terminal())
+            .count();
+        head[..settled / RECEIPT_LEAF * RECEIPT_LEAF]
+            .iter()
+            .map(|(id, _)| (*id).to_owned())
+            .collect()
+    }
+
+    fn archive_index(&self) -> SealedIndex {
+        let mut index = SealedIndex::default();
+        for (position, (operation_id, operation)) in (0..).zip(self.archive.operations.iter()) {
+            index.insert_operation(operation_id, operation, position);
+        }
+        index
     }
 
     #[must_use]
@@ -875,7 +1142,9 @@ impl JournalState {
     }
 
     pub fn first_in_receipt_page(page: &EncodedPayload) -> Result<FirstReceipt> {
-        let ReceiptPage { operations, pages } = page.decode()?;
+        let ReceiptPage {
+            operations, pages, ..
+        } = page.decode()?;
         if let Some(child) = pages.into_iter().next() {
             return Ok(FirstReceipt::Page(child));
         }
@@ -896,6 +1165,143 @@ impl JournalState {
         !self.operations.is_empty() || !self.sealed.is_empty()
     }
 
+    /// The sealed position ranges whose index filters claim this id, while the sealed receipts
+    /// are not loaded. None when no index answers: then only a whole hydrate can.
+    #[must_use]
+    pub fn claimed_receipts(&self, operation_id: &str) -> Option<Vec<std::ops::Range<u64>>> {
+        if self.unloaded == 0 {
+            return None;
+        }
+        let index = self.sealed.index.as_ref()?;
+        Some(index.claimed(operation_id, self.sealed.count))
+    }
+
+    /// The top sealed receipt pages that cover any of these positions. Levels keep the oldest
+    /// pages in the top level, and a page in level k covers RECEIPT_PAGE^k positions in order.
+    pub fn receipt_pages_covering(
+        &self,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<CoveredPage>> {
+        let mut covered = Vec::new();
+        let mut first = 0;
+        for (level, pages) in self.sealed.levels.iter().enumerate().rev() {
+            let width = level_width(level)? as u64 * RECEIPT_LEAF as u64;
+            for page in pages {
+                let span = first..first + width;
+                if ranges
+                    .iter()
+                    .any(|range| range.start < span.end && span.start < range.end)
+                {
+                    covered.push(CoveredPage {
+                        page: page.clone(),
+                        first,
+                        level,
+                    });
+                }
+                first += width;
+            }
+        }
+        if first != self.sealed.count {
+            return Err(Error::InvalidState(format!(
+                "sealed receipt levels cover {first} operations, not the {} their head records",
+                self.sealed.count
+            )));
+        }
+        Ok(covered)
+    }
+
+    /// The children of a loaded node page that cover any of these positions.
+    pub fn receipt_children_covering(
+        covered: &CoveredPage,
+        page: &EncodedPayload,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<CoveredPage>> {
+        assert!(covered.level > 0, "only a node page has children");
+        let (operations, pages) = Self::receipt_page(page)?;
+        let level = covered.level - 1;
+        let width = level_width(level)? as u64 * RECEIPT_LEAF as u64;
+        if !operations.is_empty() || pages.len() != RECEIPT_PAGE {
+            return Err(Error::InvalidState(format!(
+                "sealed receipt node {} holds {} pages and {} receipts",
+                page.key(),
+                pages.len(),
+                operations.len()
+            )));
+        }
+        Ok((covered.first..)
+            .step_by(usize::try_from(width).expect("a level width fits usize"))
+            .zip(pages)
+            .filter(|(first, _)| {
+                ranges
+                    .iter()
+                    .any(|range| range.start < first + width && *first < range.end)
+            })
+            .map(|(first, page)| CoveredPage { page, first, level })
+            .collect())
+    }
+
+    /// Takes the receipts of loaded leaf pages a claimed lookup read. Each receipt must be held
+    /// by its position's filter; when one is not, the index does not follow the pages (an index
+    /// rebuilt over the archive in id order) and nothing is taken: Ok(false), and the caller
+    /// hydrates every page.
+    pub fn absorb_claimed(
+        &mut self,
+        operation_id: &str,
+        leaves: Vec<(CoveredPage, EncodedPayload)>,
+    ) -> Result<bool> {
+        let Some(index) = self.sealed.index.as_ref() else {
+            return Ok(false);
+        };
+        let claiming = index.claiming(operation_id);
+        let mut taken = Vec::new();
+        for (covered, page) in leaves {
+            assert_eq!(covered.level, 0, "a claimed lookup absorbs leaf pages");
+            let (operations, pages) = Self::receipt_page(&page)?;
+            if !pages.is_empty() {
+                return Err(Error::InvalidState(format!(
+                    "sealed receipt leaf {} holds pages",
+                    page.key()
+                )));
+            }
+            let mut ordered = operations.into_iter().collect::<Vec<_>>();
+            ordered.sort_by_key(|(_, operation)| operation.accepted_order);
+            for (position, (operation_id, operation)) in (covered.first..).zip(ordered) {
+                if !index.holds_at(&operation_id, position) {
+                    return Ok(false);
+                }
+                taken.push((operation_id, operation));
+            }
+        }
+        for (operation_id, operation) in taken {
+            validate_operation(&operation_id, &operation, self.sealed.through)?;
+            if !operation.status.is_terminal() {
+                return Err(Error::InvalidState(format!(
+                    "a sealed receipt page holds unfinished operation `{operation_id}`"
+                )));
+            }
+            if self.archive.operations.contains_key(&operation_id) {
+                continue;
+            }
+            if self.operations.contains_key(&operation_id) {
+                return Err(Error::InvalidState(format!(
+                    "sealed operation `{operation_id}` appears more than once"
+                )));
+            }
+            self.unloaded = self.unloaded.checked_sub(1).ok_or_else(|| {
+                Error::InvalidState(
+                    "sealed receipt pages hold more operations than their head records".to_owned(),
+                )
+            })?;
+            self.resident += 1;
+            Arc::make_mut(&mut self.archive).insert(operation_id, operation);
+        }
+        if self.unloaded == 0 {
+            self.resident = 0;
+        }
+        self.claimed_filters |= claiming;
+        Ok(true)
+    }
+
     #[must_use]
     pub fn receipt_pages(&self) -> Vec<EncodedPayload> {
         if self.unloaded == 0 {
@@ -904,13 +1310,38 @@ impl JournalState {
         self.sealed.levels.iter().flatten().cloned().collect()
     }
 
+    #[must_use]
+    pub fn receipt_pages_oldest_first(&self) -> Vec<EncodedPayload> {
+        if self.unloaded == 0 {
+            return Vec::new();
+        }
+        self.sealed.levels.iter().rev().flatten().cloned().collect()
+    }
+
+    pub fn receipt_page(
+        page: &EncodedPayload,
+    ) -> Result<(BTreeMap<String, OperationState>, Vec<EncodedPayload>)> {
+        let ReceiptPage {
+            operations, pages, ..
+        } = page.decode()?;
+        if operations.is_empty() == pages.is_empty() {
+            return Err(Error::InvalidState(format!(
+                "sealed receipt page {} must hold either receipts or pages",
+                page.key()
+            )));
+        }
+        Ok((operations, pages))
+    }
+
     pub fn absorb_receipt_pages(
         &mut self,
         pages: Vec<EncodedPayload>,
     ) -> Result<Vec<EncodedPayload>> {
         let mut children = Vec::new();
         for page in pages {
-            let ReceiptPage { operations, pages } = page.decode()?;
+            let ReceiptPage {
+                operations, pages, ..
+            } = page.decode()?;
             if operations.is_empty() == pages.is_empty() {
                 return Err(Error::InvalidState(format!(
                     "sealed receipt page {} must hold either receipts or pages",
@@ -960,38 +1391,71 @@ impl JournalState {
         Ok(children)
     }
 
+    #[must_use]
+    pub fn steer_scan(&self) -> Option<SteerScan> {
+        if self.unloaded == 0 || self.steers_indexed || self.unindexed {
+            return None;
+        }
+        let mut pending = self.receipt_pages_oldest_first();
+        pending.reverse();
+        assert!(
+            !pending.is_empty(),
+            "unloaded sealed receipts have pages to scan"
+        );
+        Some(SteerScan {
+            index: SealedIndex::default(),
+            operations: 0,
+            pending,
+            through: self.sealed.through,
+        })
+    }
+
+    pub fn index_steers(&mut self, scan: SteerScan) -> Result<()> {
+        assert!(
+            scan.pending.is_empty(),
+            "a steer scan indexes once it has read every page"
+        );
+        assert!(
+            !self.steers_indexed,
+            "a steer scan runs only while steers are unindexed"
+        );
+        if scan.operations != self.sealed.count {
+            return Err(Error::InvalidState(format!(
+                "sealed receipt pages hold {} operations, not the {} their head records",
+                scan.operations, self.sealed.count
+            )));
+        }
+        self.sealed.index = Some(scan.index);
+        self.steers_indexed = true;
+        assert!(
+            self.receipts_indexed(),
+            "an indexed steer scan leaves the receipts indexed"
+        );
+        Ok(())
+    }
+
     pub fn seal_receipts(&mut self) -> Result<()> {
         if !self.receipts_indexed() {
             return Err(Error::InvalidState(
                 "receipts cannot be sealed before the sealed pages are loaded".to_owned(),
             ));
         }
-        if self.sealed.index.is_none() && !self.unindexed {
-            let mut index = SealedIndex::default();
-            for (position, operation_id) in (0..).zip(self.archive.operations.keys()) {
-                index.insert(operation_id, position);
-            }
-            self.sealed.index = Some(index);
+        let rebuilt = self.sealed.index.is_none() || (!self.steers_indexed && self.unloaded == 0);
+        if rebuilt && !self.unindexed {
+            assert_eq!(
+                self.archive.operations.len() as u64,
+                self.sealed.count,
+                "a sealed index is built over every sealed operation"
+            );
+            self.sealed.index = Some(self.archive_index());
+            self.steers_indexed = true;
         }
-        let mut head = self
-            .operations
-            .iter()
-            .map(|(id, operation)| (id.as_str(), &**operation))
-            .collect::<Vec<_>>();
-        sort_accepted(&mut head);
-        let settled = head
-            .iter()
-            .take_while(|(_, operation)| operation.status.is_terminal())
-            .count();
-        let sealed = head[..settled / RECEIPT_LEAF * RECEIPT_LEAF]
-            .iter()
-            .map(|(id, _)| (*id).to_owned())
-            .collect::<Vec<_>>();
+        let sealed = self.sealable();
         for chunk in sealed.chunks(RECEIPT_LEAF) {
             for operation_id in chunk {
                 if let Some(operation) = self.operations.get_mut(operation_id) {
-                    self.sealing.push((**operation).clone());
-                    operation.stage_unless(&mut Vec::new(), &|_| true);
+                    self.sealing.push(OperationState::clone(operation));
+                    Arc::make_mut(operation).stage_unless(&mut Vec::new(), &|_| true);
                 }
             }
             let page = EncodedPayload::encode(&LeafPage {
@@ -1006,7 +1470,12 @@ impl JournalState {
             }
             if let Some(index) = &mut self.sealed.index {
                 for (position, operation_id) in (self.sealed.count..).zip(chunk) {
-                    index.insert(operation_id, position);
+                    let operation = self.operations.get(operation_id).ok_or_else(|| {
+                        Error::InvalidState(format!(
+                            "sealed operation {operation_id} left the head before its index"
+                        ))
+                    })?;
+                    index.insert_operation(operation_id, operation, position);
                 }
             }
             self.sealed.count += chunk.len() as u64;
@@ -1018,7 +1487,7 @@ impl JournalState {
             let archive = Arc::make_mut(&mut self.archive);
             for operation_id in sealed {
                 if let Some(operation) = self.operations.remove(&operation_id) {
-                    archive.insert(operation_id, *operation);
+                    archive.insert(operation_id, Arc::unwrap_or_clone(operation));
                 }
             }
         }
@@ -1048,7 +1517,9 @@ impl JournalState {
     pub fn steer_page_children(pages: &[EncodedPayload]) -> Result<Vec<EncodedPayload>> {
         let mut children = Vec::new();
         for page in pages {
-            let ReceiptPage { operations, pages } = page.decode()?;
+            let ReceiptPage {
+                operations, pages, ..
+            } = page.decode()?;
             if !operations.is_empty() || pages.is_empty() {
                 return Err(Error::InvalidState(format!(
                     "sealed steer page {} must hold pages",
@@ -1062,9 +1533,13 @@ impl JournalState {
 
     pub fn absorb_steers(&mut self, operation_id: &str, slots: &[EncodedPayload]) -> Result<()> {
         let revision = self.revision;
-        let operation = self.operations.get_mut(operation_id).ok_or_else(|| {
-            Error::InvalidState(format!("operation `{operation_id}` was not accepted"))
-        })?;
+        let operation = self
+            .operations
+            .get_mut(operation_id)
+            .map(Arc::make_mut)
+            .ok_or_else(|| {
+                Error::InvalidState(format!("operation `{operation_id}` was not accepted"))
+            })?;
         operation.absorb_steers(operation_id, slots)?;
         validate_operation(operation_id, operation, revision)
     }
@@ -1140,25 +1615,36 @@ impl JournalState {
         })
     }
 
+    #[must_use]
+    pub fn format(&self) -> u8 {
+        if self.sealed.index.is_some()
+            && !self.sealed.is_empty()
+            && self.steers_indexed
+            && !self.steers_unlabeled
+        {
+            STEER_INDEX_STATE_FORMAT
+        } else if self.sealed.index.is_some() && !self.sealed.is_empty() {
+            INDEX_STATE_FORMAT
+        } else if self.seals_steers() {
+            STEER_STATE_FORMAT
+        } else if self.inlines_receipts() {
+            RECEIPT_STATE_FORMAT
+        } else if self.inlines_continuations() {
+            HEAD_STATE_FORMAT
+        } else if self.inlines_steps() {
+            INLINE_STATE_FORMAT
+        } else {
+            STATE_FORMAT
+        }
+    }
+
     pub fn checkpoint_payload<R: serde::Serialize>(&self, session: Option<&R>) -> Result<String> {
         serde_json::to_string(&RetainedCheckpointRef {
             nanocode_durable_state: DurableCheckpointRef {
-                format: if self.sealed.index.is_some() && !self.sealed.is_empty() {
-                    INDEX_STATE_FORMAT
-                } else if self.seals_steers() {
-                    STEER_STATE_FORMAT
-                } else if self.inlines_receipts() {
-                    RECEIPT_STATE_FORMAT
-                } else if self.inlines_continuations() {
-                    HEAD_STATE_FORMAT
-                } else if self.inlines_steps() {
-                    INLINE_STATE_FORMAT
-                } else {
-                    STATE_FORMAT
-                },
+                format: self.format(),
                 operations: WireOperations(&self.operations),
                 latest_checkpoint: self.latest_checkpoint(),
-                sealed: &self.sealed,
+                sealed: (!self.sealed.is_empty()).then_some(&self.sealed),
             },
             nanocode_session: session,
         })
@@ -1174,28 +1660,30 @@ impl JournalState {
                 archive
                     .operations
                     .into_iter()
-                    .map(|(operation_id, operation)| (operation_id, Box::new(operation))),
+                    .map(|(operation_id, operation)| (operation_id, Arc::new(operation))),
             );
             changed = true;
         }
         let before = self.operations.len();
         Self::retain_terminal_operations(&mut self.operations, limit);
         changed |= self.operations.len() != before;
-        for operation in self
-            .operations
-            .values_mut()
-            .filter(|operation| operation.status.is_terminal())
-        {
-            changed |= !operation.steps.is_empty() || !operation.steers.is_empty();
+        for operation in self.operations.values_mut().filter(|operation| {
+            operation.status.is_terminal()
+                && (!operation.steps.is_empty()
+                    || operation.continuation.is_some()
+                    || !operation.steers.is_empty())
+        }) {
+            let operation = Arc::make_mut(operation);
             operation.steps.clear();
-            changed |= operation.continuation.take().is_some();
+            operation.continuation = None;
             operation.steers.clear();
+            changed = true;
         }
         changed
     }
 
     fn retain_terminal_operations(
-        operations: &mut BTreeMap<String, Box<OperationState>>,
+        operations: &mut BTreeMap<String, Arc<OperationState>>,
         limit: usize,
     ) {
         let mut terminal_orders = operations
@@ -1203,11 +1691,14 @@ impl JournalState {
             .filter(|operation| operation.status.is_terminal())
             .map(|operation| operation.accepted_order)
             .collect::<Vec<_>>();
-        terminal_orders.sort_unstable_by(|left, right| right.cmp(left));
-        terminal_orders.truncate(limit);
-        let retained = terminal_orders.into_iter().collect::<BTreeSet<_>>();
+        if terminal_orders.len() <= limit {
+            return;
+        }
+        let dropped = terminal_orders.len() - limit;
+        let oldest_kept = (limit > 0).then(|| *terminal_orders.select_nth_unstable(dropped).1);
         operations.retain(|_, operation| {
-            !operation.status.is_terminal() || retained.contains(&operation.accepted_order)
+            !operation.status.is_terminal()
+                || oldest_kept.is_some_and(|oldest| operation.accepted_order >= oldest)
         });
     }
 
@@ -1223,8 +1714,10 @@ impl JournalState {
             || checkpoint.format == INLINE_STATE_FORMAT
             || checkpoint.format == HEAD_STATE_FORMAT
             || checkpoint.format == RECEIPT_STATE_FORMAT
+                && !crate::sim::mutated(crate::sim::Mutation::StateFormatForgotten)
             || checkpoint.format == STEER_STATE_FORMAT
-            || checkpoint.format == INDEX_STATE_FORMAT)
+            || checkpoint.format == INDEX_STATE_FORMAT
+            || checkpoint.format == STEER_INDEX_STATE_FORMAT)
         {
             return Err(Error::InvalidState(format!(
                 "unsupported state format {}",
@@ -1234,7 +1727,9 @@ impl JournalState {
         if sealed.through > revision
             || sealed.count > sealed.through
             || sealed.is_empty() != sealed.levels.iter().all(Vec::is_empty)
-            || (checkpoint.format == INDEX_STATE_FORMAT && !sealed.is_empty())
+            || ((checkpoint.format == INDEX_STATE_FORMAT
+                || checkpoint.format == STEER_INDEX_STATE_FORMAT)
+                && !sealed.is_empty())
                 != sealed.index.is_some()
             || sealed
                 .index
@@ -1273,16 +1768,23 @@ impl JournalState {
         });
         let state = Self {
             revision,
-            operations: checkpoint.operations,
-            archive: Arc::default(),
+            operations: checkpoint
+                .operations
+                .into_iter()
+                .map(|(operation_id, operation)| (operation_id, Arc::from(operation)))
+                .collect(),
+            archive: Archive::empty(),
             latest_checkpoint,
             unloaded: sealed.count,
             resident: 0,
+            claimed_filters: 0,
+            steers_indexed: sealed.is_empty() || checkpoint.format == STEER_INDEX_STATE_FORMAT,
             sealed,
             staged: Vec::new(),
             sealing: Vec::new(),
             inline_steers: false,
             unindexed: false,
+            steers_unlabeled: Self::writable_format() < STEER_INDEX_STATE_FORMAT,
         };
         for (operation_id, operation) in &state.operations {
             if matches!(
@@ -1622,7 +2124,7 @@ impl JournalState {
             } => {
                 self.operations.insert(
                     operation_id,
-                    Box::new(OperationState {
+                    Arc::new(OperationState {
                         steer_receipts: nanocode_sync::OrdMap::new(),
                         continuation: None,
                         retired_model_calls: 0,
@@ -1798,9 +2300,13 @@ impl JournalState {
                 "terminal operation `{operation_id}` was changed"
             )));
         }
-        let operation = self.operations.get_mut(operation_id).ok_or_else(|| {
-            Error::InvalidState(format!("operation `{operation_id}` was not accepted"))
-        })?;
+        let operation = self
+            .operations
+            .get_mut(operation_id)
+            .map(Arc::make_mut)
+            .ok_or_else(|| {
+                Error::InvalidState(format!("operation `{operation_id}` was not accepted"))
+            })?;
         if operation.status.is_terminal() {
             return Err(Error::InvalidState(format!(
                 "terminal operation `{operation_id}` was changed"

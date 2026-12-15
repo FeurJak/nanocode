@@ -3,6 +3,7 @@ use serde_json::json;
 
 enum Noticed {
     Appended(Option<Snapshot>),
+    #[allow(dead_code)]
     Retry,
 }
 
@@ -20,7 +21,7 @@ pub(super) fn append_developer_notice<'a>(
             let shared = state.shared();
             let (text, prefix) = (text.clone(), prefix.clone());
             let noticed = state
-                .session
+                .session()
                 .admit(move || Box::pin(async move { append_admitted(shared, text, prefix).await }))
                 .await??;
             match noticed {
@@ -37,7 +38,10 @@ async fn append_admitted(
     prefix: Option<String>,
 ) -> Result<Noticed> {
     loop {
-        let seen = state.session.revision();
+        let seen = state
+            .session
+            .get()
+            .map_or(0, crate::session::Session::revision);
         if state.life.stopped() {
             return Err(NanocodeError::AgentStopped);
         }
@@ -49,13 +53,21 @@ async fn append_admitted(
         {
             return Ok(Noticed::Appended(None));
         }
+        if let Some(prefix) = prefix.as_deref() {
+            snapshot
+                .developer_notices
+                .retain(|(_, queued)| !queued.starts_with(prefix));
+        }
         snapshot
             .developer_notices
             .push((nanocode_platform::uuid_v7().to_string(), text.clone()));
         let owner = Arc::clone(&state);
+        let superseded = prefix.clone();
         if let Some(noticed) = state
-            .session
-            .persist_at(seen, move || Box::pin(persist_notice(owner, snapshot)))
+            .session()
+            .persist_at(seen, move || {
+                Box::pin(persist_notice(owner, snapshot, superseded))
+            })
             .await?
         {
             return noticed;
@@ -63,7 +75,11 @@ async fn append_admitted(
     }
 }
 
-async fn persist_notice(state: Arc<State>, snapshot: Snapshot) -> Result<Noticed> {
+async fn persist_notice(
+    state: Arc<State>,
+    snapshot: Snapshot,
+    superseded: Option<String>,
+) -> Result<Noticed> {
     let notice = snapshot
         .developer_notices
         .last()
@@ -71,7 +87,7 @@ async fn persist_notice(state: Arc<State>, snapshot: Snapshot) -> Result<Noticed
         .ok_or_else(|| unsupported("Claude developer notice is missing"))?;
     if let Some(policy) = &state.policy {
         let operation = state
-            .steering
+            .steering()
             .call(|turns| {
                 turns
                     .iter()
@@ -91,19 +107,26 @@ async fn persist_notice(state: Arc<State>, snapshot: Snapshot) -> Result<Noticed
                 )
                 .await?;
             policy.complete_step(operation, step, Value::Null).await?;
-        } else if let Err(error) = policy
-            .checkpoint(serde_json::to_value(&snapshot).map_err(provider_error)?)
-            .await
-        {
-            if error.execution_policy_disposition()
-                == Some(nanocode_agent_core::ExecutionPolicyDisposition::Retry)
+        } else {
+            #[cfg(not(nanocode_gates_only))]
+            if policy.journals_continuation()
+                && let Err(error) = policy
+                    .checkpoint(serde_json::to_value(&snapshot).map_err(provider_error)?)
+                    .await
             {
-                return Ok(Noticed::Retry);
+                if error.execution_policy_disposition()
+                    == Some(nanocode_agent_core::ExecutionPolicyDisposition::Retry)
+                {
+                    return Ok(Noticed::Retry);
+                }
+                return Err(error);
             }
-            return Err(error);
         }
     }
     state.developer_notices.update(|queued| {
+        if let Some(prefix) = superseded.as_deref() {
+            queued.retain(|(id, text)| id == &notice.0 || !text.starts_with(prefix));
+        }
         if !queued.iter().any(|(id, _)| id == &notice.0) {
             queued.push(notice.clone());
         }

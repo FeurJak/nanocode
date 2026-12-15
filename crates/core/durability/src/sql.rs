@@ -28,6 +28,75 @@ impl serde::Serialize for SqlStatement<'_> {
 
 pub type SqlRow = Vec<Option<String>>;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SqlParam<'a> {
+    Text(&'a str),
+    Int(i64),
+    Bytes(&'a [u8]),
+    BytesArray(&'a [&'a [u8]]),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SqlQuery<'a> {
+    pub sql: &'static str,
+    pub params: Vec<SqlParam<'a>>,
+}
+
+pub trait SqlSink: MaybeSend {
+    fn row(&mut self, statement: usize, columns: &[Option<&[u8]>]) -> Result<(), StoreError>;
+}
+
+impl<F: FnMut(usize, &[Option<&[u8]>]) -> Result<(), StoreError> + MaybeSend> SqlSink for F {
+    fn row(&mut self, statement: usize, columns: &[Option<&[u8]>]) -> Result<(), StoreError> {
+        self(statement, columns)
+    }
+}
+
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+fn hex_into(text: &mut String, bytes: &[u8]) {
+    text.reserve(bytes.len() * 2);
+    for byte in bytes {
+        text.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
+        text.push(char::from(HEX_DIGITS[usize::from(byte & 0x0f)]));
+    }
+}
+
+impl SqlParam<'_> {
+    fn text(&self, dialect: SqlDialect) -> String {
+        let hex_prefix = match dialect {
+            SqlDialect::Postgres => "\\x",
+            SqlDialect::Sqlite => "",
+        };
+        match *self {
+            Self::Text(text) => text.to_owned(),
+            Self::Int(value) => value.to_string(),
+            Self::Bytes(bytes) => {
+                let mut text = hex_prefix.to_owned();
+                hex_into(&mut text, bytes);
+                text
+            }
+            Self::BytesArray(values) => {
+                let (open, close, quote) = match dialect {
+                    SqlDialect::Postgres => ('{', '}', "\"\\\\x"),
+                    SqlDialect::Sqlite => ('[', ']', "\""),
+                };
+                let mut text = String::from(open);
+                for (at, bytes) in values.iter().enumerate() {
+                    if at > 0 {
+                        text.push(',');
+                    }
+                    text.push_str(quote);
+                    hex_into(&mut text, bytes);
+                    text.push('"');
+                }
+                text.push(close);
+                text
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum SqlAccess {
     Read,
@@ -58,6 +127,14 @@ pub trait Sql: MaybeSend + MaybeSync {
     ) -> StoreFuture<'a, Result<Vec<Vec<SqlRow>>, StoreError>>;
 
     fn call_bound(&self) -> Option<Duration>;
+
+    fn read_capacity(&self) -> u32 {
+        1
+    }
+
+    fn row_bytes_max(&self) -> Option<u64> {
+        None
+    }
 
     fn run<'a>(
         &'a self,
@@ -94,6 +171,57 @@ pub trait Sql: MaybeSend + MaybeSync {
     fn readers(&self) -> usize {
         1
     }
+
+    fn binary_rows(&self) -> bool {
+        false
+    }
+
+    fn stream<'a>(
+        &'a self,
+        access: SqlAccess,
+        settle: Settle,
+        operation: &'static str,
+        statements: &'a [SqlQuery<'a>],
+        sink: &'a mut dyn SqlSink,
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            let dialect = self.dialect();
+            let texts: Vec<Vec<String>> = statements
+                .iter()
+                .map(|statement| {
+                    statement
+                        .params
+                        .iter()
+                        .map(|param| param.text(dialect))
+                        .collect()
+                })
+                .collect();
+            let bound: Vec<SqlStatement<'_>> = statements
+                .iter()
+                .zip(&texts)
+                .map(|(statement, params)| SqlStatement {
+                    sql: statement.sql,
+                    params: params.iter().map(String::as_str).collect(),
+                })
+                .collect();
+            let results = match access {
+                SqlAccess::Write => self.write(settle, operation, &bound).await?,
+                SqlAccess::Read | SqlAccess::Schema | SqlAccess::Autocommit => {
+                    self.run(access, operation, &bound).await?
+                }
+            };
+            for (statement, rows) in results.iter().enumerate() {
+                for row in rows {
+                    let columns: Vec<Option<&[u8]>> = row
+                        .iter()
+                        .map(|column| column.as_deref().map(str::as_bytes))
+                        .collect();
+                    sink.row(statement, &columns)?;
+                }
+            }
+            Ok(())
+        })
+    }
 }
 
 type Dialects = [&'static str; 2];
@@ -112,10 +240,20 @@ pub struct Migration {
     pub adopt: Option<MissingColumn>,
 }
 
+/// One component's SQL schema: the `nanocode_formats` component it records and its migrations,
+/// in the order every database ran them. A migration is never edited, removed or reordered once
+/// it lands: a later one changes the schema (docs/FORMATS.md).
+#[derive(Clone, Copy, Debug)]
+pub struct Schema {
+    pub component: &'static str,
+    pub migrations: &'static [Migration],
+}
+
 const CREATE_FORMATS: Dialects = [
-    "CREATE TABLE IF NOT EXISTS nanocode_formats (component TEXT PRIMARY KEY, version INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS nanocode_formats (component TEXT PRIMARY KEY, version INTEGER NOT NULL) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS nanocode_formats (component TEXT PRIMARY KEY, version BIGINT NOT NULL)",
 ];
+const FORMAT_ABSENT_SQLITE: &str = "SELECT json(CASE WHEN EXISTS (SELECT 1 FROM nanocode_formats WHERE component = ?1) THEN 'the component has a format' ELSE 'null' END)";
 const READ_FORMAT: Dialects = [
     "SELECT CAST(version AS TEXT) FROM nanocode_formats WHERE component = ?1",
     "SELECT CAST(version AS TEXT) FROM nanocode_formats WHERE component = $1::text",
@@ -170,7 +308,7 @@ fn answered(
 
 fn lock_timed_out(error: &StoreError) -> bool {
     match error {
-        StoreError::Busy => true,
+        StoreError::Busy | StoreError::NotCommitted(_) => true,
         StoreError::Backend(message) => message.contains(LOCK_NOT_AVAILABLE),
         _ => false,
     }
@@ -284,7 +422,14 @@ pub async fn drop_index_concurrently<H: Sql + ?Sized>(
     }
     let timeout = MIGRATE_LOCK_TIMEOUT_MS.to_string();
     for attempt in 1..=MIGRATE_LOCK_TRIES {
-        match run_checked(host, SqlAccess::Autocommit, "index", &lock_bounded(&timeout, drop)).await {
+        match run_checked(
+            host,
+            SqlAccess::Autocommit,
+            "index",
+            &lock_bounded(&timeout, drop),
+        )
+        .await
+        {
             Ok(_) => return Ok(()),
             Err(error) if attempt < MIGRATE_LOCK_TRIES && lock_timed_out(&error) => {
                 nanocode_platform::sleep(Duration::from_millis(MIGRATE_LOCK_TIMEOUT_MS)).await;
@@ -305,31 +450,64 @@ pub async fn migrate_format<H: Sql + ?Sized>(
         .map(drop)
 }
 
+pub async fn migrate_format_after_miss<H: Sql + ?Sized>(
+    host: &H,
+    component: &'static str,
+    migrations: &[Migration],
+) -> Result<bool, StoreError> {
+    assert!(!migrations.is_empty(), "a format has at least one version");
+    if !crate::sim::mutated(crate::sim::Mutation::MigrationReordered)
+        && create_fresh(host, component, migrations, &[]).await.is_some()
+    {
+        return Ok(true);
+    }
+    migrate_format(host, component, migrations).await?;
+    Ok(false)
+}
+
 pub async fn migrate_format_then<H: Sql + ?Sized>(
     host: &H,
     component: &'static str,
     migrations: &[Migration],
     then: &[SqlStatement<'_>],
 ) -> Result<Vec<Vec<SqlRow>>, StoreError> {
+    migrate_probed(host, component, migrations, &[], then)
+        .await
+        .map(|(_, then)| then)
+}
+
+pub(crate) async fn migrate_probed<H: Sql + ?Sized>(
+    host: &H,
+    component: &'static str,
+    migrations: &[Migration],
+    probe: &[SqlStatement<'_>],
+    then: &[SqlStatement<'_>],
+) -> Result<(Vec<Vec<SqlRow>>, Vec<Vec<SqlRow>>), StoreError> {
     let mut last: Option<String> = None;
     loop {
-        match migrate_once(host, component, migrations, then).await {
+        let mut probed = Vec::with_capacity(probe.len());
+        match migrate_once(host, component, migrations, probe, then, &mut probed).await {
             Err(StoreError::Backend(text))
                 if created_concurrently(&text) && last.as_deref() != Some(text.as_str()) =>
             {
                 last = Some(text);
             }
-            answer => return answer,
+            answer => {
+                let answer = answer?;
+                assert_eq!(probed.len(), probe.len(), "each probe answers in the check");
+                return Ok((probed, answer));
+            }
         }
     }
 }
 
-const CREATED_CONCURRENTLY: [&str; 5] = [
+const CREATED_CONCURRENTLY: [&str; 6] = [
     "pg_type_typname_nsp_index",
     "pg_class_relname_nsp_index",
     "pg_proc_proname_args_nsp_index",
     "(ERROR 42710)",
     "(ERROR 42P07)",
+    "convert_to(bytea",
 ];
 
 fn created_concurrently(text: &str) -> bool {
@@ -340,21 +518,50 @@ async fn migrate_once<H: Sql + ?Sized>(
     host: &H,
     component: &'static str,
     migrations: &[Migration],
+    probe: &[SqlStatement<'_>],
     then: &[SqlStatement<'_>],
+    probed: &mut Vec<Vec<SqlRow>>,
 ) -> Result<Vec<Vec<SqlRow>>, StoreError> {
+    let reordered: Vec<Migration>;
+    let migrations =
+        if crate::sim::mutated(crate::sim::Mutation::MigrationReordered) && migrations.len() > 1 {
+            reordered = [&migrations[1..2], &migrations[..1], &migrations[2..]].concat();
+            &reordered
+        } else {
+            migrations
+        };
     let dialect = host.dialect();
-    let check = [
+    let known = u32::try_from(migrations.len()).unwrap_or(u32::MAX);
+    if let Some(read) = read_current(host, component, known, probe).await? {
+        *probed = read;
+        return if then.is_empty() {
+            Ok(Vec::new())
+        } else {
+            schema_batch(host, then).await
+        };
+    }
+    if dialect == SqlDialect::Sqlite
+        && probe.is_empty()
+        && let Some(created) = create_fresh(host, component, migrations, then).await
+    {
+        return Ok(created);
+    }
+    let check: Vec<_> = [
         statement(dialect, &CREATE_FORMATS, Vec::new()),
         statement(dialect, &READ_FORMAT, vec![component]),
-    ];
-    let known = u32::try_from(migrations.len()).unwrap_or(u32::MAX);
+    ]
+    .into_iter()
+    .chain(probe.iter().cloned())
+    .collect();
     let current = |results: &[Vec<SqlRow>]| -> Result<u64, StoreError> {
         Ok(match single(&results[1])? {
             Some(row) => counter(row, 0)?,
             None => 0,
         })
     };
-    let stored = current(&schema_batch(host, &check).await?)?;
+    let mut checked = schema_batch(host, &check).await?;
+    let stored = current(&checked)?;
+    *probed = checked.split_off(2);
     if stored > u64::from(known) {
         return Err(StoreError::UnsupportedFormat {
             component,
@@ -397,9 +604,7 @@ async fn migrate_once<H: Sql + ?Sized>(
         if !column_present(&results[statements.len() - 1])? {
             let add = [statement(dialect, &adopt.add, Vec::new())];
             if let Err(error) = schema_batch(host, &add).await
-                && !column_present(
-                    &schema_batch(host, &[probe()]).await?[0],
-                )?
+                && !column_present(&schema_batch(host, &[probe()]).await?[0])?
             {
                 return Err(error);
             }
@@ -414,6 +619,131 @@ async fn migrate_once<H: Sql + ?Sized>(
         }
     }
     Ok(Vec::new())
+}
+
+async fn read_current<H: Sql + ?Sized>(
+    host: &H,
+    component: &'static str,
+    known: u32,
+    probe: &[SqlStatement<'_>],
+) -> Result<Option<Vec<Vec<SqlRow>>>, StoreError> {
+    let read: Vec<_> = std::iter::once(statement(host.dialect(), &READ_FORMAT, vec![component]))
+        .chain(probe.iter().cloned())
+        .collect();
+    let Ok(mut results) = run_checked(host, SqlAccess::Read, "format", &read).await else {
+        return Ok(None);
+    };
+    let probed = results.split_off(1);
+    let stored = match results
+        .first()
+        .map(|rows| single(rows))
+        .transpose()?
+        .flatten()
+    {
+        Some(row) => counter(row, 0)?,
+        None => 0,
+    };
+    if stored > u64::from(known) && !crate::sim::mutated(crate::sim::Mutation::ReadServesAhead) {
+        return Err(StoreError::UnsupportedFormat {
+            component,
+            stored,
+            known,
+        });
+    }
+    if stored < u64::from(known) {
+        return Ok(None);
+    }
+    assert_eq!(probed.len(), probe.len(), "each probe answers in the read");
+    Ok(Some(probed))
+}
+
+const FORMAT_ABSENT_POSTGRES: &str =
+    "SELECT 1 / CASE WHEN EXISTS (SELECT 1 FROM nanocode_formats WHERE component = $1::text) THEN 0 ELSE 1 END";
+
+async fn create_fresh<H: Sql + ?Sized>(
+    host: &H,
+    component: &'static str,
+    migrations: &[Migration],
+    then: &[SqlStatement<'_>],
+) -> Option<Vec<Vec<SqlRow>>> {
+    if migrations.iter().any(|migration| migration.adopt.is_some()) {
+        return None;
+    }
+    let dialect = host.dialect();
+    let final_version = migrations.len().to_string();
+    let versions: Vec<String> = (1..=migrations.len()).map(|at| at.to_string()).collect();
+    let statements: Vec<_> = match dialect {
+        SqlDialect::Sqlite => {
+            let schema =
+                migrations
+                    .iter()
+                    .zip(&versions)
+                    .flat_map(|(migration, version)| {
+                        migration.statements[dialect as usize]
+                            .iter()
+                            .map(|sql| SqlStatement {
+                                sql,
+                                params: Vec::new(),
+                            })
+                            .chain([statement(dialect, &WRITE_FORMAT, vec![component, version])])
+                    });
+            [
+                statement(dialect, &CREATE_FORMATS, Vec::new()),
+                SqlStatement {
+                    sql: FORMAT_ABSENT_SQLITE,
+                    params: vec![component],
+                },
+            ]
+            .into_iter()
+            .chain(schema)
+            .chain(then.iter().cloned())
+            .collect()
+        }
+        SqlDialect::Postgres => {
+            let _ = &final_version;
+            let schema =
+                migrations
+                    .iter()
+                    .zip(&versions)
+                    .flat_map(|(migration, version)| {
+                        migration.statements[dialect as usize]
+                            .iter()
+                            .map(|sql| SqlStatement {
+                                sql,
+                                params: Vec::new(),
+                            })
+                            .chain([statement(dialect, &WRITE_FORMAT, vec![component, version])])
+                    });
+            [
+                statement(dialect, &CREATE_FORMATS, Vec::new()),
+                SqlStatement {
+                    sql: FORMAT_ABSENT_POSTGRES,
+                    params: vec![component],
+                },
+            ]
+            .into_iter()
+            .chain(schema)
+            .chain(then.iter().cloned())
+            .collect()
+        }
+    };
+    let mut results = schema_batch(host, &statements).await.ok()?;
+    assert_eq!(
+        results.len(),
+        statements.len(),
+        "each statement answers in the batch"
+    );
+    if dialect == SqlDialect::Postgres
+        && results
+            .get(1)
+            .and_then(|rows| rows.first())
+            .and_then(|row| row.first())
+            .and_then(Option::as_deref)
+            != Some("1")
+    {
+        return None;
+    }
+    Some(results.split_off(statements.len() - then.len()))
 }
 
 pub(crate) async fn check_format<H: Sql + ?Sized>(
@@ -573,7 +903,7 @@ const RELEASE: Dialects = [
     "UPDATE owners SET owner = '', expires = NULL WHERE id = $1::text AND owner = $2::text AND fence = $3::text RETURNING fence",
 ];
 const HEAD_ONE: &str = "UPDATE owners SET revision = ?2, expires = CAST(NULLIF(?5, '') AS INTEGER) + CAST((julianday('now') - 2440587.5) * 86400000.0 AS INTEGER) WHERE id = ?1 AND owner = ?3 AND fence = ?4 AND revision = ?6 RETURNING revision";
-const STATE_ONE: &str = "INSERT INTO states (id, revision, payload) SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM owners WHERE id = ?1 AND owner = ?4 AND fence = ?5 AND revision = ?2) ON CONFLICT (id) DO UPDATE SET revision = excluded.revision, payload = excluded.payload RETURNING id, revision";
+const STATE_ONE: &str = "INSERT INTO states (id, revision, payload) SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM owners WHERE id = ?1 AND owner = ?4 AND fence = ?5 AND revision = ?6) ON CONFLICT (id) DO UPDATE SET revision = excluded.revision, payload = excluded.payload RETURNING id, revision";
 const REVIVE_ONE: &str = "UPDATE records SET orphaned = NULL WHERE key IN (SELECT value FROM json_each(?5)) AND orphaned IS NOT NULL AND EXISTS (SELECT 1 FROM owners WHERE id = ?1 AND owner = ?2 AND fence = ?3 AND revision = ?4)";
 const RECORD_ONE: &str = "INSERT INTO records (key, value, holder) SELECT ?5, ?6, ?1 WHERE EXISTS (SELECT 1 FROM owners WHERE id = ?1 AND owner = ?2 AND fence = ?3 AND revision = ?4) ON CONFLICT (key) DO NOTHING";
 const HOLD_ONE: &str = "INSERT INTO state_records (record, state_id) SELECT records.id, ?1 FROM json_each(?5) AS staged JOIN records ON records.key = staged.value WHERE records.holder IS NOT ?1 AND EXISTS (SELECT 1 FROM owners WHERE id = ?1 AND owner = ?2 AND fence = ?3 AND revision = ?4) ON CONFLICT DO NOTHING";
@@ -874,8 +1204,34 @@ impl Replacement<'_> {
             self.state_id,
             owner,
             counters.fence.as_str(),
-            counters.revision.as_str(),
+            counters.expected.as_str(),
         ];
+        statements.push(SqlStatement {
+            sql: STATE_ONE,
+            params: vec![
+                self.state_id,
+                &counters.revision,
+                self.payload,
+                owner,
+                &counters.fence,
+                &counters.expected,
+            ],
+        });
+        let landed = statements.len() - 1;
+        if !self.records.is_empty() {
+            statements.push(SqlStatement {
+                sql: REVIVE_ONE,
+                params: [&gate[..], &[counters.staged.as_str()]].concat(),
+            });
+            statements.extend(self.values().into_iter().map(|record| SqlStatement {
+                sql: RECORD_ONE,
+                params: [&gate[..], &[record.key, record.value]].concat(),
+            }));
+            statements.push(SqlStatement {
+                sql: HOLD_ONE,
+                params: [&gate[..], &[counters.staged.as_str()]].concat(),
+            });
+        }
         statements.push(SqlStatement {
             sql: HEAD_ONE,
             params: vec![
@@ -886,32 +1242,6 @@ impl Replacement<'_> {
                 ttl,
                 &counters.expected,
             ],
-        });
-        statements.push(SqlStatement {
-            sql: STATE_ONE,
-            params: vec![
-                self.state_id,
-                &counters.revision,
-                self.payload,
-                owner,
-                &counters.fence,
-            ],
-        });
-        let landed = statements.len() - 1;
-        if self.records.is_empty() {
-            return landed;
-        }
-        statements.push(SqlStatement {
-            sql: REVIVE_ONE,
-            params: [&gate[..], &[counters.staged.as_str()]].concat(),
-        });
-        statements.extend(self.values().into_iter().map(|record| SqlStatement {
-            sql: RECORD_ONE,
-            params: [&gate[..], &[record.key, record.value]].concat(),
-        }));
-        statements.push(SqlStatement {
-            sql: HOLD_ONE,
-            params: [&gate[..], &[counters.staged.as_str()]].concat(),
         });
         landed
     }
@@ -1038,6 +1368,11 @@ impl<H: Sql + ?Sized> SqlStore<H> {
     }
 
     pub const FORMAT: u32 = MIGRATIONS.len() as u32;
+
+    pub const SCHEMA: Schema = Schema {
+        component: "records",
+        migrations: &MIGRATIONS,
+    };
 
     #[must_use]
     pub fn migrated(self) -> Self {

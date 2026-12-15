@@ -6,6 +6,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "AWS request signing and credentials: SigV4 for any service, environment keys, Bedrock bearer tokens, CLI profiles, ECS container and EC2 instance credentials"
 

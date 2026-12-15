@@ -40,6 +40,17 @@ pub(super) fn resolve_fork_point(
     }
 }
 
+pub(super) fn fork_session_id(request: &ForkRequest) -> Result<SessionId> {
+    request.requested_session_id().map_or_else(
+        || Ok(SessionId::new()),
+        |id| {
+            id.parse::<SessionId>().map_err(|error| {
+                NanocodeError::InvalidRequest(format!("fork session id {id}: {error}"))
+            })
+        },
+    )
+}
+
 pub(super) struct LocalLifecycle {
     pub(super) child_handle: AgentHandle,
     pub(super) commands: mpsc::Sender<Command>,
@@ -49,6 +60,7 @@ pub(super) struct LocalLifecycle {
 
     pub(super) initial_ready: Arc<nanocode_sync::Slot<oneshot::Receiver<Result<()>>>>,
     pub(super) images: ImageHistory,
+    pub(super) ending_turn: Arc<nanocode_sync::Atom<Option<u64>>>,
 }
 
 async fn store_prompt_images(images: &ImageHistory, prompt: &mut Prompt) -> Result<()> {
@@ -187,6 +199,7 @@ impl LifecycleBackend for LocalLifecycle {
             {
                 return Ok(BackendPromptRoute::Steered);
             }
+            let begun = request.begun.clone();
             let parent = nanocode_trace::Span::current();
             let parent = (!parent.is_disabled()).then_some(parent);
             let (turn_result, turn_receiver) = oneshot::channel();
@@ -209,6 +222,9 @@ impl LifecycleBackend for LocalLifecycle {
             }
             match route_receiver.await {
                 Ok(Ok(PromptRouteKind::Started { request_id })) => {
+                    if let Some(begun) = begun {
+                        begun().await?;
+                    }
                     Ok(BackendPromptRoute::Started(BackendTurn {
                         request_id,
                         result: Box::pin(async move {
@@ -304,6 +320,11 @@ impl LifecycleBackend for LocalLifecycle {
             })
             .await
         })
+    }
+
+    fn end_after_tools(&self, key: BackendTurnKey) -> BackendFuture<Result<()>> {
+        self.ending_turn.set(Some(key.0));
+        Box::pin(async { Ok(()) })
     }
 
     fn cancel_active(&self) -> BackendFuture<Result<()>> {
@@ -536,9 +557,9 @@ impl LifecycleBackend for LocalLifecycle {
         let checkpoints = Arc::clone(&self.checkpoints);
         let execution = self.execution.clone();
         Box::pin(async move {
+            let session_id = fork_session_id(&request)?;
             let (point, origin) = request.into_parts();
             let point = resolve_fork_point(point, checkpoints.conversation_id())?;
-            let session_id = SessionId::new();
             let policy = execution.branch_policy(&checkpoints.child_info(&session_id, origin))?;
             request_fork(&commands, &shutdown, point, origin, session_id, policy).await
         })

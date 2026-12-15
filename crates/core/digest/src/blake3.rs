@@ -13,6 +13,7 @@ const PARENTS_PER_PASS: usize = 16;
 const ROUNDS: usize = 7;
 const HEX_BYTES: usize = 2 * BLAKE3_OUTPUT_BYTES;
 const STACK_DEPTH_MAX: usize = (u64::BITS - CHUNK_BYTES.trailing_zeros()) as usize;
+const STATE_FIXED_BYTES: usize = CHAINING_BYTES + std::mem::size_of::<u64>() + BLOCK_BYTES + 3;
 
 const CHUNK_START: u32 = 1 << 0;
 const CHUNK_END: u32 = 1 << 1;
@@ -156,6 +157,65 @@ impl Blake3 {
             stack: [[0; CHAINING_WORDS]; STACK_DEPTH_MAX + 1],
             stack_len: 0,
         }
+    }
+
+    pub fn state(&self) -> Vec<u8> {
+        let chunk = &self.chunk;
+        let mut state = Vec::with_capacity(STATE_FIXED_BYTES + self.stack_len * CHAINING_BYTES);
+        for word in chunk.chaining_value {
+            state.extend_from_slice(&word.to_le_bytes());
+        }
+        state.extend_from_slice(&chunk.counter.to_le_bytes());
+        state.extend_from_slice(&chunk.block);
+        state.push(u8::try_from(chunk.block_len).expect("a block length fits a byte"));
+        state.push(u8::try_from(chunk.blocks_compressed).expect("a block count fits a byte"));
+        state.push(u8::try_from(self.stack_len).expect("a stack depth fits a byte"));
+        for value in &self.stack[..self.stack_len] {
+            for word in value {
+                state.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        assert_eq!(
+            state.len(),
+            STATE_FIXED_BYTES + self.stack_len * CHAINING_BYTES,
+            "a hasher state has its fixed part and its stack"
+        );
+        state
+    }
+
+    pub fn from_state(state: &[u8]) -> Option<Self> {
+        let (fixed, stack) = state.split_at_checked(STATE_FIXED_BYTES)?;
+        let (chaining, rest) = fixed.split_at(CHAINING_BYTES);
+        let (counter, rest) = rest.split_at(std::mem::size_of::<u64>());
+        let (block, rest) = rest.split_at(BLOCK_BYTES);
+        let [block_len, blocks_compressed, stack_len] = <[u8; 3]>::try_from(rest).ok()?;
+        let (block_len, blocks_compressed, stack_len) = (
+            usize::from(block_len),
+            usize::from(blocks_compressed),
+            usize::from(stack_len),
+        );
+        if block_len > BLOCK_BYTES
+            || blocks_compressed * BLOCK_BYTES + block_len > CHUNK_BYTES
+            || stack_len > STACK_DEPTH_MAX
+            || stack.len() != stack_len * CHAINING_BYTES
+        {
+            return None;
+        }
+        let mut hasher = Self::new();
+        hasher.chunk.chaining_value = words_of(chaining);
+        hasher.chunk.counter = u64::from_le_bytes(counter.try_into().ok()?);
+        hasher.chunk.block.copy_from_slice(block);
+        hasher.chunk.block_len = block_len;
+        hasher.chunk.blocks_compressed = blocks_compressed;
+        for (slot, value) in hasher
+            .stack
+            .iter_mut()
+            .zip(stack.chunks_exact(CHAINING_BYTES))
+        {
+            *slot = words_of(value);
+        }
+        hasher.stack_len = stack_len;
+        Some(hasher)
     }
 
     pub fn update(&mut self, mut bytes: &[u8]) -> &mut Self {
@@ -325,7 +385,7 @@ fn hash_parents(
         Some(instructions) => instructions.hash_parents(parents, &IV, 0, chaining_values),
         None => {
             for (parent, chaining_value) in parents.iter().zip(chaining_values) {
-                let words = compress(&IV, &block_words(parent), 0, BLOCK_BYTES as u32, PARENT);
+                let words = compress_block_bytes(&IV, parent, 0, BLOCK_BYTES as u32, PARENT);
                 *chaining_value = chaining_bytes(&words);
             }
         }
@@ -387,10 +447,9 @@ impl ChunkState {
     }
 
     fn compress_block(&mut self, block: &[u8; BLOCK_BYTES]) {
-        let words = block_words(block);
-        self.chaining_value = compress(
+        self.chaining_value = compress_block_bytes(
             &self.chaining_value,
-            &words,
+            block,
             self.counter,
             BLOCK_BYTES as u32,
             self.start_flag(),
@@ -537,6 +596,23 @@ const fn round(
 }
 
 #[inline(always)]
+fn compress_block_bytes(
+    chaining_value: &[u32; CHAINING_WORDS],
+    block: &[u8; BLOCK_BYTES],
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+) -> [u32; CHAINING_WORDS] {
+    if let Some(output) =
+        nanocode_sys::blake3::compress_block(chaining_value, block, counter, block_len, flags)
+    {
+        return output;
+    }
+    let words = block_words(block);
+    compress_scalar(chaining_value, &words, counter, block_len, flags)
+}
+
+#[inline(always)]
 fn compress(
     chaining_value: &[u32; CHAINING_WORDS],
     words: &[u32; BLOCK_WORDS],
@@ -549,6 +625,17 @@ fn compress(
     {
         return output;
     }
+    compress_scalar(chaining_value, words, counter, block_len, flags)
+}
+
+#[inline(always)]
+fn compress_scalar(
+    chaining_value: &[u32; CHAINING_WORDS],
+    words: &[u32; BLOCK_WORDS],
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+) -> [u32; CHAINING_WORDS] {
     let mut state = [
         chaining_value[0],
         chaining_value[1],
@@ -567,12 +654,23 @@ fn compress(
         block_len,
         flags,
     ];
-    for schedule in &MESSAGE_SCHEDULE {
-        round(&mut state, words, schedule);
-    }
+    unrolled!(r in [0 1 2 3 4 5 6] {
+        round(&mut state, words, &MESSAGE_SCHEDULE[r]);
+    });
     let mut output = [0u32; CHAINING_WORDS];
     for (index, word) in output.iter_mut().enumerate() {
         *word = state[index] ^ state[index + CHAINING_WORDS];
     }
     output
+}
+
+fn words_of(bytes: &[u8]) -> [u32; CHAINING_WORDS] {
+    let mut words = [0; CHAINING_WORDS];
+    for (word, chunk) in words
+        .iter_mut()
+        .zip(bytes.chunks_exact(std::mem::size_of::<u32>()))
+    {
+        *word = u32::from_le_bytes(chunk.try_into().expect("a word is four bytes"));
+    }
+    words
 }

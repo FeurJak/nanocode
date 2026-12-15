@@ -1,11 +1,14 @@
-use nanocode::{HarnessFamily, ModelSelection, ModelTransport, ServiceTier, Thinking};
+use nanocode::{
+    HarnessFamily, ModelSelection, ModelTransport, ServiceTier, Thinking,
+    antigravity::{AntigravityHarness, DEFAULT_MODEL},
+};
 use nanocode_tui::{
     effort::{EffortDial, Level},
     picker::{Picker, PickerItem},
     theme::Theme,
 };
 
-use crate::{host::Route, tempo::Tempo};
+use crate::{host::Route, opencode_go::OpenCodeGo, tempo::Tempo};
 
 pub type Choices = Vec<Option<(Route, ModelSelection)>>;
 
@@ -28,7 +31,7 @@ pub fn catalog(clients: &crate::host::ModelClients) -> Vec<Group> {
                 _ => (family.models().collect(), None),
             };
             Group {
-                title: harness_title(&family),
+                title: family_label(&family).to_owned(),
                 note,
                 models: models
                     .into_iter()
@@ -37,6 +40,12 @@ pub fn catalog(clients: &crate::host::ModelClients) -> Vec<Group> {
             }
         })
         .collect::<Vec<_>>();
+    let gemini = AntigravityHarness::selection(DEFAULT_MODEL);
+    groups.push(Group {
+        title: family_label(&gemini.family()).to_owned(),
+        note: None,
+        models: vec![(Route::Native, gemini, None)],
+    });
     if let Some(tempo) = clients.tempo_models() {
         let (offered, note) = tempo.groups();
         let note = note.map(|note| format!("Tempo: {note}"));
@@ -58,14 +67,30 @@ pub fn catalog(clients: &crate::host::ModelClients) -> Vec<Group> {
             });
         }
     }
+    if let Some(go) = clients.opencode_go_models() {
+        let (models, note) = match go.group() {
+            Ok(models) => (models, None),
+            Err(note) => (Vec::new(), Some(note)),
+        };
+        groups.push(Group {
+            title: format!("OpenCode Go · {}", OpenCodeGo::ABOUT),
+            note,
+            models: models
+                .into_iter()
+                .map(|(model, about)| (Route::OpenCodeGo, model, about))
+                .collect(),
+        });
+    }
     groups
 }
 
-fn harness_title(family: &HarnessFamily) -> String {
+pub(crate) fn family_label(family: &HarnessFamily) -> &'static str {
     if *family == HarnessFamily::Claude {
-        "Claude".into()
+        "Claude"
+    } else if family.as_str() == nanocode::antigravity::FAMILY {
+        "Antigravity"
     } else {
-        "Codex".into()
+        "Codex"
     }
 }
 
@@ -89,7 +114,7 @@ pub fn model_picker(
 ) -> (Picker, Choices) {
     let mut items = Vec::new();
     let mut choices = Vec::new();
-    let mut footer = vec!["type to filter · enter select · esc cancel".to_owned()];
+    let mut footer = vec!["type to filter · tab next group · enter select · esc cancel".to_owned()];
     for group in catalog(clients) {
         footer.extend(group.note);
         let models = group
@@ -112,10 +137,12 @@ pub fn model_picker(
                 .collect::<Vec<_>>()
                 .join("/");
             let name = model.display_name();
-            let known = model.as_codex().is_some_and(|model| !model.is_custom())
+            let antigravity = model.family().as_str() == nanocode::antigravity::FAMILY;
+            let known = antigravity
+                || model.as_codex().is_some_and(|model| !model.is_custom())
                 || model.as_claude().is_some();
             let detail = [
-                (name != model.as_str()).then(|| name.to_owned()),
+                (!antigravity && name != model.as_str()).then(|| name.to_owned()),
                 about,
                 known.then(|| format!("thinking {thinking}")),
             ]
@@ -137,7 +164,7 @@ pub fn model_picker(
     footer.push("/harness picks Codex or Claude".to_owned());
     (
         Picker::new(
-            format!("Model · {} harness", harness_title(&current.family())),
+            format!("Model · {} harness", family_label(&current.family())),
             items,
         )
         .filterable()
@@ -157,7 +184,7 @@ pub fn harness_picker(
                 true => "Claude Code's agent loop, prompts and tools",
                 false => "Codex's agent loop, prompts and tools",
             };
-            PickerItem::choice(harness_title(&family))
+            PickerItem::choice(family_label(&family))
                 .detail(format!("{about} · runs {}", target(&family)))
                 .current(family == *current)
         })
@@ -171,6 +198,9 @@ pub fn harness_at(index: usize) -> Option<HarnessFamily> {
 
 fn titled(model: &ModelSelection, route: Route) -> String {
     match route {
+        Route::Native if model.family().as_str() == nanocode::antigravity::FAMILY => {
+            model.to_string()
+        }
         Route::Native => model.display_name().to_owned(),
         route => route.label(model),
     }
@@ -230,7 +260,7 @@ pub const fn thinking_color(thinking: Thinking, theme: &Theme) -> nanocode_tui::
         Thinking::Medium => theme.thinking_medium(),
         Thinking::High => theme.thinking_high(),
         Thinking::Xhigh => theme.thinking_xhigh(),
-        Thinking::Max | Thinking::Ultra => theme.thinking_max(),
+        Thinking::Max | Thinking::Ultra | Thinking::Persistent => theme.thinking_max(),
     }
 }
 

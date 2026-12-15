@@ -1,9 +1,10 @@
 use crate::__private::model_contract as model_tool_contract;
+use crate::__private::try_model_contract as try_model_tool_contract;
 mod continuation;
-mod facts;
+pub(crate) mod facts;
 mod images;
 mod lifecycle;
-mod responses;
+pub(crate) mod responses;
 mod side;
 mod state;
 mod tool_calls;
@@ -13,6 +14,7 @@ use continuation::ExecutionPhase;
 use images::*;
 use lifecycle::*;
 use responses::*;
+pub(crate) use state::ContinuationPolicy;
 use state::*;
 use tool_calls::*;
 
@@ -30,10 +32,10 @@ use crate::client::{
     },
     Model, Prompt, Thinking,
     events::AgentEventKind,
-    pricing::{ServiceTier, estimate_for_model},
+    pricing::{ServiceTier, try_estimate_for_model},
     responses::{
-        ContentItem, FunctionOutputBody, MessageRole, RequestProfile, ResponseHistory,
-        ResponseItem, ToolDefinition, Usage,
+        ContentItem, FunctionOutputBody, MessageRole, RenderTemplate, RequestProfile,
+        ResponseHistory, ResponseItem, ToolDefinition, Usage,
     },
     tower::{
         CodeCall, CodeCallKind, GenerationOutput as TurnResult, ResponsesOutput, STREAM_MAX_RETRIES,
@@ -55,9 +57,10 @@ use super::{
     context::{ContextBaseline, ContextSnapshot, ContextState},
     display_endpoint, elapsed_ns,
     input::{
-        context_notice, custom_tool_notification, custom_tool_output, developer_context,
-        empty_response, function_tool_output, host_context, prompt_messages, task_input,
-        tool_search_output, turn_aborted,
+        BudgetPhase, context_notice, custom_tool_notification, custom_tool_output,
+        developer_context, empty_response, function_tool_output, host_context,
+        persistent_budget_update, persistent_mode_instructions, persistent_mode_update,
+        prompt_messages, task_input, tool_search_output, turn_aborted,
     },
     terminal_payload,
 };
@@ -97,7 +100,7 @@ pub(crate) struct ModelRun {
     active_tool_calls: Vec<ActiveToolCall>,
     terminated_cell_output: Vec<(String, String)>,
     active_tool_batch_started_at: Option<Instant>,
-    tool_call_indices: HashMap<Box<str>, u32>,
+    tool_call_indices: std::collections::BTreeMap<Box<str>, u32>,
     tools: Tools,
     prompt_cache: ModelPromptCache,
     context_source: ContextSource,
@@ -112,8 +115,10 @@ pub(crate) struct ModelRun {
     before_tool_call: Option<Arc<dyn crate::execution::BeforeToolCall>>,
     deadline: Option<nanocode_tool_host::deadline::Reminders>,
     finish_check: bool,
+    root: bool,
     images: ImageHistory,
     compaction_thinking: Option<Thinking>,
+    defaults: Option<crate::durability::Settings>,
 }
 
 pub(crate) struct TurnSteering {
@@ -122,6 +127,18 @@ pub(crate) struct TurnSteering {
     pub(crate) receiver: crate::agent::execution::SteerQueue,
     pub(crate) retained: Vec<QueuedSteer>,
     pub(crate) model_call_index: Arc<std::sync::atomic::AtomicU32>,
+    pub(crate) ending: TurnEnding,
+}
+
+pub(crate) struct TurnEnding {
+    pub(crate) requested: Arc<nanocode_sync::Atom<Option<u64>>>,
+    pub(crate) key: u64,
+}
+
+impl TurnEnding {
+    fn requested(&self) -> bool {
+        self.requested.read(|key| *key == Some(self.key))
+    }
 }
 
 pub(crate) enum ModelTurnOutcome {
@@ -179,6 +196,10 @@ pub(crate) struct HistoryCheckpoint {
 }
 
 impl ModelCheckpoint {
+    pub(crate) fn adopt_provider_session(&mut self, provider_session_id: Arc<str>) {
+        self.provider_session_id = provider_session_id;
+    }
+
     pub(crate) fn workspace(&self) -> &str {
         &self.workspace
     }
@@ -250,10 +271,58 @@ impl ModelCheckpoint {
         client_authored: std::collections::BTreeSet<String>,
         global_instructions: Option<Arc<str>>,
         context_baseline: Option<ContextBaseline>,
+        continuation: Option<(&str, usize)>,
+        continuation_policy: Option<ContinuationPolicy>,
     ) -> Result<Self> {
         let context_baseline =
             context_baseline.unwrap_or_else(|| ContextBaseline::reconstruct(&history));
-        let mut conversation = ConversationState::resume(canonical_context, history, loaded)?;
+        let mut conversation = ConversationState::resume(
+            canonical_context,
+            history,
+            loaded,
+            continuation,
+            continuation_policy,
+        )?;
+        conversation
+            .managed
+            .restore_client_authored(client_authored);
+        Ok(Self {
+            workspace,
+            provider_session_id,
+            conversation,
+            request_prefix,
+            prompt_cache_key,
+            preserve_inherited_delta: false,
+            global_instructions,
+            context_baseline,
+        })
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "checkpoint restoration keeps each retained boundary explicit"
+    )]
+    pub(crate) fn resume_history(
+        workspace: String,
+        provider_session_id: Arc<str>,
+        request_prefix: Arc<[ResponseItem]>,
+        prompt_cache_key: Arc<str>,
+        canonical_context: ResponseItem,
+        loaded: ResponseHistory,
+        client_authored: std::collections::BTreeSet<String>,
+        global_instructions: Option<Arc<str>>,
+        context_baseline: Option<ContextBaseline>,
+        continuation: Option<(&str, usize)>,
+        continuation_policy: Option<ContinuationPolicy>,
+    ) -> Result<Self> {
+        let context_baseline =
+            context_baseline.unwrap_or_else(|| ContextBaseline::reconstruct_iter(&loaded));
+        let mut conversation = ConversationState::resume_history(
+            canonical_context,
+            loaded,
+            continuation,
+            continuation_policy,
+        )?;
         conversation
             .managed
             .restore_client_authored(client_authored);
@@ -311,7 +380,7 @@ impl ModelRun {
             active_tool_calls: Vec::new(),
             terminated_cell_output: Vec::new(),
             active_tool_batch_started_at: None,
-            tool_call_indices: HashMap::new(),
+            tool_call_indices: std::collections::BTreeMap::new(),
             tools,
             prompt_cache,
             context_source,
@@ -325,8 +394,10 @@ impl ModelRun {
             before_tool_call: None,
             deadline: None,
             finish_check: false,
+            root: false,
             images: ImageHistory::default(),
             compaction_thinking: None,
+            defaults: None,
         }
     }
 
@@ -371,10 +442,7 @@ impl ModelRun {
             context_source.with_fallback_global(checkpoint.global_instructions.clone());
         let global_instructions = context_source.global_instructions();
         let mut context = ContextState::new(selected_agents_md, checkpoint.context_baseline);
-        context.restore_host_instructions(
-            checkpoint.conversation.managed.history(),
-            &config.host_instructions(),
-        );
+        context.restore_host_instructions(&checkpoint.conversation.managed, &config);
         Self {
             events,
             provider_session_id,
@@ -403,7 +471,7 @@ impl ModelRun {
             active_tool_calls: Vec::new(),
             terminated_cell_output: Vec::new(),
             active_tool_batch_started_at: None,
-            tool_call_indices: HashMap::new(),
+            tool_call_indices: std::collections::BTreeMap::new(),
             tools,
             prompt_cache,
             context_source,
@@ -417,8 +485,10 @@ impl ModelRun {
             before_tool_call: None,
             deadline: None,
             finish_check: false,
+            root: false,
             images: ImageHistory::default(),
             compaction_thinking: None,
+            defaults: None,
         }
     }
 
@@ -431,6 +501,7 @@ impl ModelRun {
 
     pub(crate) fn set_deadline(&mut self, deadline: Option<crate::Deadline>, root: bool) {
         self.finish_check = root && deadline.is_some();
+        self.root = root;
         self.deadline = deadline.map(nanocode_tool_host::deadline::Reminders::new);
     }
 
@@ -447,6 +518,10 @@ impl ModelRun {
 
     pub(crate) const fn set_compaction_thinking(&mut self, thinking: Option<Thinking>) {
         self.compaction_thinking = thinking;
+    }
+
+    pub(crate) const fn set_defaults(&mut self, defaults: crate::durability::Settings) {
+        self.defaults = Some(defaults);
     }
 
     pub(crate) fn set_host_context(&mut self, host_context: Option<Arc<str>>) {
@@ -518,6 +593,7 @@ impl ModelRun {
     pub(crate) fn append_developer_message(
         &mut self,
         text: String,
+        supersede: Option<&str>,
         requested_workspace: Option<&str>,
     ) -> Result<ModelCheckpoint> {
         let item = ResponseItem::message(
@@ -538,6 +614,24 @@ impl ModelRun {
             session
                 .conversation
                 .append_client(self.pending_developer_messages.drain(..));
+        }
+        if let Some(prefix) = supersede {
+            session
+                .conversation
+                .managed
+                .supersede_client_authored(|item| {
+                    matches!(
+                        item,
+                        ResponseItem::Message {
+                            role: MessageRole::Developer,
+                            content,
+                            ..
+                        } if matches!(
+                            content.as_slice(),
+                            [ContentItem::InputText { text }] if text.starts_with(prefix)
+                        )
+                    )
+                });
         }
         session.conversation.append_client([item]);
         session.conversation.commit_tail();
@@ -579,7 +673,13 @@ impl ModelRun {
         }
         self.prepared = None;
         let catalog = self.tools.catalog_revision();
-        let tools = tool_runtime(&workspace, &self.config, &self.tools);
+        let tools = tool_runtime(
+            self.context_source
+                .working_directory()
+                .unwrap_or(&workspace),
+            &self.config,
+            &self.tools,
+        );
         let Ok(factory) = self.attempt_factory(&tools) else {
             return;
         };
@@ -609,7 +709,11 @@ impl ModelRun {
             factory.set_events(self.events.clone());
             return Ok((tools, factory));
         }
-        let tools = tool_runtime(workspace, &self.config, &self.tools);
+        let tools = tool_runtime(
+            self.context_source.working_directory().unwrap_or(workspace),
+            &self.config,
+            &self.tools,
+        );
         let factory = self.attempt_factory(&tools)?;
         Ok((tools, factory))
     }
@@ -653,7 +757,13 @@ impl ModelRun {
             .context_source
             .project_instructions(&workspace)
             .map(Arc::<str>::from);
-        let tools = tool_runtime(&workspace, &self.config, &self.tools);
+        let tools = tool_runtime(
+            self.context_source
+                .working_directory()
+                .unwrap_or(&workspace),
+            &self.config,
+            &self.tools,
+        );
         let factory = self.attempt_factory(&tools)?;
         let context = ContextState::new(selected_agents_md, ContextBaseline::Missing);
         let canonical_context = context
@@ -694,6 +804,10 @@ impl ModelRun {
     }
 }
 
+pub(crate) const fn spawned_tool_output_tokens(model: Model) -> usize {
+    history_tool_output_tokens(model, tool_output_tokens(model, None))
+}
+
 fn code_only_checkpoint(mut checkpoint: ModelCheckpoint, runtime: &ToolRuntime) -> ModelCheckpoint {
     if !runtime.is_code_only() {
         return checkpoint;
@@ -719,14 +833,22 @@ fn code_only_checkpoint(mut checkpoint: ModelCheckpoint, runtime: &ToolRuntime) 
     checkpoint
 }
 
-fn clear_code_only_schemas(history: &mut [ResponseItem]) {
+fn clear_code_only_schemas(history: &mut [ResponseItem]) -> bool {
+    let mut changed = false;
     for item in history {
         match item {
-            ResponseItem::ToolSearchOutput { tools, .. } => tools.clear(),
-            ResponseItem::AdditionalTools { tools, .. } => tools.clear(),
+            ResponseItem::ToolSearchOutput { tools, .. } if !tools.is_empty() => {
+                tools.clear();
+                changed = true;
+            }
+            ResponseItem::AdditionalTools { tools, .. } if !tools.is_empty() => {
+                tools.clear();
+                changed = true;
+            }
             _ => {}
         }
     }
+    changed
 }
 
 pub(crate) fn prepare_checkpoint(
@@ -735,7 +857,13 @@ pub(crate) fn prepare_checkpoint(
     tools: &Tools,
     context_source: ContextSource,
 ) -> PreparedCheckpoint {
-    let runtime = tool_runtime(checkpoint.workspace(), config, tools);
+    let runtime = tool_runtime(
+        context_source
+            .working_directory()
+            .unwrap_or_else(|| checkpoint.workspace()),
+        config,
+        tools,
+    );
     let selected_agents_md = context_source
         .project_instructions(checkpoint.workspace())
         .map(Arc::from);
@@ -761,22 +889,40 @@ pub(crate) fn prepare_resumed_checkpoint(
 
     if !config.store_responses {
         checkpoint.conversation.reset_for_full_request();
+        checkpoint.preserve_inherited_delta = false;
     }
+    checkpoint.preserve_inherited_delta =
+        !crate::sim::mutated(crate::sim::Mutation::ResumedDeltaCleared)
+            && checkpoint
+                .conversation
+                .managed
+                .previous_response_id()
+                .is_some()
+            && checkpoint.conversation.managed.delta_start()
+                < checkpoint.conversation.managed.history().len();
     checkpoint.global_instructions = context_source
         .global_instructions()
         .or(checkpoint.global_instructions);
-    let runtime = tool_runtime(checkpoint.workspace(), config, tools);
-    let (tool_specs, _) = model_tool_contract(&runtime, session_id);
-    checkpoint.request_prefix = request_profile(
-        session_id,
-        checkpoint.prompt_cache_key(),
-        tool_specs,
-        &config.base_system_prompt(),
-        config.model,
-        config.lean_custom_tool_arguments,
-        config.headless_tuning(),
-    )?
-    .shared_prefix();
+    let runtime = tool_runtime(
+        context_source
+            .working_directory()
+            .unwrap_or_else(|| checkpoint.workspace()),
+        config,
+        tools,
+    );
+    if checkpoint.request_prefix.is_empty() {
+        let tool_specs = model_tools(&runtime, config, config.model, session_id);
+        checkpoint.request_prefix = request_profile(
+            session_id,
+            checkpoint.prompt_cache_key(),
+            tool_specs,
+            &config.base_system_prompt(),
+            config.model,
+            config.lean_custom_tool_arguments,
+            config.headless_tuning(),
+        )?
+        .shared_prefix();
+    }
     let selected_agents_md = context_source
         .project_instructions(checkpoint.workspace())
         .map(Arc::from);
@@ -809,8 +955,12 @@ pub(crate) fn prepare_history_checkpoint(
     let selected_agents_md = context_source
         .project_instructions(&workspace)
         .map(Arc::from);
-    let runtime = tool_runtime(&workspace, config, tools);
-    let (tool_specs, _) = model_tool_contract(&runtime, session_id);
+    let runtime = tool_runtime(
+        context_source.working_directory().unwrap_or(&workspace),
+        config,
+        tools,
+    );
+    let tool_specs = model_tools(&runtime, config, config.model, session_id);
     let request_prefix = request_profile(
         session_id,
         prompt_cache_key.as_ref(),
@@ -832,6 +982,8 @@ pub(crate) fn prepare_history_checkpoint(
         client_authored,
         context_source.global_instructions(),
         context_baseline,
+        None,
+        None,
     )?;
     checkpoint.restore_reasoning(reasoning);
     let checkpoint = code_only_checkpoint(checkpoint, &runtime);

@@ -1,10 +1,14 @@
 use std::{borrow::Cow, sync::Arc};
 
-use serde::{Serialize, Serializer, ser::SerializeSeq};
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeSeq};
 use serde_json::value::{RawValue, to_raw_value};
 
 use super::{ContentItem, FunctionOutputBody, FunctionOutputContent, ResponseItem, ToolDefinition};
-use crate::client::{ModelConfig, Thinking, pricing::ServiceTier, responses::StrictJsonSchema};
+use crate::client::{ModelConfig, Thinking, pricing::ServiceTier};
+
+mod plan;
+
+pub(crate) use plan::{PlanSource, RequestPlan};
 
 pub const DEFAULT_FUNCTION_NAMESPACE: &str = "functions";
 
@@ -67,6 +71,10 @@ pub fn shared_prefix_records(prefix: &Arc<[ResponseItem]>) -> Option<Box<[Arc<st
         .collect()
 }
 
+fn turn_id(thread_id: &str, logical_turn: u64) -> String {
+    format!("{thread_id}:{logical_turn}")
+}
+
 #[derive(Clone)]
 pub struct RequestProfile {
     session_id: String,
@@ -76,6 +84,7 @@ pub struct RequestProfile {
     shared: Arc<SharedPrefix>,
     logical_turn: u64,
     retained_config: Option<RetainedRequestConfig>,
+    wire: Arc<plan::WireMemo>,
 }
 
 #[derive(Clone)]
@@ -102,6 +111,7 @@ impl RequestProfile {
             prefix,
             logical_turn: 0,
             retained_config: None,
+            wire: Arc::default(),
         }
     }
 
@@ -117,7 +127,12 @@ impl RequestProfile {
 
     #[must_use]
     pub fn turn_id(&self) -> String {
-        format!("{}:{}", self.thread_id(), self.logical_turn)
+        turn_id(self.thread_id(), self.logical_turn)
+    }
+
+    #[must_use]
+    pub const fn logical_turn(&self) -> u64 {
+        self.logical_turn
     }
 
     #[must_use]
@@ -184,7 +199,7 @@ pub struct ResponseHistory {
 
 struct HistorySegment {
     previous: Option<Arc<Self>>,
-    items: Arc<Vec<ResponseItem>>,
+    items: Box<[ResponseItem]>,
     len: usize,
     totals: std::sync::OnceLock<HistoryTotals>,
 }
@@ -260,11 +275,12 @@ impl ResponseHistory {
         if items.is_empty() {
             return Self::default();
         }
+        let items = items.into_boxed_slice();
         Self {
             head: Some(Arc::new(HistorySegment {
                 previous: None,
                 len: items.len(),
-                items: Arc::new(items),
+                items,
                 totals: std::sync::OnceLock::new(),
             })),
             tail: Arc::default(),
@@ -282,14 +298,32 @@ impl ResponseHistory {
         if items.is_empty() {
             return history;
         }
+        let items = items.into_boxed_slice();
         let previous_len = history.head.as_ref().map_or(0, |segment| segment.len);
         history.head = Some(Arc::new(HistorySegment {
             previous: history.head.take(),
             len: previous_len + items.len(),
-            items: Arc::new(items),
+            items,
             totals: std::sync::OnceLock::new(),
         }));
         history
+    }
+
+    #[must_use]
+    pub fn get(&self, index: usize) -> Option<&ResponseItem> {
+        let committed_len = self.head.as_ref().map_or(0, |segment| segment.len);
+        if index >= committed_len {
+            return self.tail.get(index - committed_len);
+        }
+        let mut current = self.head.as_deref();
+        while let Some(segment) = current {
+            let previous_len = segment.previous.as_ref().map_or(0, |previous| previous.len);
+            if index >= previous_len {
+                return segment.items.get(index - previous_len);
+            }
+            current = segment.previous.as_deref();
+        }
+        None
     }
 
     #[must_use]
@@ -324,7 +358,11 @@ impl ResponseHistory {
         if self.tail.is_empty() {
             return;
         }
-        let items = std::mem::take(&mut self.tail);
+        let tail = std::mem::take(&mut self.tail);
+        let items = match Arc::try_unwrap(tail) {
+            Ok(vec) => vec.into_boxed_slice(),
+            Err(shared) => shared.as_slice().to_vec().into_boxed_slice(),
+        };
         let previous_len = self.head.as_ref().map_or(0, |segment| segment.len);
         self.head = Some(Arc::new(HistorySegment {
             previous: self.head.take(),
@@ -558,6 +596,13 @@ impl<'a> Iterator for ResponseHistoryRevIter<'a> {
 impl ExactSizeIterator for ResponseHistoryRevIter<'_> {}
 
 #[derive(Clone, Copy)]
+#[doc(hidden)]
+pub struct Continuation<'a> {
+    pub previous_response_id: &'a str,
+    pub sent: usize,
+}
+
+#[derive(Clone, Copy)]
 pub struct ResponsesInput<'a> {
     first: &'a [ResponseItem],
     second: &'a [ResponseItem],
@@ -610,6 +655,27 @@ impl<'a> ResponsesInput<'a> {
             history: Some(history),
             history_start,
             tail,
+        }
+    }
+
+    #[must_use]
+    pub fn after(self, sent: usize) -> Self {
+        let first = sent.min(self.first.len());
+        let second = (sent - first).min(self.second.len());
+        Self {
+            first: self
+                .first
+                .get(first..)
+                .filter(|rest| !rest.is_empty())
+                .unwrap_or(&[]),
+            second: self
+                .second
+                .get(second..)
+                .filter(|rest| !rest.is_empty())
+                .unwrap_or(&[]),
+            history: self.history,
+            history_start: self.history_start + (sent - first - second),
+            tail: self.tail,
         }
     }
 
@@ -688,16 +754,21 @@ struct RequestInput<'a> {
 }
 
 impl RequestInput<'_> {
+    const fn rewrite(&self) -> plan::Rewrite {
+        plan::Rewrite {
+            strip_image_detail: self.strip_image_detail,
+            custom_tools_as_functions: self.custom_tools_as_functions,
+            reasoning_effort_updates: self.reasoning_effort_updates,
+            top_level_tools: self.top_level_tools,
+        }
+    }
+
     const fn supports(&self, item: &ResponseItem) -> bool {
-        (self.reasoning_effort_updates || !matches!(item, ResponseItem::ConfigurationUpdate { .. }))
-            && !(self.top_level_tools && matches!(item, ResponseItem::AdditionalTools { .. }))
+        self.rewrite().supports(item)
     }
 
     fn flags(&self) -> usize {
-        usize::from(self.strip_image_detail)
-            | (usize::from(self.custom_tools_as_functions) << 1)
-            | (usize::from(self.reasoning_effort_updates) << 2)
-            | (usize::from(self.top_level_tools) << 3)
+        self.rewrite().flags()
     }
 
     fn encode_prefix(&self, shared: &SharedPrefix) -> Option<Box<[Arc<str>]>> {
@@ -714,11 +785,7 @@ impl RequestInput<'_> {
     }
 
     const fn element<'b>(&self, item: &'b ResponseItem) -> RequestResponseItem<'b> {
-        RequestResponseItem {
-            item,
-            strip_image_detail: self.strip_image_detail,
-            custom_tools_as_functions: self.custom_tools_as_functions,
-        }
+        self.rewrite().element(item)
     }
 
     fn write_input<W: std::io::Write>(&self, out: &mut W) -> Result<(), serde_json::Error> {
@@ -838,7 +905,9 @@ fn functions_namespace(item: &ResponseItem) -> Option<ResponseItem> {
                 }
                 functions.extend(children.iter().cloned());
             }
-            ToolDefinition::Namespace { .. } | ToolDefinition::ToolSearch { .. } => {
+            ToolDefinition::Namespace { .. }
+            | ToolDefinition::ToolSearch { .. }
+            | ToolDefinition::WebSearch { .. } => {
                 rest.push(tool.clone());
                 continue;
             }
@@ -926,51 +995,175 @@ fn has_image_detail(item: &ResponseItem) -> bool {
     }
 }
 
-fn top_level_tools(input: &RequestInput<'_>) -> Option<Box<RawValue>> {
-    let item = input
-        .input
+fn top_level_tools(
+    canonical: ResponsesInput<'_>,
+    custom_tools_as_functions: bool,
+) -> Option<Box<RawValue>> {
+    let item = canonical
         .first
         .iter()
-        .chain(input.input.second)
+        .chain(canonical.second)
         .find(|item| matches!(item, ResponseItem::AdditionalTools { .. }))?;
-    let converted = input
-        .custom_tools_as_functions
+    let converted = custom_tools_as_functions
         .then(|| crate::client::transport::freeform::function_item(item))
         .flatten();
     let ResponseItem::AdditionalTools { tools, .. } = converted.as_ref().unwrap_or(item) else {
         return None;
     };
     let mut tools = serde_json::to_value(tools).ok()?;
-    for tool in tools.as_array_mut()? {
-        if let Some(parameters) = tool.get_mut("parameters") {
-            *parameters = sorted(parameters.take());
+    if tool_schemas_canonicalized() {
+        for tool in tools.as_array_mut()? {
+            sort_tool_parameters(tool);
         }
     }
     to_raw_value(&tools).ok()
 }
 
+#[must_use]
+pub fn tool_schemas_canonicalized() -> bool {
+    !crate::sim::mutated(crate::sim::Mutation::UnsortedToolSchemaKeys)
+}
+
+#[must_use]
+pub fn canonicalize_json_value(value: serde_json::Value) -> serde_json::Value {
+    if !tool_schemas_canonicalized() {
+        return value;
+    }
+    sorted(value)
+}
+
+fn canonicalize_json_schema(schema: crate::responses::JsonSchema) -> crate::responses::JsonSchema {
+    crate::responses::JsonSchema::from(std::sync::Arc::new(sorted(schema.as_value().clone())))
+}
+
+#[must_use]
+pub fn canonicalize_tool_definition(tool: ToolDefinition) -> ToolDefinition {
+    if !tool_schemas_canonicalized() {
+        return tool;
+    }
+    match tool {
+        ToolDefinition::Function {
+            name,
+            description,
+            strict,
+            defer_loading,
+            asynchronous,
+            parameters,
+            output_schema,
+        } => ToolDefinition::Function {
+            name,
+            description,
+            strict,
+            defer_loading,
+            asynchronous,
+            parameters: canonicalize_json_schema(parameters),
+            output_schema: output_schema.map(canonicalize_json_schema),
+        },
+        ToolDefinition::ToolSearch {
+            execution,
+            description,
+            parameters,
+        } => ToolDefinition::ToolSearch {
+            execution,
+            description,
+            parameters: canonicalize_json_schema(parameters),
+        },
+        ToolDefinition::Namespace {
+            name,
+            description,
+            tools,
+        } => ToolDefinition::Namespace {
+            name,
+            description,
+            tools: tools
+                .into_iter()
+                .map(canonicalize_tool_definition)
+                .collect(),
+        },
+        other => other,
+    }
+}
+
+#[must_use]
+pub fn canonicalize_tool_definitions(tools: Vec<ToolDefinition>) -> Vec<ToolDefinition> {
+    if !tool_schemas_canonicalized() {
+        return tools;
+    }
+    tools
+        .into_iter()
+        .map(canonicalize_tool_definition)
+        .collect()
+}
+
+fn canonicalize_strict_json_schema(
+    schema: &crate::responses::StrictJsonSchema,
+) -> Result<Box<RawValue>, serde_json::Error> {
+    if !tool_schemas_canonicalized() {
+        return to_raw_value(schema);
+    }
+    let mut value = serde_json::to_value(schema)?;
+    if let Some(inner) = value.get_mut("schema") {
+        *inner = sorted(inner.take());
+    }
+    to_raw_value(&value)
+}
+
+fn sort_tool_parameters(tool: &mut serde_json::Value) {
+    if let Some(parameters) = tool.get_mut("parameters") {
+        *parameters = sorted(parameters.take());
+    }
+    if let Some(nested) = tool
+        .get_mut("tools")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for child in nested {
+            sort_tool_parameters(child);
+        }
+    }
+}
+
+fn has_direct_mode_tools(canonical: ResponsesInput<'_>) -> bool {
+    let mut saw_tool = false;
+    let mut has_exec = false;
+    for item in canonical.iter() {
+        if let ResponseItem::AdditionalTools { tools, .. } = item {
+            inspect_tool_definitions(tools, &mut saw_tool, &mut has_exec);
+        }
+    }
+    saw_tool && !has_exec
+}
+
+fn inspect_tool_definitions(tools: &[ToolDefinition], saw_tool: &mut bool, has_exec: &mut bool) {
+    for tool in tools {
+        match tool {
+            ToolDefinition::Function { name, .. } | ToolDefinition::Custom { name, .. } => {
+                *saw_tool = true;
+                if &**name == "exec" {
+                    *has_exec = true;
+                }
+            }
+            ToolDefinition::Namespace { tools, .. } => {
+                inspect_tool_definitions(tools, saw_tool, has_exec);
+            }
+            ToolDefinition::ToolSearch { .. } | ToolDefinition::WebSearch { .. } => {
+                *saw_tool = true;
+            }
+        }
+    }
+}
+
 fn sorted(value: serde_json::Value) -> serde_json::Value {
     match value {
-        serde_json::Value::Object(map) => serde_json::Value::Object(
-            map.into_iter()
-                .map(|(key, value)| {
-                    let value = match value {
-                        serde_json::Value::Object(properties) if key == "properties" => {
-                            let mut entries = properties.into_iter().collect::<Vec<_>>();
-                            entries.sort_by(|(left, _), (right, _)| left.cmp(right));
-                            serde_json::Value::Object(
-                                entries
-                                    .into_iter()
-                                    .map(|(name, schema)| (name, sorted(schema)))
-                                    .collect(),
-                            )
-                        }
-                        other => sorted(other),
-                    };
-                    (key, value)
-                })
-                .collect(),
-        ),
+        serde_json::Value::Object(map) => {
+            let mut entries = map.into_iter().collect::<Vec<_>>();
+            entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+            serde_json::Value::Object(
+                entries
+                    .into_iter()
+                    .map(|(key, value)| (key, sorted(value)))
+                    .collect(),
+            )
+        }
         serde_json::Value::Array(items) => {
             serde_json::Value::Array(items.into_iter().map(sorted).collect())
         }
@@ -978,133 +1171,105 @@ fn sorted(value: serde_json::Value) -> serde_json::Value {
     }
 }
 
-#[derive(Serialize)]
-pub(crate) struct ResponseCreate<'a> {
-    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
-    kind: Option<&'static str>,
-    model: Cow<'static, str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    previous_response_id: Option<&'a str>,
-    input: RequestInput<'a>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tools: Option<Box<RawValue>>,
-    tool_choice: &'static str,
-    parallel_tool_calls: bool,
-    reasoning: ReasoningControls,
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RenderTemplate {
+    websocket: bool,
+    model: String,
+    reasoning_mode: Option<String>,
+    effort: String,
+    summary: Option<String>,
+    lite: bool,
     store: bool,
-    stream: bool,
-    include: [&'static str; 1],
-    #[serde(skip_serializing_if = "Option::is_none")]
     max_output_tokens: Option<u64>,
-    prompt_cache_key: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    text: Option<TextControls<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    service_tier: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    generate: Option<bool>,
-    client_metadata: ClientMetadata<'a>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    access_programs: Option<AccessPrograms>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    provider: Option<&'a serde_json::Value>,
-    #[serde(rename = "providerOptions", skip_serializing_if = "Option::is_none")]
-    provider_options: Option<crate::client::transport::gateway::VercelProviderOptions<'a>>,
+    prompt_cache_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompt_cache_retention: Option<crate::client::PromptCacheRetention>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompt_cache_ttl: Option<crate::client::PromptCacheTtl>,
+    verbosity: Option<String>,
+    format: Option<Box<RawValue>>,
+    service_tier: Option<String>,
+    session_id: String,
+    thread_id: String,
+    reasoning_effort: String,
+    access_programs: Option<Box<RawValue>>,
+    provider: Option<Box<RawValue>>,
+    provider_options: Option<Box<RawValue>>,
+    reasoning_effort_updates: bool,
+    custom_tools_as_functions: bool,
+    strip_image_detail: bool,
 }
 
-struct FrameLength(usize);
-
-impl std::io::Write for FrameLength {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 += bytes.len();
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> ResponseCreate<'a> {
-    pub(crate) const fn responses_lite(&self) -> bool {
-        self.reasoning.context.is_some()
-    }
-
-    pub(crate) fn encode(&self) -> Result<String, serde_json::Error> {
-        const INPUT: &[u8] = b"\"input\":[";
-        let mut inserted = FrameLength(0);
-        self.input.write_input(&mut inserted)?;
-        let frame = serde_json::to_vec(self)?;
-        let at = memchr::memmem::find(&frame, INPUT)
-            .map(|at| at + INPUT.len())
-            .ok_or_else(|| {
-                <serde_json::Error as serde::ser::Error>::custom("a Responses request has no input")
-            })?;
-        let mut json = Vec::with_capacity(frame.len() + inserted.0);
-        json.extend_from_slice(&frame[..at]);
-        self.input.write_input(&mut json)?;
-        json.extend_from_slice(&frame[at..]);
-        String::from_utf8(json).map_err(<serde_json::Error as serde::ser::Error>::custom)
+impl RenderTemplate {
+    #[must_use]
+    pub fn prompt_cache_key(&self) -> &str {
+        &self.prompt_cache_key
     }
 
     #[must_use]
-    pub(crate) fn warmup(
-        config: &'a ModelConfig,
+    pub const fn prompt_cache_retention(&self) -> Option<crate::client::PromptCacheRetention> {
+        self.prompt_cache_retention
+    }
+
+    #[must_use]
+    pub const fn prompt_cache_ttl(&self) -> Option<crate::client::PromptCacheTtl> {
+        self.prompt_cache_ttl
+    }
+
+    #[must_use]
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    #[must_use]
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    #[must_use]
+    pub fn reasoning_effort(&self) -> &str {
+        &self.reasoning_effort
+    }
+
+    #[must_use]
+    pub fn service_tier(&self) -> Option<&str> {
+        self.service_tier.as_deref()
+    }
+
+    #[must_use]
+    pub const fn reasoning_effort_updates(&self) -> bool {
+        self.reasoning_effort_updates
+    }
+
+    #[must_use]
+    pub const fn stores(&self) -> bool {
+        self.store
+    }
+
+    pub fn resolve(
+        config: &ModelConfig,
         model: crate::client::Model,
         thinking: Thinking,
-        service_tier: ServiceTier,
-        profile: &'a RequestProfile,
-        turn_state: Option<&'a str>,
-    ) -> Self {
+        service_tier: impl Into<ServiceTier>,
+        profile: &RequestProfile,
+    ) -> Result<Self, serde_json::Error> {
         Self::new(
             config,
-            CreatePolicy::new(config.responses_transport, model, thinking, service_tier),
-            ResponsesInput::new(profile.prefix(), &[], None),
-            None,
-            Some(false),
+            CreatePolicy::new(
+                config.responses_transport,
+                model,
+                thinking,
+                service_tier.into(),
+            ),
             profile,
-            turn_state,
         )
-    }
-
-    pub(crate) fn generation_with_policy(
-        config: &'a ModelConfig,
-        policy: CreatePolicy,
-        input: ResponsesInput<'a>,
-        previous_response_id: Option<&'a str>,
-        profile: &'a RequestProfile,
-        turn_state: Option<&'a str>,
-    ) -> Self {
-        Self::new(
-            config,
-            policy,
-            input,
-            previous_response_id,
-            None,
-            profile,
-            turn_state,
-        )
-    }
-
-    pub(crate) fn without_tools(mut self) -> Self {
-        self.tools = RawValue::from_string("[]".to_owned()).ok();
-        self.parallel_tool_calls = false;
-        self
     }
 
     fn new(
-        config: &'a ModelConfig,
+        config: &ModelConfig,
         policy: CreatePolicy,
-        input: ResponsesInput<'a>,
-        previous_response_id: Option<&'a str>,
-        generate: Option<bool>,
-        profile: &'a RequestProfile,
-        turn_state: Option<&'a str>,
-    ) -> Self {
-        let websocket = matches!(
-            policy.transport,
-            crate::client::ResponsesTransport::WebSocket
-        );
+        profile: &RequestProfile,
+    ) -> Result<Self, serde_json::Error> {
         let retained = profile.retained_config.as_ref();
         let model = retained.map_or_else(
             || config.wire_model_id(policy.model),
@@ -1117,10 +1282,69 @@ impl<'a> ResponseCreate<'a> {
         );
         let reasoning_mode =
             retained.map_or(config.reasoning_mode, |retained| retained.reasoning_mode);
-        let store_responses =
-            retained.map_or(config.store_responses, |retained| retained.store_responses);
-        let mut request_input = RequestInput {
-            input,
+        let prompt_cache_retention =
+            (!crate::sim::mutated(crate::sim::Mutation::PromptCacheRetentionDropped))
+                .then(|| config.effective_prompt_cache_retention(policy.model, &model))
+                .flatten();
+        let prompt_cache_ttl = (!crate::sim::mutated(crate::sim::Mutation::PromptCacheTtlDropped))
+            .then(|| config.effective_prompt_cache_ttl(policy.model, &model))
+            .flatten();
+        Ok(Self {
+            websocket: matches!(
+                policy.transport,
+                crate::client::ResponsesTransport::WebSocket
+            ),
+            model: model.into_owned(),
+            reasoning_mode: policy
+                .model
+                .supports_reasoning_mode(reasoning_mode)
+                .then(|| reasoning_mode.request_value())
+                .flatten()
+                .map(str::to_owned),
+            effort: policy
+                .model
+                .wire_thinking(policy.thinking)
+                .request_value()
+                .to_owned(),
+            summary: policy
+                .model
+                .requests_reasoning_summary()
+                .then(|| "auto".to_owned()),
+            lite: policy.model.uses_responses_lite(),
+            store: retained.map_or(config.store_responses, |retained| retained.store_responses),
+            max_output_tokens: config.max_output_tokens,
+            prompt_cache_key: profile.prompt_cache_key().to_owned(),
+            prompt_cache_retention,
+            prompt_cache_ttl,
+            verbosity: policy.model.supports_verbosity().then(|| "low".to_owned()),
+            format: config
+                .strict_json_schema
+                .as_ref()
+                .map(canonicalize_strict_json_schema)
+                .transpose()?,
+            service_tier: policy
+                .service_tier
+                .request_value(policy.model)
+                .map(str::to_owned),
+            session_id: profile.session_id().to_owned(),
+            thread_id: profile.thread_id().to_owned(),
+            reasoning_effort: policy.thinking.as_str().to_owned(),
+            access_programs: config
+                .cyber_access_program_for(policy.model)
+                .map(|cyber| to_raw_value(&AccessPrograms { cyber }))
+                .transpose()?,
+            provider: config
+                .responses_gateway
+                .as_deref()
+                .and_then(crate::client::transport::ResponsesGateway::openrouter_provider)
+                .map(to_raw_value)
+                .transpose()?,
+            provider_options: config
+                .responses_gateway
+                .as_deref()
+                .and_then(crate::client::transport::ResponsesGateway::vercel_provider_options)
+                .map(|options| to_raw_value(&options))
+                .transpose()?,
             reasoning_effort_updates: policy.model.supports_reasoning_effort_updates()
                 && retained.map_or(config.model_id_prefix.is_none(), |retained| {
                     retained.model_id_prefix.is_none()
@@ -1131,85 +1355,317 @@ impl<'a> ResponseCreate<'a> {
                 .is_some_and(|gateway| gateway.sends_custom_tools_as_functions(policy.model)),
             strip_image_detail: matches!(
                 policy.model,
-                crate::client::Model::Sol62
-                    | crate::client::Model::Sol
+                crate::client::Model::Sol
                     | crate::client::Model::Terra
                     | crate::client::Model::Luna
-                    | crate::client::Model::Astra62
                     | crate::client::Model::Astra
                     | crate::client::Model::DaybreakBlue
             ),
-            top_level_tools: !policy.model.uses_responses_lite(),
-            prefix: None,
-        };
-        request_input.prefix = profile.encoded_prefix(&request_input);
-        let tools = request_input
-            .top_level_tools
-            .then(|| top_level_tools(&request_input))
-            .flatten();
-        let turn_model = model.clone();
-        Self {
-            kind: websocket.then_some("response.create"),
-            model,
-            previous_response_id,
-            input: request_input,
-            tools,
-            tool_choice: "auto",
+        })
+    }
 
-            parallel_tool_calls: !policy.model.uses_responses_lite(),
+    pub fn render(
+        &self,
+        canonical: ResponsesInput<'_>,
+        continuation: Option<(&str, usize)>,
+        logical_turn: u64,
+    ) -> Result<String, serde_json::Error> {
+        let wire = plan::WireMemo::default();
+        ResponseCreate::from_template(
+            Cow::Borrowed(self),
+            canonical,
+            continuation
+                .filter(|_| self.store)
+                .map(|(previous_response_id, sent)| Continuation {
+                    previous_response_id,
+                    sent,
+                }),
+            None,
+            turn_id(&self.thread_id, logical_turn),
+            None,
+            false,
+            &wire,
+            None,
+        )
+        .encode()
+    }
+}
+
+pub(crate) struct ResponseCreate<'a> {
+    template: Cow<'a, RenderTemplate>,
+    previous_response_id: Option<&'a str>,
+    input: RequestInput<'a>,
+    tools: Option<Box<RawValue>>,
+    tool_choice: &'static str,
+    parallel_tool_calls: bool,
+    generate: Option<bool>,
+    turn_id: String,
+    turn_state: Option<&'a str>,
+    hedge: bool,
+    wire: &'a plan::WireMemo,
+}
+
+#[derive(Serialize)]
+struct PromptCacheOptionsWire {
+    ttl: crate::client::PromptCacheTtl,
+}
+
+#[derive(Serialize)]
+struct WireCreate<'a> {
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    kind: Option<&'static str>,
+    model: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_response_id: Option<&'a str>,
+    input: &'a RequestInput<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<&'a RawValue>,
+    tool_choice: &'static str,
+    parallel_tool_calls: bool,
+    reasoning: ReasoningControls<'a>,
+    store: bool,
+    stream: bool,
+    include: [&'static str; 1],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_output_tokens: Option<u64>,
+    prompt_cache_key: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_retention: Option<crate::client::PromptCacheRetention>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_options: Option<PromptCacheOptionsWire>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<TextControls<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service_tier: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generate: Option<bool>,
+    client_metadata: ClientMetadata<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    access_programs: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<&'a RawValue>,
+    #[serde(rename = "providerOptions", skip_serializing_if = "Option::is_none")]
+    provider_options: Option<&'a RawValue>,
+}
+
+impl Serialize for ResponseCreate<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let template = &*self.template;
+        WireCreate {
+            kind: template.websocket.then_some("response.create"),
+            model: &template.model,
+            previous_response_id: self.previous_response_id,
+            input: &self.input,
+            tools: self.tools.as_deref(),
+            tool_choice: self.tool_choice,
+            parallel_tool_calls: self.parallel_tool_calls,
             reasoning: ReasoningControls {
-                mode: policy
-                    .model
-                    .supports_reasoning_mode(reasoning_mode)
-                    .then(|| reasoning_mode.request_value())
-                    .flatten(),
-                effort: policy.model.wire_thinking(policy.thinking).as_str(),
-                summary: policy.model.requests_reasoning_summary().then_some("auto"),
-                context: policy.model.uses_responses_lite().then_some("all_turns"),
+                mode: template.reasoning_mode.as_deref(),
+                effort: &template.effort,
+                summary: template.summary.as_deref(),
+                context: template.lite.then_some("all_turns"),
             },
-            store: store_responses,
+            store: template.store,
             stream: true,
             include: ["reasoning.encrypted_content"],
-            max_output_tokens: config.max_output_tokens,
-            prompt_cache_key: profile.prompt_cache_key(),
+            max_output_tokens: template.max_output_tokens,
+            prompt_cache_key: &template.prompt_cache_key,
+            prompt_cache_retention: template.prompt_cache_retention,
+            prompt_cache_options: template
+                .prompt_cache_ttl
+                .map(|ttl| PromptCacheOptionsWire { ttl }),
             text: TextControls {
-                verbosity: policy.model.supports_verbosity().then_some("low"),
-                format: config.strict_json_schema.as_ref(),
+                verbosity: template.verbosity.as_deref(),
+                format: template.format.as_deref(),
             }
             .present(),
-
-            service_tier: policy.service_tier.request_value(policy.model),
-            generate,
+            service_tier: template.service_tier.as_deref(),
+            generate: self.generate,
             client_metadata: ClientMetadata {
-                session_id: profile.session_id(),
-                thread_id: profile.thread_id(),
-                responses_lite: websocket.then_some("true"),
-                turn_state: websocket.then_some(turn_state).flatten(),
-                turn_metadata: Some(SerializedTurnMetadata {
-                    profile,
-                    request_kind: if generate == Some(false) {
+                session_id: &template.session_id,
+                thread_id: &template.thread_id,
+                responses_lite: (template.websocket && template.lite).then_some("true"),
+                turn_state: template.websocket.then_some(self.turn_state).flatten(),
+                turn_metadata: Some(SerializedTurnMetadata(TurnMetadata {
+                    session_id: &template.session_id,
+                    thread_id: &template.thread_id,
+                    turn_id: &self.turn_id,
+                    request_kind: if self.generate == Some(false) {
                         "prewarm"
                     } else {
                         "turn"
                     },
-                    model: turn_model,
-                    reasoning_effort: policy.thinking.as_str(),
-                }),
-                hedge: policy.hedge.then_some("1"),
+                    model: &template.model,
+                    reasoning_effort: &template.reasoning_effort,
+                })),
+                hedge: self.hedge.then_some("1"),
             },
-            access_programs: config
-                .cyber_access_program_for(policy.model)
-                .map(|cyber| AccessPrograms { cyber }),
-            provider: config
-                .responses_gateway
-                .as_deref()
-                .and_then(crate::client::transport::ResponsesGateway::openrouter_provider),
-            provider_options: config
-                .responses_gateway
-                .as_deref()
-                .and_then(crate::client::transport::ResponsesGateway::vercel_provider_options),
+            access_programs: template.access_programs.as_deref(),
+            provider: template.provider.as_deref(),
+            provider_options: template.provider_options.as_deref(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'a> ResponseCreate<'a> {
+    pub(crate) const fn responses_lite(&self) -> bool {
+        match &self.template {
+            Cow::Borrowed(template) => template.lite,
+            Cow::Owned(template) => template.lite,
         }
     }
+
+    pub(crate) fn plan(&self) -> Result<Option<RequestPlan>, serde_json::Error> {
+        let frame = serde_json::to_vec(self)?;
+        let at = input_at(&frame)?;
+        RequestPlan::new(&frame, at, &self.input, self.wire)
+    }
+
+    pub(crate) fn encode(&self) -> Result<String, serde_json::Error> {
+        match self.plan()? {
+            Some(plan) => plan.materialize(),
+            None => self.encode_measured(),
+        }
+    }
+
+    fn encode_measured(&self) -> Result<String, serde_json::Error> {
+        let mut inserted = plan::Measure(0);
+        self.input.write_input(&mut inserted)?;
+        let frame = serde_json::to_vec(self)?;
+        let at = input_at(&frame)?;
+        let mut json =
+            Vec::with_capacity(frame.len() + usize::try_from(inserted.0).unwrap_or_default());
+        json.extend_from_slice(&frame[..at]);
+        self.input.write_input(&mut json)?;
+        json.extend_from_slice(&frame[at..]);
+        String::from_utf8(json).map_err(<serde_json::Error as serde::ser::Error>::custom)
+    }
+
+    pub(crate) fn warmup(
+        config: &'a ModelConfig,
+        model: crate::client::Model,
+        thinking: Thinking,
+        service_tier: ServiceTier,
+        profile: &'a RequestProfile,
+        turn_state: Option<&'a str>,
+    ) -> Result<Self, serde_json::Error> {
+        Self::new(
+            config,
+            CreatePolicy::new(config.responses_transport, model, thinking, service_tier),
+            ResponsesInput::new(profile.prefix(), &[], None),
+            None,
+            Some(false),
+            profile,
+            turn_state,
+        )
+    }
+
+    pub(crate) fn render(
+        config: &'a ModelConfig,
+        policy: CreatePolicy,
+        canonical: ResponsesInput<'a>,
+        continuation: Option<Continuation<'a>>,
+        profile: &'a RequestProfile,
+        turn_state: Option<&'a str>,
+    ) -> Result<Self, serde_json::Error> {
+        Self::new(
+            config,
+            policy,
+            canonical,
+            continuation,
+            None,
+            profile,
+            turn_state,
+        )
+    }
+
+    pub(crate) const fn with_tool_choice_none(mut self) -> Self {
+        self.tool_choice = "none";
+        self
+    }
+
+    fn new(
+        config: &'a ModelConfig,
+        policy: CreatePolicy,
+        canonical: ResponsesInput<'a>,
+        continuation: Option<Continuation<'a>>,
+        generate: Option<bool>,
+        profile: &'a RequestProfile,
+        turn_state: Option<&'a str>,
+    ) -> Result<Self, serde_json::Error> {
+        Ok(Self::from_template(
+            Cow::Owned(RenderTemplate::new(config, policy, profile)?),
+            canonical,
+            continuation,
+            generate,
+            profile.turn_id(),
+            turn_state,
+            policy.hedge,
+            &profile.wire,
+            Some(profile),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_template(
+        template: Cow<'a, RenderTemplate>,
+        canonical: ResponsesInput<'a>,
+        continuation: Option<Continuation<'a>>,
+        generate: Option<bool>,
+        turn_id: String,
+        turn_state: Option<&'a str>,
+        hedge: bool,
+        wire: &'a plan::WireMemo,
+        profile: Option<&'a RequestProfile>,
+    ) -> Self {
+        let (input, previous_response_id) = match continuation {
+            Some(continuation) => (
+                canonical.after(continuation.sent),
+                Some(continuation.previous_response_id),
+            ),
+            None => (canonical, None),
+        };
+        let mut request_input = RequestInput {
+            input,
+            reasoning_effort_updates: template.reasoning_effort_updates,
+            custom_tools_as_functions: template.custom_tools_as_functions,
+            strip_image_detail: template.strip_image_detail,
+            top_level_tools: !template.lite,
+            prefix: None,
+        };
+        request_input.prefix = profile.and_then(|profile| profile.encoded_prefix(&request_input));
+        let tools = request_input
+            .top_level_tools
+            .then(|| top_level_tools(canonical, request_input.custom_tools_as_functions))
+            .flatten();
+        let parallel_tool_calls = !template.lite || has_direct_mode_tools(canonical);
+        Self {
+            template,
+            previous_response_id,
+            input: request_input,
+            tools,
+            tool_choice: "auto",
+            parallel_tool_calls,
+            generate,
+            turn_id,
+            turn_state,
+            hedge,
+            wire,
+        }
+    }
+}
+
+fn input_at(frame: &[u8]) -> Result<usize, serde_json::Error> {
+    const INPUT: &[u8] = b"\"input\":[";
+    memchr::memmem::find(frame, INPUT)
+        .map(|at| at + INPUT.len())
+        .ok_or_else(|| {
+            <serde_json::Error as serde::ser::Error>::custom("a Responses request has no input")
+        })
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -1249,12 +1705,12 @@ impl CreatePolicy {
 }
 
 #[derive(Clone, Copy, Serialize)]
-struct ReasoningControls {
+struct ReasoningControls<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
-    mode: Option<&'static str>,
-    effort: &'static str,
+    mode: Option<&'a str>,
+    effort: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    summary: Option<&'static str>,
+    summary: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     context: Option<&'static str>,
 }
@@ -1262,9 +1718,9 @@ struct ReasoningControls {
 #[derive(Clone, Copy, Serialize)]
 struct TextControls<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
-    verbosity: Option<&'static str>,
+    verbosity: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    format: Option<&'a StrictJsonSchema>,
+    format: Option<&'a RawValue>,
 }
 
 impl<'a> TextControls<'a> {
@@ -1294,39 +1750,246 @@ struct ClientMetadata<'a> {
     hedge: Option<&'static str>,
 }
 
-#[derive(Clone)]
-struct SerializedTurnMetadata<'a> {
-    profile: &'a RequestProfile,
+#[derive(Clone, Serialize)]
+struct TurnMetadata<'a> {
+    session_id: &'a str,
+    thread_id: &'a str,
+    turn_id: &'a str,
     request_kind: &'static str,
-    model: Cow<'static, str>,
-    reasoning_effort: &'static str,
+    model: &'a str,
+    reasoning_effort: &'a str,
 }
+
+#[derive(Clone)]
+struct SerializedTurnMetadata<'a>(TurnMetadata<'a>);
 
 impl Serialize for SerializedTurnMetadata<'_> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        #[derive(Serialize)]
-        struct TurnMetadata<'a> {
-            session_id: &'a str,
-            thread_id: &'a str,
-            turn_id: String,
-            request_kind: &'static str,
-            model: &'a str,
-            reasoning_effort: &'static str,
+        let value = serde_json::to_string(&self.0).map_err(serde::ser::Error::custom)?;
+        serializer.serialize_str(&value)
+    }
+}
+
+#[doc(hidden)]
+pub fn render_json_for_sim(
+    config: &ModelConfig,
+    model: crate::client::Model,
+    canonical: ResponsesInput<'_>,
+    continuation: Option<Continuation<'_>>,
+    profile: &RequestProfile,
+) -> Result<serde_json::Value, serde_json::Error> {
+    let policy = CreatePolicy::new(
+        crate::client::ResponsesTransport::Https,
+        model,
+        Thinking::Medium,
+        ServiceTier::default(),
+    );
+    let create = ResponseCreate::render(config, policy, canonical, continuation, profile, None)?;
+    let body = create.encode()?;
+    serde_json::from_str(&body)
+}
+
+#[doc(hidden)]
+pub fn render_local_compaction_json_for_sim(
+    config: &ModelConfig,
+    model: crate::client::Model,
+    canonical: ResponsesInput<'_>,
+    profile: &RequestProfile,
+) -> Result<serde_json::Value, serde_json::Error> {
+    let policy = CreatePolicy::new(
+        crate::client::ResponsesTransport::Https,
+        model,
+        Thinking::Medium,
+        ServiceTier::default(),
+    );
+    let create = ResponseCreate::render(config, policy, canonical, None, profile, None)?
+        .with_tool_choice_none();
+    let body = create.encode()?;
+    serde_json::from_str(&body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::__private::shared_request_prefix;
+    use crate::client::{MessageRole, Model};
+    use nanocode_types::responses::CustomToolFormat;
+
+    fn render_parallel_tool_calls(model: Model, tools: Vec<ToolDefinition>) -> bool {
+        let config = ModelConfig::for_sim(model);
+        let prefix =
+            shared_request_prefix("cache-key", tools, "system prompt").expect("prefix serializes");
+        let profile = RequestProfile::new("session-1", "cache-key", prefix);
+        let template = RenderTemplate::resolve(
+            &config,
+            model,
+            config.thinking,
+            config.service_tier,
+            &profile,
+        )
+        .expect("template resolves");
+        let user = [ResponseItem::message(
+            MessageRole::User,
+            [ContentItem::input_text("hello")],
+        )];
+        let encoded = template
+            .render(ResponsesInput::new(profile.prefix(), &user, None), None, 1)
+            .expect("request renders");
+        let payload: serde_json::Value = serde_json::from_str(&encoded).expect("valid json");
+        let first = payload["parallel_tool_calls"]
+            .as_bool()
+            .expect("parallel_tool_calls boolean");
+        let continued = template
+            .render(
+                ResponsesInput::new(profile.prefix(), &user, None),
+                Some(("resp_prev", profile.prefix().len())),
+                2,
+            )
+            .expect("continuation request renders");
+        let continued_payload: serde_json::Value =
+            serde_json::from_str(&continued).expect("valid json");
+        assert_eq!(
+            continued_payload["parallel_tool_calls"].as_bool(),
+            Some(first)
+        );
+        first
+    }
+
+    #[test]
+    fn lite_models_use_parallel_tool_calls_only_in_direct_mode() {
+        let code_mode_tools = vec![
+            ToolDefinition::custom(
+                "exec",
+                "run js",
+                CustomToolFormat::grammar("lark", "start: /.+/"),
+            ),
+            ToolDefinition::function(
+                "wait",
+                "wait for cell",
+                serde_json::json!({"type": "object", "properties": {}}),
+            ),
+        ];
+        let direct_mode_tools = vec![
+            ToolDefinition::function(
+                "exec_command",
+                "run command",
+                serde_json::json!({"type": "object", "properties": {}}),
+            ),
+            ToolDefinition::custom(
+                "apply_patch",
+                "edit files",
+                CustomToolFormat::grammar("lark", "start: /.+/"),
+            ),
+        ];
+        let namespaced_code_mode = vec![ToolDefinition::namespace(
+            DEFAULT_FUNCTION_NAMESPACE,
+            "",
+            code_mode_tools.clone(),
+        )];
+        let namespaced_direct_mode = vec![ToolDefinition::namespace(
+            DEFAULT_FUNCTION_NAMESPACE,
+            "",
+            direct_mode_tools.clone(),
+        )];
+
+        for model in [Model::Sol62, Model::Astra62] {
+            assert!(!render_parallel_tool_calls(model, code_mode_tools.clone()));
+            assert!(!render_parallel_tool_calls(
+                model,
+                namespaced_code_mode.clone()
+            ));
+            assert!(render_parallel_tool_calls(model, direct_mode_tools.clone()));
+            assert!(render_parallel_tool_calls(
+                model,
+                namespaced_direct_mode.clone()
+            ));
+            assert!(!render_parallel_tool_calls(model, Vec::new()));
+        }
+    }
+
+    #[test]
+    fn effort_matrix_emits_wire_parameters_for_openai_and_anthropic_models() {
+        let levels = [
+            (Thinking::Medium, "medium"),
+            (Thinking::High, "high"),
+            (Thinking::Xhigh, "xhigh"),
+        ];
+        let user = [ResponseItem::message(
+            MessageRole::User,
+            [ContentItem::input_text("solve the task")],
+        )];
+
+        for model in [Model::Astra62, Model::Sol62] {
+            for (thinking, expected) in levels {
+                assert!(model.supports_thinking(thinking));
+                let mut config = ModelConfig::for_sim(model);
+                config.thinking = thinking;
+                let prefix = shared_request_prefix("cache-key", Vec::new(), "system")
+                    .expect("prefix serializes");
+                let profile = RequestProfile::new("sess-effort", "cache-key", prefix);
+                let template = RenderTemplate::resolve(
+                    &config,
+                    model,
+                    thinking,
+                    config.service_tier,
+                    &profile,
+                )
+                .expect("template resolves");
+                let encoded = template
+                    .render(ResponsesInput::new(profile.prefix(), &user, None), None, 1)
+                    .expect("request renders");
+                let payload: serde_json::Value =
+                    serde_json::from_str(&encoded).expect("valid json");
+                assert_eq!(payload["model"], model.as_str());
+                assert_eq!(payload["reasoning"]["effort"], expected);
+            }
         }
 
-        let profile = self.profile;
-        let value = serde_json::to_string(&TurnMetadata {
-            session_id: profile.session_id(),
-            thread_id: profile.thread_id(),
-            turn_id: profile.turn_id(),
-            request_kind: self.request_kind,
-            model: &self.model,
-            reasoning_effort: self.reasoning_effort,
-        })
-        .map_err(serde::ser::Error::custom)?;
-        serializer.serialize_str(&value)
+        for model_id in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"] {
+            let model: Model = model_id.parse().expect("custom model parses");
+            for (thinking, expected) in levels {
+                assert!(model.supports_thinking(thinking));
+                let mut config = ModelConfig::for_sim(model);
+                config.thinking = thinking;
+                let prefix = shared_request_prefix("cache-key", Vec::new(), "system")
+                    .expect("prefix serializes");
+                let profile = RequestProfile::new("sess-effort", "cache-key", prefix);
+                let template = RenderTemplate::resolve(
+                    &config,
+                    model,
+                    thinking,
+                    config.service_tier,
+                    &profile,
+                )
+                .expect("template resolves");
+                let encoded = template
+                    .render(ResponsesInput::new(profile.prefix(), &user, None), None, 1)
+                    .expect("request renders");
+                let responses_payload: serde_json::Value =
+                    serde_json::from_str(&encoded).expect("valid json");
+                assert_eq!(responses_payload["reasoning"]["effort"], expected);
+
+                for subscription in [false, true] {
+                    let (anthropic_json, _, _) =
+                        crate::client::transport::anthropic::translate_request(
+                            &encoded,
+                            subscription,
+                        )
+                        .expect("translates to anthropic");
+                    let payload: serde_json::Value =
+                        serde_json::from_str(&anthropic_json).expect("valid json");
+                    assert_eq!(payload["model"], model_id);
+                    assert_eq!(payload["output_config"]["effort"], expected);
+                    assert_eq!(payload["thinking"]["type"], "adaptive");
+                    assert_eq!(
+                        payload["context_management"]["edits"][0]["type"],
+                        "clear_thinking_20251015"
+                    );
+                }
+            }
+        }
     }
 }

@@ -3,8 +3,11 @@ use std::{fmt, future::Future, pin::Pin};
 use crate::types::{HeaderMap, Method, StatusCode};
 use nanocode_sync::Stream;
 
+mod body;
 pub mod origin;
 pub mod retry;
+
+pub use body::{BodyChunks, BodyPart, BodyParts, BodySource, RequestBody};
 
 #[cfg(not(target_family = "wasm"))]
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -49,7 +52,7 @@ pub struct Request {
     pub method: Method,
     pub url: String,
     pub headers: HeaderMap,
-    pub body: nanocode_bytes::Bytes,
+    pub body: RequestBody,
 }
 
 pub struct Response {
@@ -101,6 +104,7 @@ pub struct Error {
     retryable: bool,
     timeout: bool,
     unsent: bool,
+    interrupted: bool,
 }
 
 impl Error {
@@ -111,6 +115,7 @@ impl Error {
             retryable: false,
             timeout: false,
             unsent: false,
+            interrupted: false,
         }
     }
 
@@ -133,6 +138,12 @@ impl Error {
     }
 
     #[must_use]
+    pub const fn interrupted(mut self, interrupted: bool) -> Self {
+        self.interrupted = interrupted;
+        self
+    }
+
+    #[must_use]
     pub fn detail(&self) -> &str {
         &self.detail
     }
@@ -150,6 +161,11 @@ impl Error {
     #[must_use]
     pub const fn is_unsent(&self) -> bool {
         self.unsent
+    }
+
+    #[must_use]
+    pub fn is_interrupted(&self) -> bool {
+        self.interrupted && !crate::sim::mutated(crate::sim::Mutation::InterruptIgnored)
     }
 }
 

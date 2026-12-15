@@ -5,6 +5,8 @@ use std::fmt;
 #[serde(default, deny_unknown_fields)]
 pub struct SpawnPolicy {
     pub models: Option<Vec<ModelSelection>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<ModelSelection>,
     pub min_thinking: Option<Thinking>,
     pub max_thinking: Option<Thinking>,
     pub bounded_by_parent_thinking: bool,
@@ -27,6 +29,7 @@ impl Default for SpawnPolicy {
     fn default() -> Self {
         Self {
             models: None,
+            default_model: None,
             min_thinking: Some(Thinking::Low),
             max_thinking: None,
             bounded_by_parent_thinking: false,
@@ -139,6 +142,7 @@ pub(crate) struct SpawnParent {
 impl SpawnPolicy {
     pub const fn is_unrestricted(&self) -> bool {
         self.models.is_none()
+            && self.default_model.is_none()
             && self.min_thinking.is_none()
             && self.max_thinking.is_none()
             && !self.bounded_by_parent_thinking
@@ -152,13 +156,7 @@ impl SpawnPolicy {
     pub fn offered_thinking(&self) -> Vec<Thinking> {
         Thinking::ALL
             .into_iter()
-            .filter(|thinking| {
-                self.min_thinking
-                    .is_none_or(|minimum| rank(*thinking) >= rank(minimum))
-                    && self
-                        .max_thinking
-                        .is_none_or(|maximum| rank(*thinking) <= rank(maximum))
-            })
+            .filter(|thinking| self.admit_thinking(*thinking).is_ok())
             .collect()
     }
 
@@ -176,7 +174,7 @@ impl SpawnPolicy {
 
     pub const fn admit_thinking(&self, thinking: Thinking) -> Result<(), SpawnPolicyError> {
         if let Some(minimum) = self.min_thinking
-            && rank(thinking) < rank(minimum)
+            && !permits(thinking, minimum)
         {
             return Err(SpawnPolicyError::ThinkingBelowMinimum {
                 requested: thinking,
@@ -184,7 +182,7 @@ impl SpawnPolicy {
             });
         }
         if let Some(maximum) = self.max_thinking
-            && rank(thinking) > rank(maximum)
+            && !permits(maximum, thinking)
         {
             return Err(SpawnPolicyError::ThinkingExceedsMaximum {
                 requested: thinking,
@@ -221,7 +219,7 @@ impl SpawnPolicy {
         let parent = parent
             .thinking
             .ok_or(SpawnPolicyError::ParentThinkingUnknown)?;
-        if rank(requested) > rank(parent) {
+        if !permits(parent, requested) {
             return Err(SpawnPolicyError::ThinkingExceedsParent { requested, parent });
         }
         Ok(())
@@ -263,6 +261,10 @@ impl crate::Registry {
     }
 }
 
-const fn rank(thinking: Thinking) -> u8 {
-    thinking as u8
+const fn permits(ceiling: Thinking, requested: Thinking) -> bool {
+    match requested {
+        Thinking::Ultra => matches!(ceiling, Thinking::Ultra),
+        Thinking::Persistent => matches!(ceiling, Thinking::Persistent),
+        _ => requested as u8 <= ceiling as u8,
+    }
 }

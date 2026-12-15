@@ -1,4 +1,4 @@
-use std::fmt::Write as _;
+use std::{fmt::Write as _, io::Write as _};
 
 use super::*;
 
@@ -82,18 +82,24 @@ fn write(home: &Path, defaults: &Defaults) -> Result<()> {
     }
     let mut bytes = serde_json::to_vec_pretty(defaults)?;
     bytes.push(b'\n');
-    let temporary = home.join(format!(".{FILE}.{}", std::process::id()));
-    let written = std::fs::create_dir_all(home)
-        .and_then(|()| {
-            let mut file = std::fs::File::create(&temporary)?;
-            std::io::Write::write_all(&mut file, &bytes)?;
-            file.sync_all()
-        })
-        .and_then(|()| std::fs::rename(&temporary, &path));
-    if written.is_err() {
-        drop(std::fs::remove_file(&temporary));
-    }
+    let written = (|| {
+        std::fs::create_dir_all(home)?;
+        let mut file = nanocode_platform::TemporaryFile::new_in(home)?;
+        file.write_all(&bytes)?;
+        file.as_file().sync_all()?;
+        file.persist(&path).map(drop).map_err(|error| error.error)
+    })();
     written.map_err(|error| format!("{}: {error}", path.display()).into())
+}
+
+pub fn show_local(home: &Path, clients: &ModelClients) -> Result<Option<String>> {
+    let current = read(&path(home))?;
+    if effective_model(&current, clients).is_err() {
+        return Ok(None);
+    }
+    let mut report = String::new();
+    show(&current, clients, home, &mut report)?;
+    Ok(Some(report))
 }
 
 pub async fn command(words: Vec<String>, clients: ModelClients, home: PathBuf) -> Result<()> {
@@ -120,6 +126,29 @@ pub async fn run(words: &[String], clients: &ModelClients, home: &Path) -> Resul
         next
     };
     show(&shown, clients, home, &mut report)?;
+    Ok(report)
+}
+
+pub(crate) async fn save_selection(
+    model: &ModelSelection,
+    route: host::Route,
+    thinking: Thinking,
+    tier: ServiceTier,
+    clients: &ModelClients,
+    home: &Path,
+) -> Result<String> {
+    let capabilities = model.capabilities(nanocode::ModelTransport::Native);
+    capabilities.check_thinking(thinking)?;
+    capabilities.check_service_tier(tier)?;
+    let defaults = Defaults {
+        harness: Some(harness_of(&model.family()).as_str().to_owned()),
+        model: Some(route.label(model)),
+        thinking: Some(thinking.as_str().to_owned()),
+        tier: Some(tier.as_str().to_owned()),
+    };
+    let mut report = String::new();
+    show(&defaults, clients, home, &mut report)?;
+    save(home, defaults).await?;
     Ok(report)
 }
 
@@ -244,7 +273,9 @@ fn merge(
 ) -> Result<(Defaults, Vec<String>)> {
     let mut next = current.clone();
     let chosen = match (update.model, update.harness) {
-        (Some((route, model)), Some(harness)) if host::follows_harness(route, &model) => {
+        (Some((route, model)), Some(harness))
+            if host::follows_harness(route, &model, &family(harness)) =>
+        {
             Some((route, host::on_harness(&model, &family(harness))))
         }
         (model, _) => model,
@@ -320,6 +351,8 @@ fn harness_of(family: &nanocode::HarnessFamily) -> HarnessArg {
         HarnessArg::Claude
     } else if family.as_str() == nanocode::antigravity::FAMILY {
         HarnessArg::Antigravity
+    } else if family.as_str() == nanocode::pi::FAMILY {
+        HarnessArg::Pi
     } else {
         HarnessArg::Codex
     }
@@ -347,7 +380,14 @@ fn effective_model(
     clients: &ModelClients,
 ) -> Result<(Source, ModelSelection)> {
     if let Some(saved) = &defaults.model {
-        return Ok((Source::Saved, model(saved, clients)?.1));
+        let (route, resolved) = model(saved, clients)?;
+        let resolved = match defaults.harness()? {
+            Some(harness) if host::follows_harness(route, &resolved, &family(harness)) => {
+                host::on_harness(&resolved, &family(harness))
+            }
+            _ => resolved,
+        };
+        return Ok((Source::Saved, resolved));
     }
     Ok(match defaults.harness()? {
         Some(HarnessArg::Antigravity) => (
@@ -355,6 +395,10 @@ fn effective_model(
             nanocode::antigravity::AntigravityHarness::selection(
                 nanocode::antigravity::DEFAULT_MODEL,
             ),
+        ),
+        Some(HarnessArg::Pi) => (
+            Source::Harness,
+            nanocode::pi::PiHarness::selection(nanocode::pi::DEFAULT_MODEL),
         ),
         Some(harness) => (Source::Harness, clients.default_model(&family(harness))?),
         None => (

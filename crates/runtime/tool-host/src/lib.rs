@@ -14,6 +14,7 @@ pub mod effects;
 pub mod embedded;
 mod function_tool;
 pub mod hold;
+pub use nanocode_types_core::turn_types;
 
 pub trait ToolRecovery: Send + Sync + 'static {
     fn recover<'a>(
@@ -86,5 +87,12 @@ pub mod __private {
         session_id: &str,
     ) -> (Vec<crate::ToolDefinition>, Vec<(String, String)>) {
         runtime.model_contract(session_id)
+    }
+
+    pub fn try_model_contract(
+        runtime: &crate::runtime::ToolRuntime,
+        session_id: &str,
+    ) -> Result<(Vec<crate::ToolDefinition>, Vec<(String, String)>), String> {
+        runtime.try_model_contract(session_id)
     }
 }

@@ -1,13 +1,18 @@
 use std::{
     collections::BTreeSet,
     sync::{Arc, LazyLock},
+    time::Duration,
 };
 
-use nanocode_process_contracts::JOB_TOOLS;
+use nanocode_process_contracts::{
+    DEFAULT_EXEC_YIELD_MS, DEFAULT_POLL_YIELD_MS, DEFAULT_WRITE_YIELD_MS, JOB_TOOLS,
+    MAX_EXEC_YIELD_MS, MAX_POLL_YIELD_MS, MIN_POLL_YIELD_MS,
+};
 use nanocode_tool_host::{
     CodeModeToolObservation, CodeModeToolPolicy, FileAccess, WorkspaceToolRouting,
     contract::ToolOutputContent,
 };
+use nanocode_tools::ToolDefinition;
 use serde_json::Value;
 
 use super::{StandardTool, jobs::JobTool};
@@ -66,6 +71,47 @@ impl CodeModeToolPolicy for StandardToolPolicy {
             .collect()
     }
 
+    fn returns_within(&self, name: &str, input: &Value) -> Option<Duration> {
+        const GRACE_MS: u64 = 2_000;
+        let requested = input.get("yield_time_ms").and_then(|value| {
+            value.as_u64().or_else(|| {
+                value
+                    .as_f64()
+                    .filter(|number| number.is_finite() && *number >= 0.0)
+                    .map(|number| number.round().min(u64::MAX as f64) as u64)
+            })
+        });
+        if name == StandardTool::ExecCommand.name() {
+            let ms = requested
+                .unwrap_or(DEFAULT_EXEC_YIELD_MS)
+                .clamp(DEFAULT_WRITE_YIELD_MS, MAX_EXEC_YIELD_MS);
+            return Some(Duration::from_millis(ms.saturating_add(GRACE_MS)));
+        }
+        if name == StandardTool::WriteStdin.name() {
+            let polling = input
+                .get("chars")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty);
+            let ms = if polling {
+                requested
+                    .unwrap_or(DEFAULT_POLL_YIELD_MS)
+                    .clamp(DEFAULT_WRITE_YIELD_MS, MAX_POLL_YIELD_MS)
+            } else {
+                requested
+                    .unwrap_or(DEFAULT_WRITE_YIELD_MS)
+                    .clamp(DEFAULT_WRITE_YIELD_MS, MAX_EXEC_YIELD_MS)
+            };
+            return Some(Duration::from_millis(ms.saturating_add(GRACE_MS)));
+        }
+        if matches!(JobTool::named(name), Some(JobTool::Wait)) {
+            let ms = requested
+                .unwrap_or(MAX_POLL_YIELD_MS)
+                .clamp(MIN_POLL_YIELD_MS, MAX_POLL_YIELD_MS);
+            return Some(Duration::from_millis(ms.saturating_add(GRACE_MS)));
+        }
+        None
+    }
+
     fn direct_host_tool(&self, name: &str) -> bool {
         [
             StandardTool::ExecCommand,
@@ -81,6 +127,12 @@ impl CodeModeToolPolicy for StandardToolPolicy {
 
     fn hidden_host_tool(&self, name: &str) -> bool {
         ["Bash", "Read", "Edit", "Write", "TaskOutput", "TaskStop"].contains(&name)
+    }
+
+    fn code_mode_definition(&self, definition: &ToolDefinition) -> Option<ToolDefinition> {
+        [StandardTool::ExecCommand, StandardTool::WriteStdin]
+            .into_iter()
+            .find_map(|tool| tool.code_mode_definition(definition))
     }
 
     fn append_observation_content(

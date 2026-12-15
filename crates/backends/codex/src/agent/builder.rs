@@ -14,6 +14,8 @@ pub struct CodexBuilder<F = StandardServiceFactory> {
 
     pub(super) service_tier_explicit: bool,
     pub(super) reasoning_mode_explicit: bool,
+    pub(crate) prompt_cache_retention_explicit: bool,
+    pub(crate) prompt_cache_ttl_explicit: bool,
 
     pub(super) session_id_explicit: bool,
     pub(super) factory: F,
@@ -27,6 +29,8 @@ where
 
     fn into_builder(self) -> Self::Builder {
         let (config, factory) = into_openai_parts(self);
+        let prompt_cache_retention_explicit = config.prompt_cache_retention.is_some();
+        let prompt_cache_ttl_explicit = config.prompt_cache_ttl.is_some();
         CodexBuilder {
             config,
             tools: ToolsConfiguration::Shared(Tools::default()),
@@ -38,6 +42,8 @@ where
             lineage: None,
             service_tier_explicit: false,
             reasoning_mode_explicit: false,
+            prompt_cache_retention_explicit,
+            prompt_cache_ttl_explicit,
             session_id_explicit: false,
             factory,
         }
@@ -52,9 +58,10 @@ pub(super) struct PromptCacheConfig {
 
 #[derive(Clone, Default)]
 pub(super) enum PromptCacheKey {
-    #[default]
     Prefix,
+    #[default]
     PerSession,
+    Default(String),
     Explicit(String),
 }
 
@@ -62,7 +69,7 @@ impl PromptCacheKey {
     pub(super) fn explicit(&self) -> Option<&str> {
         match self {
             Self::Explicit(key) => Some(key),
-            Self::Prefix | Self::PerSession => None,
+            Self::Prefix | Self::PerSession | Self::Default(_) => None,
         }
     }
 }
@@ -140,6 +147,12 @@ impl<F> CodexBuilder<F> {
         self
     }
 
+    #[must_use]
+    pub(crate) fn inlined_images(mut self) -> Self {
+        self.codex.images = self.codex.images.inlined();
+        self
+    }
+
     pub fn resume(mut self, checkpoint: SessionCheckpoint) -> Result<Self> {
         let snapshot = ChildState::from_checkpoint(checkpoint)?;
         self = self
@@ -203,7 +216,7 @@ impl<F> CodexBuilder<F> {
 
     #[must_use]
     pub fn compact_instructions(self) -> Self {
-        self.instructions(include_str!("../../client/prompts/compact.md"))
+        self.instructions(nanocode_backend_codex_client::COMPACT_PROMPT)
     }
 
     #[must_use]
@@ -243,6 +256,30 @@ impl<F> CodexBuilder<F> {
     pub const fn max_output_tokens(mut self, tokens: u64) -> Self {
         self.config.max_output_tokens = Some(tokens);
         self
+    }
+
+    #[must_use]
+    pub fn prompt_cache_retention(
+        mut self,
+        retention: impl Into<Option<crate::client::PromptCacheRetention>>,
+    ) -> Self {
+        self.config.prompt_cache_retention = retention.into();
+        self.prompt_cache_retention_explicit = true;
+        self
+    }
+
+    #[must_use]
+    pub fn prompt_cache_ttl(
+        mut self,
+        ttl: impl Into<Option<crate::client::PromptCacheTtl>>,
+    ) -> Self {
+        self.config.prompt_cache_ttl = ttl.into();
+        self.prompt_cache_ttl_explicit = true;
+        self
+    }
+
+    pub(crate) fn explicit_prompt_cache_key(&self) -> Option<&str> {
+        self.prompt_cache.key.explicit()
     }
 
     #[must_use]
@@ -314,6 +351,7 @@ impl<F> CodexBuilder<F> {
             Some(maximum) if tokens > maximum => maximum,
             _ => tokens,
         };
+        self.config.context_window_explicit = true;
         self
     }
 
@@ -394,13 +432,16 @@ impl<F> CodexBuilder<F> {
     #[must_use]
     pub fn default_prompt_cache_key(mut self, prompt_cache_key: impl Into<String>) -> Self {
         if matches!(self.prompt_cache.key, PromptCacheKey::PerSession) {
-            self.prompt_cache.key = PromptCacheKey::Explicit(prompt_cache_key.into());
+            self.prompt_cache.key = PromptCacheKey::Default(prompt_cache_key.into());
         }
         self
     }
 
     #[must_use]
     pub fn shared_prompt_cache(mut self) -> Self {
+        if matches!(self.prompt_cache.key, PromptCacheKey::PerSession) {
+            self.prompt_cache.key = PromptCacheKey::Prefix;
+        }
         self.prompt_cache.shared = Some(SharedPromptCache::default());
         self
     }
@@ -431,6 +472,26 @@ impl<F> CodexBuilder<F> {
             self.config.reasoning_mode = reasoning_mode;
         }
         self.resume = Some(snapshot);
+        self
+    }
+
+    pub(crate) fn folded_settings(mut self, settings: crate::durability::Settings) -> Self {
+        let folded = crate::sim::mutated(crate::sim::Mutation::FoldedSettingsOverride);
+        if folded || self.config.thinking == self.config.model.default_thinking() {
+            self = self.thinking(settings.thinking);
+        }
+        if folded
+            || !self.service_tier_explicit
+            || self.config.service_tier == ServiceTier::Standard
+        {
+            self = self.service_tier(settings.service_tier);
+        }
+        if folded
+            || !self.reasoning_mode_explicit
+            || self.config.reasoning_mode == ReasoningMode::default()
+        {
+            self = self.reasoning_mode(settings.reasoning_mode);
+        }
         self
     }
 

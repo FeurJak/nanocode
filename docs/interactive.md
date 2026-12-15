@@ -10,10 +10,9 @@ Herdr treats a terminal whose program writes OSC 7501 as an agent and shows its 
 ESC ] 7501 ; state=<idle|working|done|blocked|error>[:kind=<permission|question|auth>]:app=nanocode:msg=<base64> ESC \
 ```
 
-- **TUI states:** `working` while a turn runs, `done` or `error` when it ends, and `idle` when it waits for input. It reports `blocked` with `kind=permission` while a pre-tool hook's question waits for an answer, `kind=question` while the model's question waits, and `kind=auth` while a `/login` waits for the browser.
-- **Message and title:** `msg` is the first line of the session's first prompt, which nanocode also sets as the terminal title (OSC 2). Before the first prompt, `msg` is the session id. `msg` holds at most 2,048 bytes after decoding, the most Herdr accepts. A longer line keeps its longest prefix that fits and ends with `…`, and control characters become spaces.
-- **`nanocode exec`:** it reports `working` with the prompt, then `done` with the session id, or `error`.
-- **When it reports:**
+- **TUI:** the TUI uses upstream nanocode's program status: it asks the terminal with `ESC ] 7501 ; ?` and reports only when the terminal answers, as Herdr does. It reports `idle`, `working`, `done` and `error`, `blocked` with `kind=auth` while a sign-in waits, and one child record per subagent. On top of upstream it also reports `blocked` with `kind=permission` while a pre-tool hook's question waits for an answer (`msg` is `allow <tool>? <reason>`), and `kind=question` while the model's question waits (`msg` is the question). The title is the session's title, which nanocode also sets as the terminal title. `"herdr"` and `HERDR_ENV` do not change the TUI.
+- **`nanocode exec`:** it reports `working` with the prompt, then `done` with the session id, or `error`. `msg` holds at most 2,048 bytes after decoding, the most Herdr accepts. A longer line keeps its longest prefix that fits and ends with `…`, and control characters become spaces.
+- **When exec reports:**
   - **On** in Herdr's terminals (`HC_TERMINAL_ID` or `HC_TERMINAL_SOCKET` set), or with `"herdr": true` in `config.json`.
   - **`HERDR_ENV=1`** or **`HERDR_ENV=0`** overrides both.
   - **Never to a pipe:** exec writes nothing when neither stdout nor stderr is a terminal.
@@ -104,7 +103,7 @@ Claude's prompt cache lasts five minutes. To keep it, nanocode sends a refresh, 
   - `timeout.startup` (connection, initialization and tool listing) and `timeout.execution` (each tool call) are in milliseconds. A server's own value overrides the default under `mcp.timeout`.
   - `{env:NAME}` is replaced by that environment variable in commands, environment values, URLs and headers. An unset variable stops start.
 - **Tool names:** a server's tools are named `mcp__<server>__<tool>`.
-- **`/mcp`:** lists every configured server with its transport and file, then its state (ready with its tool names, failed with the reason, disabled), and then any servers nanocode adds itself.
+- **`/mcp`:** lists every configured server with its transport and file, then its state (ready with its tool names, failed with the reason, disabled), and then the other live servers: those from `<home>/mcp.json` (upstream nanocode's file, in Claude Code's `mcpServers` format), labelled with that file, and the ones nanocode adds itself. Both files are read; a server is best listed in one of them only.
 
 ### Pre-tool hook
 

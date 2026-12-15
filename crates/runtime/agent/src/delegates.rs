@@ -19,7 +19,7 @@ pub(crate) trait Delegates: Send + Sync + 'static {
     ) -> HostFuture<'a, SubagentActivity>;
     fn await_restored<'a>(&'a self, parent: &'a Agent, root: &'a str) -> HostFuture<'a, ()>;
     fn control(&self) -> &SubagentControl;
-    fn deliver_completions<'a>(&'a self, parent: &'a Agent, root: &'a str) -> HostFuture<'a, ()>;
+    fn deliver_completions<'a>(&'a self, parent: &'a Agent, root: &'a str) -> HostFuture<'a, bool>;
     fn persist<'a>(&'a self, root: &'a str) -> HostFuture<'a, std::io::Result<()>>;
     fn release_journal(&self, root: &str, journal: &ChildJournal);
     fn remote(&self, host: Arc<dyn ChildHost>) -> (Arc<RemoteChildren>, Arc<dyn AgentFactory>);
@@ -27,8 +27,6 @@ pub(crate) trait Delegates: Send + Sync + 'static {
     fn shutdown(&self) -> HostFuture<'_, ()>;
     fn tools(&self) -> Arc<dyn DelegationTools>;
 }
-
-pub(crate) type Open = fn(Wiring) -> (Arc<dyn Delegates>, SubagentUpdates);
 
 pub(crate) struct Wiring {
     pub(crate) continuation: bool,
@@ -38,6 +36,7 @@ pub(crate) struct Wiring {
     pub(crate) coordination: Option<Arc<dyn nanocode_subagents::Coordination>>,
     pub(crate) router: Option<Arc<dyn nanocode_subagents::SpawnRouter>>,
     pub(crate) policy: Option<nanocode_subagents::SpawnPolicy>,
+    pub(crate) gates: Option<Arc<nanocode_gates::GateFacts>>,
 }
 
 pub(crate) fn open(wiring: Wiring) -> (Arc<dyn Delegates>, SubagentUpdates) {
@@ -48,6 +47,9 @@ pub(crate) fn open(wiring: Wiring) -> (Arc<dyn Delegates>, SubagentUpdates) {
     }
     if let Some(policy) = wiring.policy {
         registry.set_spawn_policy(policy);
+    }
+    if let Some(facts) = &wiring.gates {
+        registry.keep_gate_facts(crate::gate_children(facts));
     }
     if wiring.continuation {
         let owners = wiring.owners;
@@ -90,9 +92,13 @@ impl Delegates for Live {
         &self.control
     }
 
-    fn deliver_completions<'a>(&'a self, parent: &'a Agent, root: &'a str) -> HostFuture<'a, ()> {
+    fn deliver_completions<'a>(&'a self, parent: &'a Agent, root: &'a str) -> HostFuture<'a, bool> {
         Box::pin(async move {
-            self.control.deliver_completions(parent, root).await;
+            self.control
+                .deliver_completions(parent, root)
+                .await
+                .into_iter()
+                .any(|(_, routed)| matches!(routed, Ok(true)))
         })
     }
 

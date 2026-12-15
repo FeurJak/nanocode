@@ -193,6 +193,9 @@ impl HostFileTool {
         })?;
         let (media_type, encoded) = match crate::tools::image::media_type(format)? {
             Some(media_type) => (media_type, STANDARD.encode(&bytes)),
+            #[cfg(nanocode_gates_only)]
+            None => return Err("unsupported image format; use PNG, JPEG, GIF or WebP".into()),
+            #[cfg(not(nanocode_gates_only))]
             None => (
                 "image/png",
                 STANDARD.encode(nanocode_image::encode_png(&crate::tools::image::decode(
@@ -531,7 +534,12 @@ impl Tool for HostBashTool {
             Ok(
                 match self
                     .0
-                    .execute_call("Bash", input, None, Some(context.call_id()))
+                    .execute_call(
+                        "Bash",
+                        input,
+                        crate::claude_tools::calling_session(None, context),
+                        Some(context.call_id()),
+                    )
                     .await
                 {
                     Ok(output) => {

@@ -165,7 +165,9 @@ pub fn verify(request: &Request, secret: &str) -> Result<(), String> {
     };
     let rest = request.url.split_once("://").map_or("", |(_, rest)| rest);
     let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-    let payload = hex(&Sha256::digest(&request.body));
+    let payload = hex(&Sha256::digest(
+        request.body.as_bytes().map_or(&[][..], |body| &body[..]),
+    ));
     let mut canonical = format!("POST\n{}\n\n", encode(path));
     for name in signed.split(';') {
         let value = match name {
