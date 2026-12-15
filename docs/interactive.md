@@ -10,17 +10,16 @@ Herdr treats a terminal whose program writes OSC 7501 as an agent and shows its 
 ESC ] 7501 ; state=<idle|working|done|blocked|error>[:kind=<permission|question|auth>]:app=nanocode:msg=<base64> ESC \
 ```
 
-- **TUI states:** `working` while a turn runs, `done` or `error` when it ends, and `idle` when it waits for input. It reports `blocked` with `kind=permission` while a pre-tool hook's question waits for an answer, `kind=question` while the model's question waits, and `kind=auth` while a `/login` waits for the browser.
-- **Message and title:** `msg` is the first line of the session's first prompt, which nanocode also sets as the terminal title (OSC 2). Before the first prompt, `msg` is the session id. `msg` holds at most 2,048 bytes after decoding, the most Herdr accepts. A longer line keeps its longest prefix that fits and ends with `…`, and control characters become spaces.
-- **`nanocode exec`:** it reports `working` with the prompt, then `done` with the session id, or `error`.
-- **When it reports:**
+- **TUI:** the TUI uses upstream nanocode's program status: it asks the terminal with `ESC ] 7501 ; ?` and reports only when the terminal answers, as Herdr does. It reports `idle`, `working`, `done` and `error`, `blocked` with `kind=auth` while a sign-in waits, and one child record per subagent. On top of upstream it also reports `blocked` with `kind=permission` while a pre-tool hook's question waits for an answer (`msg` is `allow <tool>? <reason>`), and `kind=question` while the model's question waits (`msg` is the question). The title is the session's title, which nanocode also sets as the terminal title. `"herdr"` and `HERDR_ENV` do not change the TUI.
+- **`nanocode exec`:** it reports `working` with the prompt, then `done` with the session id, or `error`. `msg` holds at most 2,048 bytes after decoding, the most Herdr accepts. A longer line keeps its longest prefix that fits and ends with `…`, and control characters become spaces.
+- **When exec reports:**
   - **On** in Herdr's terminals (`HC_TERMINAL_ID` or `HC_TERMINAL_SOCKET` set), or with `"herdr": true` in `config.json`.
   - **`HERDR_ENV=1`** or **`HERDR_ENV=0`** overrides both.
   - **Never to a pipe:** exec writes nothing when neither stdout nor stderr is a terminal.
 
 ## Questions from the model
 
-In the TUI the model has Claude Code's `AskUserQuestion` tool, with the definition Claude Code 2.1.325 sends when a host can answer. The definition is pinned in `crates/backends/claude/tools/src/tools/upstream.json`.
+In the TUI the model has Claude Code's `AskUserQuestion` tool, with the definition Claude Code 2.1.341 sends when a host can answer. The definition is pinned in `crates/backends/claude/tools/src/tools/upstream.json` and checked by `scripts/verify-claude-upstream.py --capture` (the `host` profile).
 
 - **Who gets it:** every harness's agents, its subagents included.
 - **Asking:** each question opens a picker of its options. "Other" takes a typed answer from the prompt, a multi-select question marks options until "Done", and Esc declines.
@@ -31,7 +30,7 @@ In the TUI the model has Claude Code's `AskUserQuestion` tool, with the definiti
 
 nanocode finds skills, folders with a `SKILL.md`, in `<home>/skills`, `~/.agents/skills` and `<workspace>/.agents/skills`. Each skill's `description` comes from the front matter of its `SKILL.md`.
 
-- **Claude models** get Claude Code's listing in their system prompt, "The following skills are available for use with the Skill tool:" with one `- name: description` line each. They also get Claude Code 2.1.325's `Skill` tool, pinned in `upstream.json`. It returns "Launching skill: <name>", the skill's base directory, and the body of its `SKILL.md` with any arguments.
+- **Claude models** get Claude Code's listing in their system prompt, "The following skills are available for use with the Skill tool:" with one `- name: description` line each. They also get Claude Code 2.1.341's `Skill` tool, pinned in `upstream.json` and checked by the same capture (the `skills` profile). It returns "Launching skill: <name>", the skill's base directory, and the body of its `SKILL.md` with any arguments.
 - **Codex models** get Codex's own `<skills_instructions>` catalog: the skill roots and each skill's description and `SKILL.md` path, which the model reads itself.
 - **`/skills`** lists the skills with their descriptions and inserts one with the path to its `SKILL.md`.
 
@@ -104,7 +103,8 @@ Claude's prompt cache lasts five minutes. To keep it, nanocode sends a refresh, 
   - `timeout.startup` (connection, initialization and tool listing) and `timeout.execution` (each tool call) are in milliseconds. A server's own value overrides the default under `mcp.timeout`.
   - `{env:NAME}` is replaced by that environment variable in commands, environment values, URLs and headers. An unset variable stops start.
 - **Tool names:** a server's tools are named `mcp__<server>__<tool>`.
-- **`/mcp`:** lists every configured server with its transport and file, then its state (ready with its tool names, failed with the reason, disabled), and then any servers nanocode adds itself.
+- **With `mcp.json`:** nanocode also reads `<home>/mcp.json`, upstream nanocode's file in Claude Code's `mcpServers` format. Servers from both files run side by side. When a server name is in both, the `config.json` entry wins (the project file's when it has one, else the user file's), including `disabled: true`, and nanocode prints a warning at start that names both files. Within `config.json`, the project file wins over the user file as for every key.
+- **`/mcp`:** lists every configured server with its transport and file, then its state (ready with its tool names, failed with the reason, disabled), and then the other live servers: those from `<home>/mcp.json` (upstream nanocode's file, in Claude Code's `mcpServers` format), labelled with that file, and the ones nanocode adds itself. Both files are read.
 
 ### Pre-tool hook
 

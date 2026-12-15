@@ -10,9 +10,9 @@ pub use error::{
 };
 pub use harness::{
     ClaudeModel, HarnessFamily, ModelCapabilities, ModelInfo, ModelSelection, ModelTransport,
-    model_catalog,
+    is_anthropic_model, is_openai_model, model_catalog,
 };
-pub use pricing::{ClaudeTokens, InferenceRoute};
+pub use pricing::{ClaudeTokens, GeminiTokens, InferenceRoute, estimate_gemini_cost};
 pub use usage::{
     AgentUsage, CostStatus, EstimatedUsdCost, ReportedTurnUsage, ServiceTier, TurnUsage,
     UsageRecord, UsdAmount,

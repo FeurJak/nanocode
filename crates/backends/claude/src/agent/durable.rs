@@ -1,11 +1,358 @@
 use super::*;
+use crate::durability_rt::EncodedPayload;
+#[cfg(not(nanocode_gates_only))]
+use crate::durability_rt::{Sequence, SequenceLog};
 use crate::{
     MessageResponse,
     execution::{BeginRequest, ClaudeContinuation, EncodedState, JournalWrite, Settlement},
 };
-use nanocode_durability::{EncodedPayload, Sequence, SequenceLog};
 use serde_json::value::RawValue;
+#[cfg(not(nanocode_gates_only))]
 use std::collections::BTreeSet;
+
+const HOST_CRASHED: &str = "Tool execution interrupted by a host crash; outcome unknown. Do not assume it did not run or automatically repeat it.";
+
+impl ClaudeBuilder {
+    pub(crate) fn folded_execution_policy(
+        self,
+        policy: Arc<dyn ClaudeExecutionPolicy>,
+        restored: crate::durability::Restored,
+    ) -> Result<(Self, Vec<u64>, Option<crate::WireStamp>)> {
+        let (mut this, synced, synced_stamp) = self.apply_folded_restored(restored)?;
+        this.policy = Some(policy);
+        Ok((this, synced, synced_stamp))
+    }
+
+    pub(super) fn apply_folded_restored(
+        self,
+        restored: crate::durability::Restored,
+    ) -> Result<(Self, Vec<u64>, Option<crate::WireStamp>)> {
+        let crate::durability::Restored {
+            mut messages,
+            mut words,
+            mut records,
+            round,
+            previous_message_id,
+            container,
+            model,
+            effort,
+            summary,
+            tokens,
+            open_usage,
+            answer_usage,
+            settled,
+            answer,
+            wire_seed,
+            wire_body,
+            system,
+            cache_one_hour,
+            automatic_cache,
+            requested_at,
+            prefix,
+            ..
+        } = restored;
+        let mut this = self;
+        this.folded_route = model.clone().map(|model| (model, effort));
+        this.folded_wire_seed = wire_seed;
+        this.folded_wire_body = wire_body;
+        this.folded_system = system;
+        this.automatic_cache |= automatic_cache;
+        if !this.cache_one_hour_explicit && cache_one_hour {
+            this.cache_one_hour = true;
+        }
+        let restore_effort = if !this.thinking_explicit
+            && this.effort.is_none()
+            && !crate::sim::mutated(crate::sim::Mutation::FoldedEffortDropped)
+        {
+            effort
+        } else {
+            None
+        };
+        let summary = match summary {
+            Some(summary) => {
+                messages.remove(0);
+                words.remove(0);
+                records.remove(0);
+                summary
+            }
+            None => String::new(),
+        };
+        if crate::sim::mutated(crate::sim::Mutation::SnapshotRecordStale) {
+            records.rotate_left(1);
+        }
+        if crate::sim::mutated(crate::sim::Mutation::SnapshotIndexStale) {
+            stale_indexes(&mut messages);
+        }
+        let folded = match summary.is_empty() {
+            true => messages.len(),
+            false => 0,
+        };
+        let settled = settled && !crate::sim::mutated(crate::sim::Mutation::SettledRoundUnreplayed);
+        let replayed = match (round.iter().any(|(_, result)| result.is_none()), settled) {
+            (true, _) => messages.last(),
+            (false, true) => messages
+                .len()
+                .checked_sub(2)
+                .and_then(|at| messages.get(at)),
+            (false, false) => answer.as_ref().and_then(|_| messages.last()),
+        };
+        let (stop_reason, stop_details) = match answer {
+            Some((stop, details)) => (stop, details),
+            None => (StopReason::ToolUse, None),
+        };
+        let unresolved = match replayed {
+            Some(assistant) => Some(Box::new(MessageResponse {
+                id: previous_message_id.clone().unwrap_or_default(),
+                role: Role::Assistant,
+                model: model.clone().unwrap_or_default(),
+                content: assistant.message().content,
+                stop_reason: Some(stop_reason),
+                stop_details,
+                usage: match crate::sim::mutated(crate::sim::Mutation::ResumeForgetsUsage) {
+                    true => Usage::default(),
+                    false => answer_usage.unwrap_or_else(|| Usage {
+                        input_tokens: tokens,
+                        ..Usage::default()
+                    }),
+                },
+                container: container.as_ref().map(|id| serde_json::json!({ "id": id })),
+            })),
+            None => None,
+        };
+        if !round.is_empty() {
+            let hosted = match this.async_tool_yield {
+                Some(_) => messages
+                    .iter()
+                    .rev()
+                    .take(1)
+                    .flat_map(|assistant| assistant.message().content)
+                    .filter_map(|block| match block {
+                        ContentBlock::ToolUse { id, name, .. }
+                            if super::async_tools::hosted(&name) =>
+                        {
+                            Some(id)
+                        }
+                        _ => None,
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
+            messages.push(crate::durability::RestoredMessage::Typed(
+                Message::tool_results(
+                    round
+                        .into_iter()
+                        .map(|(id, result)| match result {
+                            Some(ContentBlock::ToolResult {
+                                content: ToolResultContent::Text(text),
+                                is_error: Some(true),
+                                ..
+                            }) if text == HOST_CRASHED && hosted.contains(&id) => {
+                                super::async_tools::unanswered(id)
+                            }
+                            Some(result) => result,
+                            None if this.async_tool_yield.is_some() => {
+                                super::async_tools::unanswered(id)
+                            }
+                            None => ContentBlock::tool_result_content(
+                                id,
+                                ToolResultContent::Text(HOST_CRASHED.into()),
+                                true,
+                            ),
+                        })
+                        .collect(),
+                ),
+            ));
+        }
+        if messages.is_empty()
+            && summary.is_empty()
+            && previous_message_id.is_none()
+            && container.is_none()
+        {
+            if let Some(effort) = restore_effort {
+                this.effort = Some(effort);
+                this.thinking_mode = ThinkingMode::of(true, false);
+            }
+            return this
+                .apply_restored(None)
+                .map(|this| (this, Vec::new(), None));
+        }
+        let messages = restored_history(messages, words, records)?;
+        let history = history::History::from(messages);
+        let synced_stamp =
+            (summary.is_empty() && history.len() == folded).then_some(history.wire_stamp());
+        let strict_ttl_drop = crate::sim::mutated(crate::sim::Mutation::FoldedDateStrictTtlMatch)
+            && (cache_one_hour
+                || this
+                    .folded_system
+                    .as_deref()
+                    .is_some_and(super::value_has_cache_control));
+        let context = (!crate::sim::mutated(crate::sim::Mutation::FoldedDateRefreshed)
+            && !strict_ttl_drop
+            && (prefix.is_some() || requested_at > 0))
+            .then(|| {
+                let (folded_date, folded_instructions) = this
+                    .folded_system
+                    .as_deref()
+                    .map(super::extract_folded_system_context)
+                    .unwrap_or((None, None));
+                let date = folded_date
+                    .or_else(|| {
+                        this.upstream_context
+                            .then(|| super::extract_upstream_date(&history))
+                            .flatten()
+                    })
+                    .unwrap_or_else(crate::environment::current_date);
+                SystemContext {
+                    date,
+                    instructions: instructions_key(folded_instructions.as_deref()),
+                    text: folded_instructions.map(Arc::from),
+                    requested: requested_at,
+                    build: crate::environment::build(),
+                    prefix,
+                    template: None,
+                }
+            });
+        let snapshot = Snapshot {
+            model,
+            effort: restore_effort,
+            context,
+            conversation: Conversation {
+                messages: history,
+                auto_compaction_suppressed: !summary.is_empty(),
+                summary,
+                previous_message_id,
+                container,
+                unresolved,
+                resumed_usage: open_usage.map(Box::new),
+                ..Conversation::default()
+            },
+            ..Snapshot::default()
+        };
+        let synced = snapshot.conversation.messages[..folded]
+            .iter()
+            .map(HistoryMessage::wire)
+            .collect();
+        this.apply_restored(Some(snapshot))
+            .map(|this| (this, synced, synced_stamp))
+    }
+}
+
+fn stale_indexes(messages: &mut [crate::durability::RestoredMessage]) {
+    let mut indexes = messages
+        .iter()
+        .filter_map(|message| match message {
+            crate::durability::RestoredMessage::Packed { index, .. } => Some(Arc::clone(index)),
+            crate::durability::RestoredMessage::Cold {
+                block, slot, index, ..
+            } => index.clone().or_else(|| block.index(*slot).map(Arc::from)),
+            crate::durability::RestoredMessage::Typed(_)
+            | crate::durability::RestoredMessage::Recorded(_) => None,
+        })
+        .collect::<Vec<_>>();
+    indexes.rotate_left(1);
+    let mut indexes = indexes.into_iter();
+    for message in messages.iter_mut() {
+        match message {
+            crate::durability::RestoredMessage::Packed { index, .. } => {
+                if let Some(stale) = indexes.next() {
+                    *index = stale;
+                }
+            }
+            crate::durability::RestoredMessage::Cold { index, .. } => {
+                if let Some(stale) = indexes.next() {
+                    *index = Some(stale);
+                }
+            }
+            crate::durability::RestoredMessage::Typed(_)
+            | crate::durability::RestoredMessage::Recorded(_) => {}
+        }
+    }
+}
+
+fn restored_history(
+    messages: Vec<crate::durability::RestoredMessage>,
+    words: Vec<Option<u32>>,
+    records: Vec<Option<Arc<str>>>,
+) -> Result<Vec<HistoryMessage>> {
+    let records = words
+        .into_iter()
+        .zip(records)
+        .chain(std::iter::repeat((None, None)));
+    let history = messages
+        .into_iter()
+        .zip(records)
+        .map(|(message, (words, record))| match message {
+            crate::durability::RestoredMessage::Typed(message) => {
+                Ok(HistoryMessage::folded(message, record).with_words(words))
+            }
+            crate::durability::RestoredMessage::Recorded(json) => {
+                HistoryMessage::restored(EncodedPayload::from_json(record.unwrap_or(json)))
+                    .map(|message| message.with_words(words))
+                    .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))
+            }
+            crate::durability::RestoredMessage::Packed { json, index } => words
+                .and_then(|words| HistoryMessage::unpacked(record.unwrap_or(json), words, &index))
+                .ok_or_else(|| {
+                    NanocodeError::InvalidRequest(
+                        "a packed Claude history index does not decode".into(),
+                    )
+                }),
+            crate::durability::RestoredMessage::Cold { block, slot, index } => {
+                let result = if let Some(index) = index.as_deref().or_else(|| block.index(slot)) {
+                    HistoryMessage::unpacked_cold(
+                        history::ColdSlot::new(Arc::clone(&block), slot),
+                        words,
+                        index,
+                    )
+                } else {
+                    words.and_then(|words| {
+                        let json = block.json_at(slot);
+                        let parsed: Message = serde_json::from_str(&json).ok()?;
+                        match crate::agent::packed_index(&json, &parsed, crate::agent::scan(&json))
+                        {
+                            Some(index) => HistoryMessage::unpacked(json, words, &index),
+                            None => Some(
+                                HistoryMessage::folded(parsed, Some(json)).with_words(Some(words)),
+                            ),
+                        }
+                    })
+                };
+                result.ok_or_else(|| {
+                    NanocodeError::InvalidRequest(
+                        "a cold Claude history index does not decode".into(),
+                    )
+                })
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut history = history;
+    history.shrink_to_fit();
+    Ok(history)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Deferred {
+    messages: bool,
+    strip: bool,
+}
+
+impl Deferred {
+    #[cfg(not(nanocode_gates_only))]
+    pub(super) const fn new(messages: bool) -> Self {
+        Self {
+            messages,
+            strip: false,
+        }
+    }
+
+    pub(super) const fn holds_messages(self) -> bool {
+        self.messages
+    }
+
+    pub(super) const fn strip_on_restore(&mut self) {
+        self.strip = true;
+    }
+}
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -80,18 +427,24 @@ impl Default for Snapshot {
     }
 }
 impl Snapshot {
+    pub(super) fn same_persisted(&self, other: &Self) -> bool {
+        let mut configured = self.clone();
+        let mut stored = other.clone();
+        for snapshot in [&mut configured, &mut stored] {
+            snapshot.conversation.deferred = None;
+            if let Some(context) = &mut snapshot.context {
+                context.text = None;
+                context.template = None;
+                context.prefix = None;
+            }
+        }
+        configured == stored
+    }
+
+    #[cfg(not(nanocode_gates_only))]
     pub(super) fn decode_paged(head: Value, pages: ContinuationPages) -> Result<Self> {
         let mut snapshot = serde_json::from_value::<Self>(head).map_err(provider_error)?;
-        snapshot.conversation.messages = decode_stored(pages.messages)?;
-        if let Some(code_calls) = pages.code_calls {
-            snapshot.conversation.code_calls = decode_pages(code_calls)?;
-        }
-        if let Some(compacted) = pages.compacted {
-            snapshot.conversation.compacted = decode_pages(compacted)?;
-        }
-        if let Some(sequence) = pages.compacted_pages {
-            snapshot.conversation.compacted_pages = Some(sequence);
-        }
+        apply_pages(&mut snapshot.conversation, pages)?;
         snapshot.validated()
     }
 
@@ -145,7 +498,7 @@ impl Snapshot {
         AgentSessionContext::from_backend(workspace, history)
     }
 
-    pub(super) const fn has_conversation(&self) -> bool {
+    pub(super) fn has_conversation(&self) -> bool {
         !self.conversation.messages.is_empty() || !self.conversation.summary.is_empty()
     }
 }
@@ -155,11 +508,13 @@ struct Loaded {
     selected: HashSet<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Cursor {
     #[serde(skip)]
     pub(super) recovered_code_index: Option<u32>,
+    #[serde(skip)]
+    pub(super) unresolved: Option<(u32, crate::MessageResponse)>,
     pub(super) snapshot: Snapshot,
     pub(super) template: MessagesRequest,
     #[serde(default)]
@@ -191,7 +546,7 @@ pub(super) struct Cursor {
     pub(super) frozen_prompt: Option<Prompt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) pending_base: Option<u32>,
-    pub(super) pending: Vec<HistoryMessage>,
+    pub(super) pending: history::History,
     pub(super) usage: Usage,
     pub(super) index: u32,
     #[serde(default)]
@@ -225,6 +580,7 @@ impl Cursor {
             policy: state.policy.as_deref()?,
             operation: self.operation.as_deref()?,
             step: step.to_owned(),
+            held: (!state.journals_continuation()).then_some(&state.held_response),
             model_call: step
                 .strip_prefix("model-")
                 .and_then(|index| index.parse::<u32>().ok())
@@ -237,7 +593,13 @@ pub(super) struct Effect<'a> {
     policy: &'a dyn ClaudeExecutionPolicy,
     operation: &'a str,
     step: String,
+    held: Option<&'a Slot<HeldResponse>>,
     model_call: bool,
+}
+pub(super) struct HeldResponse {
+    operation: String,
+    step: String,
+    response: MessageResponse,
 }
 impl Effect<'_> {
     pub(super) fn key(&self) -> (&str, &str) {
@@ -249,6 +611,7 @@ impl Effect<'_> {
             policy: self.policy,
             operation: self.operation,
             step: format!("{scope}-{}", self.step),
+            held: self.held,
             model_call: self.model_call,
         }
     }
@@ -258,6 +621,16 @@ impl Effect<'_> {
         wire: &crate::PreparedWire,
         writes: Vec<JournalWrite>,
     ) -> Result<Step> {
+        if let Some(response) = self.held.and_then(|held| self.held_response(held)) {
+            if !writes.is_empty() {
+                self.policy
+                    .commit_writes(self.operation.to_owned(), writes, None)
+                    .await?;
+            }
+            return serde_json::to_value(&response)
+                .map(Step::Replay)
+                .map_err(provider_error);
+        }
         let request = BeginRequest {
             step_id: self.step.clone(),
             kind: if self.model_call {
@@ -266,11 +639,32 @@ impl Effect<'_> {
                 "model"
             }
             .to_owned(),
-            input: wire.durable_input().map_err(provider_error)?,
-            wire: Some(wire),
-            recovery: nanocode_durability::StepRecovery::Rerun,
+            input: match self.held {
+                Some(_) => serde_json::value::to_raw_value(&Value::Null).map_err(provider_error)?,
+                None => wire.durable_input().map_err(provider_error)?,
+            },
+            wire: self.held.is_none().then_some(wire),
+            recovery: crate::durability_rt::StepRecovery::Rerun,
         };
         self.admit(writes, request).await
+    }
+    fn held_response(&self, held: &Slot<HeldResponse>) -> Option<MessageResponse> {
+        let kept = held.take()?;
+        let response = (kept.operation == self.operation && kept.step == self.step)
+            .then(|| kept.response.clone());
+        held.put(kept);
+        response
+    }
+    pub(super) fn hold(&self, response: &MessageResponse) -> bool {
+        let Some(held) = self.held else {
+            return false;
+        };
+        drop(held.put(HeldResponse {
+            operation: self.operation.to_owned(),
+            step: self.step.clone(),
+            response: response.clone(),
+        }));
+        true
     }
     pub(super) async fn begin_tool(
         &self,
@@ -282,7 +676,7 @@ impl Effect<'_> {
             kind: "tool".to_owned(),
             input,
             wire: None,
-            recovery: nanocode_durability::StepRecovery::AtMostOnce,
+            recovery: crate::durability_rt::StepRecovery::AtMostOnce,
         };
         self.admit(writes, request).await
     }
@@ -312,7 +706,7 @@ impl Effect<'_> {
         &self,
         response: &mut MessageResponse,
         paged: bool,
-    ) -> Result<JournalWrite> {
+    ) -> Result<(JournalWrite, Option<EncodedPayload>)> {
         #[derive(Serialize)]
         struct Receipt<'a> {
             content_record: EncodedPayload,
@@ -320,15 +714,25 @@ impl Effect<'_> {
             response: &'a MessageResponse,
         }
         if !paged {
-            return self.completion(response);
+            return Ok((self.completion(response)?, None));
         }
-        let message = Message {
+        let mut message = Message {
             role: Role::Assistant,
             content: std::mem::take(&mut response.content),
             output_config: None,
         };
-        let record =
-            serde_json::to_string(&message).map(|json| EncodedPayload::from_json(Arc::from(json)));
+        // Encoded at its exact length, so the record holds its response once beside the
+        // parsed message rather than through a doubling buffer as well. A large message's tool
+        // inputs go while the encoding moves into its owner and come back from the record, so a
+        // large input is held at most twice while it is recorded.
+        let record = nanocode_agent_core::events::exact_json(&message).and_then(|json| {
+            let shed = super::history::shed_inputs(&json, &mut message);
+            let record = EncodedPayload::from_json(Arc::from(json));
+            if shed {
+                super::history::restore_inputs(&record, &mut message)?;
+            }
+            Ok(record)
+        });
         let output = record.as_ref().map_err(provider_error).and_then(|record| {
             serde_json::value::to_raw_value(&Receipt {
                 content_record: record.reference(),
@@ -338,11 +742,13 @@ impl Effect<'_> {
         });
         response.content = message.content;
         let record = record.map_err(provider_error)?;
-        Ok(JournalWrite::Complete {
+        let owner = record.clone();
+        let write = JournalWrite::Complete {
             step_id: self.step.clone(),
             output: output?,
             records: vec![record],
-        })
+        };
+        Ok((write, Some(owner)))
     }
 }
 
@@ -352,6 +758,7 @@ pub(super) struct Journal {
     writes: Vec<JournalWrite>,
 }
 impl Journal {
+    #[cfg(not(nanocode_gates_only))]
     fn advance(&mut self, state: EncodedState) {
         self.writes
             .retain(|write| !matches!(write, JournalWrite::Advance(_)));
@@ -385,17 +792,296 @@ impl CodeOnlyUpgrade {
 }
 pub(super) fn is_code_only_catalog(tools: &[ClaudeToolSpec]) -> bool {
     tools.len() == 2
+        && tools.iter().all(is_code_tool)
         && ["exec", "wait"].iter().all(|name| {
-            tools
-                .iter()
-                .any(|tool| matches!(tool, ClaudeToolSpec::Client(tool) if tool.name == *name))
+            tools.iter().any(|tool| match tool {
+                ClaudeToolSpec::Client(tool) => tool.name == *name,
+                ClaudeToolSpec::Server(tool) => tool.name == *name,
+            })
         })
 }
+
+fn is_code_tool(tool: &ClaudeToolSpec) -> bool {
+    match tool {
+        ClaudeToolSpec::Client(tool) => tool.name == "exec" || tool.name == "wait",
+        ClaudeToolSpec::Server(tool) => {
+            tool.kind == nanocode_backend_claude_client::ASYNC_WAIT_TOOL_TYPE
+        }
+    }
+}
+
+#[cfg(not(nanocode_gates_only))]
+struct RestoreBatch {
+    count: usize,
+    largest: u64,
+}
+
+#[cfg(not(nanocode_gates_only))]
+impl RestoreBatch {
+    fn read(&mut self, records: &[EncodedPayload], share: u64) {
+        assert!(!records.is_empty(), "a restore batch reads a record");
+        assert!(
+            records.len() <= self.count,
+            "a restore batch reads at most its count"
+        );
+        let largest = records
+            .iter()
+            .filter_map(|record| record.json().ok())
+            .map(|json| json.len() as u64)
+            .max()
+            .unwrap_or(0);
+        self.largest = self.largest.max(largest).max(1);
+        let fits = usize::try_from(share / self.largest).unwrap_or(usize::MAX);
+        self.count = (self.count * RESTORE_BATCH_GROWTH).min(fits).max(1);
+    }
+}
+
+#[cfg(not(nanocode_gates_only))]
+struct Indexed {
+    messages: Vec<HistoryMessage>,
+    tool_uses: Vec<String>,
+    texts: Vec<String>,
+}
+
+#[cfg(not(nanocode_gates_only))]
+impl Indexed {
+    fn scan(&mut self, session_id: &str, message: &HistoryMessage) {
+        self.texts
+            .extend(background_texts(session_id, std::slice::from_ref(message)));
+        self.tool_uses.extend(history::tool_use_ids(message));
+    }
+}
+
 impl State {
+    pub(super) async fn load_stored(
+        &self,
+        messages: &[HistoryMessage],
+    ) -> Result<Vec<HistoryMessage>> {
+        let unloaded = messages
+            .iter()
+            .filter_map(|message| message.unloaded().map(|key| (message, key)))
+            .collect::<Vec<_>>();
+        if unloaded.is_empty() {
+            return Ok(Vec::new());
+        }
+        let policy = self
+            .policy
+            .as_deref()
+            .ok_or_else(|| provider_error("stored Claude messages load through their policy"))?;
+        let records = policy
+            .load_records(
+                unloaded
+                    .iter()
+                    .map(|(_, key)| EncodedPayload::from_key(key))
+                    .collect(),
+            )
+            .await?;
+        if records.len() != unloaded.len() {
+            return Err(recovery_error(format!(
+                "loading {} stored messages returned {}",
+                unloaded.len(),
+                records.len()
+            )));
+        }
+        for ((message, _), record) in unloaded.iter().zip(&records) {
+            message.load(Some(record.shared_json().map_err(provider_error)?));
+        }
+        Ok(unloaded
+            .into_iter()
+            .map(|(message, _)| message.clone())
+            .collect())
+    }
+
+    #[inline(never)]
+    pub(super) fn load_all<'a>(
+        &'a self,
+        lists: &'a [&'a [HistoryMessage]],
+    ) -> AgentFuture<'a, Result<()>> {
+        Box::pin(self.load_all_inner(lists))
+    }
+
+    async fn load_all_inner(&self, lists: &[&[HistoryMessage]]) -> Result<()> {
+        for messages in lists {
+            if messages.iter().any(HistoryMessage::is_unloaded) {
+                drop(self.load_stored(messages).await?);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn unload_stored(loaded: Vec<HistoryMessage>) {
+        loaded.iter().for_each(|message| message.load(None));
+    }
+
+    pub(super) async fn lend_conversation(&self) -> Result<owner::Lent<Conversation>> {
+        let mut conversation = self.conversation.lend().await?;
+        self.restore_deferred(&mut conversation).await?;
+        Ok(conversation)
+    }
+
+    #[cfg(nanocode_gates_only)]
+    pub(super) async fn restore_deferred(&self, _conversation: &mut Conversation) -> Result<()> {
+        Ok(())
+    }
+
+    #[cfg(not(nanocode_gates_only))]
+    pub(super) async fn restore_deferred(&self, conversation: &mut Conversation) -> Result<()> {
+        let Some(deferred) = conversation.deferred else {
+            return Ok(());
+        };
+        let (restored, stopped) = self.restored_conversation(deferred).await?;
+        assert!(
+            restored.deferred.is_none(),
+            "a restored conversation holds its messages"
+        );
+        self.developer_notices
+            .update(|queued| queued.extend(stopped.iter().cloned()));
+        *conversation = restored;
+        Ok(())
+    }
+
+    #[cfg(not(nanocode_gates_only))]
+    pub(super) async fn restored_conversation(
+        &self,
+        deferred: Deferred,
+    ) -> Result<(Conversation, Vec<(String, String)>)> {
+        let policy = self.policy.as_deref().ok_or_else(|| {
+            NanocodeError::InvalidCheckpoint(
+                "a deferred Claude conversation restores only under its policy".into(),
+            )
+        })?;
+        let continuation = policy.restored_conversation().await?.ok_or_else(|| {
+            NanocodeError::InvalidCheckpoint(
+                "the policy holds no stored Claude conversation to restore".into(),
+            )
+        })?;
+        let mut pages = continuation.pages.ok_or_else(|| {
+            NanocodeError::InvalidCheckpoint("a stored Claude conversation has no pages".into())
+        })?;
+        let admits = pages.admits.take();
+        let referenced =
+            admits.is_some() || pages.messages.iter().any(|message| message.json().is_err());
+        let payloads = match referenced {
+            true => std::mem::take(&mut pages.messages),
+            false => Vec::new(),
+        };
+        let mut restored = Snapshot::decode_paged(continuation.head, pages)?.conversation;
+        let texts = match referenced {
+            true => {
+                let indexed = self.indexed_messages(policy, payloads).await?;
+                restored.messages = indexed.messages.into();
+                if let Some(unadmitted) = admits {
+                    restored.admitted_tool_ids.extend(
+                        indexed
+                            .tool_uses
+                            .into_iter()
+                            .filter(|id| !unadmitted.contains(id)),
+                    );
+                }
+                Some(indexed.texts)
+            }
+            false => None,
+        };
+        if deferred.strip {
+            strip_tool_changes(&mut restored.messages);
+        }
+        let queued = self.developer_notices.get();
+        let stopped = match texts {
+            Some(texts) => stopped_in_texts(&self.session_id, &texts, &queued),
+            None => stopped_background_notices(&self.session_id, &restored.messages, &queued),
+        };
+        Ok((restored, stopped))
+    }
+
+    #[cfg(not(nanocode_gates_only))]
+    async fn indexed_messages(
+        &self,
+        policy: &dyn ClaudeExecutionPolicy,
+        payloads: Vec<EncodedPayload>,
+    ) -> Result<Indexed> {
+        let budget = self.memory_budget.as_ref().ok_or_else(|| {
+            recovery_error("stored Claude messages restore as an index only under a bounded budget")
+        })?;
+        let bytes_max = budget
+            .bytes_max()
+            .expect("a restore indexes under a bounded budget");
+        let wanted = payloads.len();
+        let mut indexed = Indexed {
+            messages: Vec::with_capacity(wanted),
+            tool_uses: Vec::new(),
+            texts: Vec::new(),
+        };
+        let share = bytes_max / BODY_READS_IN_BUDGET / RECORD_READ_BYTES_PER_VALUE_BYTE;
+        let mut batch = RestoreBatch {
+            count: 1,
+            largest: 0,
+        };
+        let mut resident = 0;
+        let mut payloads = payloads.into_iter().peekable();
+        while let Some(payload) = payloads.next() {
+            if payload.json().is_ok() {
+                let message = decode_stored(vec![payload])?
+                    .pop()
+                    .expect("a decoded record is one message");
+                indexed.scan(&self.session_id, &message);
+                indexed.messages.push(message);
+                continue;
+            }
+            let mut keys = vec![payload];
+            while keys.len() < batch.count
+                && payloads.peek().is_some_and(|next| next.json().is_err())
+            {
+                keys.extend(payloads.next());
+            }
+            let wanted = keys.len();
+            let records = policy.load_records(keys).await?;
+            if records.len() != wanted {
+                return Err(recovery_error(format!(
+                    "loading {wanted} stored Claude messages returned {}",
+                    records.len()
+                )));
+            }
+            let bytes = records
+                .iter()
+                .map(|record| record.json().map(|json| json.len() as u64))
+                .sum::<std::result::Result<u64, _>>()
+                .map_err(provider_error)?;
+            batch.read(&records, share);
+            crate::sim::loaded(0, bytes);
+            let hold = budget
+                .reserve(read_cost(bytes, bytes_max))
+                .await
+                .map_err(provider_error)?;
+            for record in records {
+                let length = record.json().map_err(provider_error)?.len() as u64;
+                let message = HistoryMessage::restored(record).map_err(provider_error)?;
+                indexed.scan(&self.session_id, &message);
+                match resident + length <= share {
+                    true => resident += length,
+                    false => message.index_only(),
+                }
+                message.committed();
+                indexed.messages.push(message);
+            }
+            assert!(
+                resident <= share,
+                "restored owners stay within one read share"
+            );
+            drop(hold);
+        }
+        assert_eq!(
+            indexed.messages.len(),
+            wanted,
+            "a restore keeps one entry per stored message"
+        );
+        Ok(indexed)
+    }
+
     pub(super) fn code_only_tools(&self) -> Vec<ClaudeToolSpec> {
-        self.available_tools().into_iter().filter(|tool| {
-            matches!(tool, ClaudeToolSpec::Client(tool) if tool.name == "exec" || tool.name == "wait")
-        }).collect()
+        self.available_tools()
+            .into_iter()
+            .filter(is_code_tool)
+            .collect()
     }
     pub(super) fn classify_code_only_tools(&self, cursor: &mut Cursor) {
         cursor.dynamic_tool_names = self
@@ -407,6 +1093,63 @@ impl State {
                 }).then_some(definition.name)
             })
             .collect();
+    }
+    fn rebind_code_only_tools(&self, cursor: &mut Cursor, messages: &mut history::History) {
+        if !self.code_only
+            || !cursor.dynamic_tool_names.is_empty()
+            || !is_code_only_catalog(&cursor.template.tools)
+            || crate::sim::mutated(crate::sim::Mutation::CodeOnlyToolsStayStatic)
+        {
+            return;
+        }
+        let mutate_in_place =
+            crate::sim::mutated(crate::sim::Mutation::CodeOnlyRebindMutatesTemplate)
+                || crate::openai_responses::is_openai_model(&cursor.template.model);
+        let mut additions = Vec::new();
+        for (definition, _) in self.dynamic_catalog() {
+            let admitted = cursor
+                .template
+                .tools
+                .iter_mut()
+                .find_map(|tool| match tool {
+                    ClaudeToolSpec::Client(tool) if tool.name == definition.name => Some(tool),
+                    _ => None,
+                });
+            if let Some(admitted) = admitted {
+                cursor.dynamic_tool_names.insert(definition.name.clone());
+                if mutate_in_place {
+                    *admitted = definition;
+                } else if *admitted != definition {
+                    additions.push(definition);
+                }
+            }
+        }
+        if !additions.is_empty() {
+            let offered = super::effective_offered_tools(&cursor.template.tools, messages);
+            let mut content = Vec::new();
+            for definition in additions {
+                let value = super::offered_tool_value(&definition);
+                if offered.get(&definition.name) != Some(&value) {
+                    content.push(ContentBlock::ToolAddition {
+                        tool: json!({
+                            "type": "tool_definition",
+                            "definition": value,
+                        }),
+                        extra: std::collections::BTreeMap::new(),
+                    });
+                }
+            }
+            if !content.is_empty() {
+                messages.push(
+                    Message {
+                        role: Role::System,
+                        content,
+                        output_config: None,
+                    }
+                    .into(),
+                );
+            }
+        }
     }
     #[cfg_attr(not(not(target_family = "wasm")), allow(clippy::missing_const_for_fn))]
     fn task_snapshot(&self) -> Result<Option<Value>> {
@@ -440,7 +1183,15 @@ impl State {
         }
         Ok(())
     }
-    pub(super) async fn snapshot(&self, conversation: &Conversation) -> Result<Snapshot> {
+    pub(super) fn snapshot(
+        &self,
+        conversation: &Conversation,
+    ) -> std::future::Ready<Result<Snapshot>> {
+        std::future::ready(self.snapshot_sync(conversation))
+    }
+
+    #[inline(never)]
+    fn snapshot_sync(&self, conversation: &Conversation) -> Result<Snapshot> {
         Ok(Snapshot {
             conversation: conversation.clone(),
             developer_notices: Vec::clone(&self.developer_notices.get()),
@@ -494,9 +1245,21 @@ impl State {
             .as_deref()
             .expect("a Claude continuation loads only under a policy");
         let mut conversation = None;
-        let cursor = match policy.continuation_paged(operation.clone()).await {
-            Ok(Some(continuation)) => self
+        let held = self.held_cursor(&operation);
+        let continuation = match held {
+            Some(held) => Ok(Some(Err(held))),
+            None => policy
+                .continuation_paged(operation.clone())
+                .await
+                .map(|continuation| continuation.map(Ok)),
+        };
+        let cursor = match continuation {
+            Ok(Some(Ok(continuation))) => self
                 .continued(policy, &operation, continuation, &mut conversation)
+                .await
+                .map(Some),
+            Ok(Some(Err(held))) => self
+                .resume_cursor(policy, &operation, held, &mut conversation)
                 .await
                 .map(Some),
             Ok(None) => self
@@ -521,18 +1284,9 @@ impl State {
     ) -> Result<Cursor> {
         let mut cursor: Cursor =
             serde_json::from_value(continuation.head).map_err(recovery_error)?;
+        #[cfg(not(nanocode_gates_only))]
         if let Some(pages) = continuation.pages {
-            let conversation = &mut cursor.snapshot.conversation;
-            conversation.messages = decode_stored(pages.messages)?;
-            if let Some(code_calls) = pages.code_calls {
-                conversation.code_calls = decode_pages(code_calls)?;
-            }
-            if let Some(compacted) = pages.compacted {
-                conversation.compacted = decode_pages(compacted)?;
-            }
-            if let Some(sequence) = pages.compacted_pages {
-                conversation.compacted_pages = Some(sequence);
-            }
+            apply_pages(&mut cursor.snapshot.conversation, pages)?;
         }
         if let Some(base) = cursor.pending_base.take() {
             let prefix = usize::try_from(base)
@@ -545,8 +1299,26 @@ impl State {
                 .iter()
                 .cloned()
                 .chain(std::mem::take(&mut cursor.pending))
-                .collect();
+                .collect::<history::History>();
         }
+        self.resume_cursor(policy, operation, cursor, restored)
+            .await
+    }
+
+    fn held_cursor(&self, operation: &str) -> Option<Cursor> {
+        let held = self.held.take()?;
+        let resumed = (held.operation.as_deref() == Some(operation)).then(|| held.clone());
+        self.held.put(held);
+        resumed
+    }
+
+    async fn resume_cursor(
+        &self,
+        policy: &dyn ClaudeExecutionPolicy,
+        operation: &str,
+        mut cursor: Cursor,
+        restored: &mut Option<Conversation>,
+    ) -> Result<Cursor> {
         cursor.recovered_code_index = Some(cursor.index);
 
         if cursor.model_receipt_start.is_none() {
@@ -563,9 +1335,10 @@ impl State {
         self.restore_snapshot(&mut conversation, std::mem::take(&mut cursor.snapshot))
             .await
             .map_err(recovery_error)?;
-        *restored = Some(conversation);
         self.merge_developer_notices(policy, operation, &mut cursor.developer_notice_ids)
             .await?;
+        self.rebind_code_only_tools(&mut cursor, &mut conversation.messages);
+        *restored = Some(conversation);
         Ok(cursor)
     }
 
@@ -582,7 +1355,7 @@ impl State {
             let state = self.shared();
             let operation = operation.to_owned();
             let loaded = self
-                .session
+                .session()
                 .persist(move || {
                     Box::pin(async move { state.load(operation, developer_notice_ids).await })
                 })
@@ -604,20 +1377,33 @@ impl State {
         if conversation.escalated
             && let Some(escalation) = &self.escalation
         {
-            escalation.model.clone_into(&mut template.model);
+            self.retarget_template_model(&mut template, &escalation.model);
         }
         if let Some(model) = conversation.fallback_latch.model() {
-            model.clone_into(&mut template.model);
+            self.retarget_template_model(&mut template, model);
         }
         let kept = self.kept_prefix.get();
+        let dynamic = match self.dynamic_tools.is_empty() {
+            true => HashSet::new(),
+            false => self
+                .dynamic_catalog()
+                .into_iter()
+                .map(|(definition, _)| definition.name)
+                .collect(),
+        };
         let static_names = self
             .tools
             .iter()
             .map(|tool| tool.name.as_str())
             .chain(kept.iter().flat_map(|kept| {
                 kept.tools.iter().filter_map(|tool| match tool {
-                    ClaudeToolSpec::Client(tool) => Some(tool.name.as_str()),
-                    ClaudeToolSpec::Server(_) => None,
+                    ClaudeToolSpec::Client(tool)
+                        if !dynamic.contains(&tool.name)
+                            || crate::sim::mutated(crate::sim::Mutation::KeptToolsStayStatic) =>
+                    {
+                        Some(tool.name.as_str())
+                    }
+                    ClaudeToolSpec::Client(_) | ClaudeToolSpec::Server(_) => None,
                 })
             }))
             .collect::<HashSet<_>>();
@@ -637,6 +1423,7 @@ impl State {
         #[cfg_attr(target_family = "wasm", allow(unused_mut))]
         let mut cursor = Cursor {
             recovered_code_index: None,
+            unresolved: None,
             lifecycle_turn_id: candidate_id("lifecycle"),
             stop_hook_active: false,
             finish_checked: false,
@@ -662,7 +1449,7 @@ impl State {
                 })
                 .cloned(),
             pending_base: None,
-            pending: Vec::new(),
+            pending: history::History::default(),
             usage: Usage::default(),
             index: 0,
             steers: 0,
@@ -678,6 +1465,54 @@ impl State {
         #[cfg(not(target_family = "wasm"))]
         if self.policy.is_some() && self.task_board.is_some() {
             cursor.parallel = false;
+        }
+        let resumed_usage = conversation
+            .resumed_usage
+            .take()
+            .filter(|resumed| operation == Some(resumed.0.as_str()));
+        if let (Some(policy), Some(operation)) = (&self.policy, operation)
+            && let Some(calls) = policy.resumed(operation)
+            && !crate::sim::mutated(crate::sim::Mutation::FoldResumeReadmits)
+        {
+            cursor.prepared = true;
+            if !crate::sim::mutated(crate::sim::Mutation::ResumeDropsRevision) {
+                cursor.instruction_revision = prompt.and_then(Prompt::instruction_revision);
+            }
+            cursor.index = calls;
+            let mut usage = resumed_usage.as_deref().map(|(_, total, _)| total.clone());
+            if let Some(round) = conversation.unresolved.take()
+                && let Some(index) = calls.checked_sub(1)
+                && !crate::sim::mutated(crate::sim::Mutation::UnresolvedReadReportedUnknown)
+            {
+                let answered = conversation
+                    .messages
+                    .last()
+                    .is_some_and(|last| last.role() == Role::Assistant);
+                let results = if answered {
+                    None
+                } else {
+                    conversation.messages.pop()
+                };
+                let assistant = conversation.messages.pop();
+                assert!(
+                    (answered || results.is_some()) && assistant.is_some(),
+                    "an unresolved round or a final answer ends the restored conversation"
+                );
+                cursor.index = index;
+                cursor.unresolved = Some((index, *round));
+                usage = resumed_usage.as_deref().map(|(_, _, prior)| prior.clone());
+            }
+            if let Some(usage) = usage
+                && !crate::sim::mutated(crate::sim::Mutation::ResumeDropsUsage)
+            {
+                cursor.usage = usage;
+            }
+            cursor.pending = conversation.packed_messages();
+            journal.operation.clone_from(&cursor.operation);
+        } else if let Some((_, total, _)) = resumed_usage.as_deref()
+            && !crate::sim::mutated(crate::sim::Mutation::ResumeDropsUsage)
+        {
+            cursor.usage = total.clone();
         }
         Ok(cursor)
     }
@@ -705,17 +1540,117 @@ impl State {
     }
 
     pub(super) fn pages_messages(&self) -> bool {
-        self.policy
-            .as_ref()
-            .is_some_and(|policy| policy.pages_messages())
-    }
-
-    pub(super) fn retain_pending(&self, cursor: &mut Cursor, pending: &[HistoryMessage]) {
-        if self.persists(cursor) {
-            cursor.pending = pending.to_vec();
+        #[cfg(nanocode_gates_only)]
+        {
+            false
+        }
+        #[cfg(not(nanocode_gates_only))]
+        {
+            self.policy
+                .as_ref()
+                .is_some_and(|policy| policy.pages_messages())
         }
     }
-    pub(super) async fn defer_cursor(
+
+    fn journals_continuation(&self) -> bool {
+        #[cfg(nanocode_gates_only)]
+        {
+            self.policy.is_none()
+        }
+        #[cfg(not(nanocode_gates_only))]
+        {
+            self.policy
+                .as_ref()
+                .is_none_or(|policy| policy.journals_continuation())
+        }
+    }
+
+    pub(super) fn retain_pending(&self, cursor: &mut Cursor, pending: &history::History) {
+        if self.persists(cursor) {
+            if cursor.pending.is_empty()
+                && let Some(spare) = self.cursor_lists.take()
+            {
+                cursor.pending = spare;
+            }
+            cursor.pending.refill(pending);
+        }
+    }
+    #[cfg(nanocode_gates_only)]
+    pub(super) fn defer_cursor(
+        &self,
+        cursor: &mut Cursor,
+        conversation: &mut Conversation,
+        journal: &mut Journal,
+    ) -> std::future::Ready<Result<()>> {
+        std::future::ready(self.defer_cursor_sync(cursor, conversation, journal))
+    }
+
+    #[cfg(not(nanocode_gates_only))]
+    #[inline(never)]
+    pub(super) fn defer_cursor<'a>(
+        &'a self,
+        cursor: &'a mut Cursor,
+        conversation: &'a mut Conversation,
+        journal: &'a mut Journal,
+    ) -> AgentFuture<'a, Result<()>> {
+        Box::pin(self.defer_cursor_inner(cursor, conversation, journal))
+    }
+
+    #[cfg(nanocode_gates_only)]
+    #[inline(never)]
+    fn defer_cursor_sync(
+        &self,
+        cursor: &mut Cursor,
+        conversation: &mut Conversation,
+        journal: &mut Journal,
+    ) -> Result<()> {
+        if self.code_only && !is_code_only_catalog(&cursor.template.tools) {
+            cursor.template.tools = self.code_only_tools();
+            self.classify_code_only_tools(cursor);
+            cursor.tool_search = false;
+        }
+        if self.persists(cursor) && !self.journals_continuation() {
+            let committed = std::mem::take(&mut conversation.messages);
+            let snapshot = self.snapshot_sync(conversation);
+            conversation.messages = committed;
+            let mut snapshot = snapshot?;
+            snapshot.context = None;
+            if !crate::sim::mutated(crate::sim::Mutation::RetryReadmits) {
+                let (mut messages, mut pending) = self.held.take().map_or_else(
+                    || self.held_lists.take().unwrap_or_default(),
+                    |held| (held.snapshot.conversation.messages, held.pending),
+                );
+                messages.refill(&conversation.messages);
+                snapshot.conversation.messages = messages;
+                let kept_snapshot = std::mem::take(&mut cursor.snapshot);
+                let kept_pending = std::mem::take(&mut cursor.pending);
+                let mut held = cursor.clone();
+                cursor.snapshot = kept_snapshot;
+                cursor.pending = kept_pending;
+                pending.refill(&cursor.pending);
+                held.pending = pending;
+                held.snapshot = snapshot;
+                assert_eq!(
+                    held.pending.len(),
+                    cursor.pending.len(),
+                    "a held cursor holds the pending history"
+                );
+                let round = held.index;
+                drop(self.held.put(held));
+                if let (Some(policy), Some(operation)) =
+                    (self.policy.as_deref(), cursor.operation.as_deref())
+                {
+                    policy.passed(operation, round);
+                }
+            }
+            journal.operation.clone_from(&cursor.operation);
+            self.persistence_ready.notify_waiters();
+        }
+        Ok(())
+    }
+
+    #[cfg(not(nanocode_gates_only))]
+    async fn defer_cursor_inner(
         &self,
         cursor: &mut Cursor,
         conversation: &mut Conversation,
@@ -727,22 +1662,66 @@ impl State {
             cursor.tool_search = false;
         }
 
-        if self.persists(cursor) {
-            cursor.snapshot = self.snapshot(&Conversation::default()).await?;
-            cursor.snapshot.context = None;
-            cursor.snapshot.conversation = std::mem::take(conversation);
-            let mut paging = self.paging.take().unwrap_or_default();
-            paging.stored(self.policy.as_deref());
-            let pooled = self.pool_template(cursor, &mut paging).await;
-            let encoded =
-                pooled.and_then(|()| encode_cursor(cursor, self.pages_messages(), &mut paging));
-            self.paging.put(paging);
-            *conversation = std::mem::take(&mut cursor.snapshot).conversation;
+        if self.persists(cursor) && !self.journals_continuation() {
+            let committed = std::mem::take(&mut conversation.messages);
+            let snapshot = self.snapshot_sync(conversation);
+            conversation.messages = committed;
+            let mut snapshot = snapshot?;
+            snapshot.context = None;
+            if !crate::sim::mutated(crate::sim::Mutation::RetryReadmits) {
+                let (mut messages, mut pending) = self.held.take().map_or_else(
+                    || self.held_lists.take().unwrap_or_default(),
+                    |held| (held.snapshot.conversation.messages, held.pending),
+                );
+                messages.refill(&conversation.messages);
+                snapshot.conversation.messages = messages;
+                let kept_snapshot = std::mem::take(&mut cursor.snapshot);
+                let kept_pending = std::mem::take(&mut cursor.pending);
+                let mut held = cursor.clone();
+                cursor.snapshot = kept_snapshot;
+                cursor.pending = kept_pending;
+                pending.refill(&cursor.pending);
+                held.pending = pending;
+                held.snapshot = snapshot;
+                assert_eq!(
+                    held.pending.len(),
+                    cursor.pending.len(),
+                    "a held cursor holds the pending history"
+                );
+                let round = held.index;
+                drop(self.held.put(held));
+                if let (Some(policy), Some(operation)) =
+                    (self.policy.as_deref(), cursor.operation.as_deref())
+                {
+                    policy.passed(operation, round);
+                }
+            }
             journal.operation.clone_from(&cursor.operation);
-            journal.advance(encoded?);
+            self.persistence_ready.notify_waiters();
+        } else if self.persists(cursor) {
+            #[cfg(not(nanocode_gates_only))]
+            {
+                cursor.snapshot = self.snapshot(&Conversation::default()).await?;
+                cursor.snapshot.context = None;
+                cursor.snapshot.conversation = std::mem::take(conversation);
+                let mut paging = self.paging.take().unwrap_or_default();
+                paging.stored(self.policy.as_deref());
+                let pooled = self.pool_template(cursor, &mut paging).await;
+                let encoded =
+                    pooled.and_then(|()| encode_cursor(cursor, self.pages_messages(), &mut paging));
+                self.paging.put(paging);
+                *conversation = std::mem::take(&mut cursor.snapshot).conversation;
+                journal.operation.clone_from(&cursor.operation);
+                journal.advance(encoded?);
+            }
+            #[cfg(nanocode_gates_only)]
+            {
+                let _ = (conversation, journal);
+            }
         }
         Ok(())
     }
+    #[cfg(not(nanocode_gates_only))]
     async fn pool_template(&self, cursor: &Cursor, paging: &mut Paging) -> Result<()> {
         let Some(policy) = self
             .policy
@@ -761,7 +1740,18 @@ impl State {
         }
         Ok(())
     }
-    pub(super) async fn flush_for_lifecycle(
+    #[inline(never)]
+    pub(super) fn flush_for_lifecycle<'a>(
+        &'a self,
+        event: &'a crate::ClaudeLifecycleEvent,
+        cursor: &'a mut Cursor,
+        conversation: &'a mut Conversation,
+        journal: &'a mut Journal,
+    ) -> AgentFuture<'a, Result<()>> {
+        Box::pin(self.flush_for_lifecycle_inner(event, cursor, conversation, journal))
+    }
+
+    async fn flush_for_lifecycle_inner(
         &self,
         event: &crate::ClaudeLifecycleEvent,
         cursor: &mut Cursor,
@@ -795,7 +1785,15 @@ impl State {
         }
         Ok(())
     }
-    pub(super) async fn flush_journal(&self, journal: &mut Journal) -> Result<()> {
+    #[inline(never)]
+    pub(super) fn flush_journal<'a>(
+        &'a self,
+        journal: &'a mut Journal,
+    ) -> AgentFuture<'a, Result<()>> {
+        Box::pin(self.flush_journal_inner(journal))
+    }
+
+    async fn flush_journal_inner(&self, journal: &mut Journal) -> Result<()> {
         let (Some(policy), Some(operation)) = (&self.policy, journal.operation.clone()) else {
             return Ok(());
         };
@@ -814,8 +1812,9 @@ impl State {
         Ok(())
     }
     fn committed(&self) {
+        #[cfg(not(nanocode_gates_only))]
         if let Some(mut paging) = self.paging.take() {
-            paging.committed();
+            paging.committed(self.memory_budget.is_some());
             self.paging.put(paging);
         }
     }
@@ -841,7 +1840,7 @@ impl State {
         let (policy, operation, key) = (Arc::clone(policy), operation.clone(), request.key);
         if matches!(result, Err(NanocodeError::TurnCancelled)) && self.life.closing() {
             return self
-                .session
+                .session()
                 .persist(move || {
                     Box::pin(async move {
                         let released = policy.release(operation).await;
@@ -853,12 +1852,15 @@ impl State {
                 .await?;
         }
         loop {
-            let seen = self.session.revision();
+            let seen = self
+                .session
+                .get()
+                .map_or(0, crate::session::Session::revision);
             let (checkpoint, settlement) = self.settlement(conversation, &policy, result).await?;
             let (state, policy, operation) =
                 (Arc::clone(&state), Arc::clone(&policy), operation.clone());
             let settled = self
-                .session
+                .session()
                 .persist_at(seen, move || {
                     Box::pin(async move {
                         let settled = policy
@@ -887,33 +1889,60 @@ impl State {
         policy: &Arc<dyn ClaudeExecutionPolicy>,
         result: &Result<TurnResult>,
     ) -> Result<(EncodedState, Settlement)> {
-        let mut snapshot = self.snapshot(&Conversation::default()).await?;
-        snapshot.conversation = std::mem::take(conversation);
-        let mut paging = self.paging.take().unwrap_or_default();
-        paging.stored(Some(&**policy));
-        let checkpoint = encode_snapshot(&mut snapshot, policy.pages_messages(), &mut paging);
-        self.paging.put(paging);
-        *conversation = snapshot.conversation;
-        let checkpoint = checkpoint?;
-        let settlement = match result {
-            Ok(result) => Settlement::Complete(turn_output(
+        if !policy.journals_continuation() {
+            let settlement = settlement_of(result, None)?;
+            if !matches!(settlement, Settlement::FailAttempt(_)) {
+                if let Some(held) = self.held.take() {
+                    self.held_lists
+                        .put((held.snapshot.conversation.messages, held.pending));
+                }
+                drop(self.held_response.take());
+            }
+            let json = serde_json::value::to_raw_value(&Value::Null).map_err(provider_error)?;
+            return Ok((
+                EncodedState {
+                    json,
+                    records: Vec::new(),
+                },
+                settlement,
+            ));
+        }
+        #[cfg(not(nanocode_gates_only))]
+        {
+            let mut snapshot = self.snapshot(&Conversation::default()).await?;
+            snapshot.conversation = std::mem::take(conversation);
+            let mut paging = self.paging.take().unwrap_or_default();
+            paging.stored(Some(&**policy));
+            let checkpoint = encode_snapshot(&mut snapshot, policy.pages_messages(), &mut paging);
+            self.paging.put(paging);
+            *conversation = snapshot.conversation;
+            let checkpoint = checkpoint?;
+            let settlement = settlement_of(
                 result,
                 conversation
                     .messages
                     .last()
                     .filter(|_| policy.pages_messages()),
-            )?),
-            Err(NanocodeError::TurnCancelled) => Settlement::Cancel,
-            Err(NanocodeError::Response(error)) if error.retryable() => {
-                Settlement::FailAttempt(error.to_string())
-            }
-            Err(error) => Settlement::Fail(error.to_string()),
-        };
-        Ok((checkpoint, settlement))
+            )?;
+            Ok((checkpoint, settlement))
+        }
+        #[cfg(nanocode_gates_only)]
+        {
+            let _ = conversation;
+            let json = serde_json::value::to_raw_value(&Value::Null).map_err(provider_error)?;
+            let settlement = settlement_of(result, None)?;
+            Ok((
+                EncodedState {
+                    json,
+                    records: Vec::new(),
+                },
+                settlement,
+            ))
+        }
     }
 
     async fn clear_operation(&self, key: BackendTurnKey) -> Result<()> {
-        self.steering
+        self.steering()
             .call(move |turns| {
                 if let Some(turn) = turns.get_mut(&key) {
                     turn.operation = None;
@@ -921,18 +1950,30 @@ impl State {
             })
             .await
     }
-    pub(super) async fn durable_tool(
+    #[inline(never)]
+    pub(super) fn durable_tool<'a>(
+        &'a self,
+        control: (&'a Cursor, &'a Cancellation),
+        call: (&'a str, &'a str, super::history::ToolInput, bool),
+        handler: Option<&'a Handler>,
+        events: &'a AgentEventPublisher,
+        journal: (Vec<JournalWrite>, crate::durability_rt::ResultTiming),
+    ) -> AgentFuture<'a, Result<(ContentBlock, Option<JournalWrite>)>> {
+        Box::pin(self.durable_tool_inner(control, call, handler, events, journal))
+    }
+
+    async fn durable_tool_inner(
         &self,
         control: (&Cursor, &Cancellation),
-        call: (&str, &str, &Value),
+        call: (&str, &str, super::history::ToolInput, bool),
         handler: Option<&Handler>,
         events: &AgentEventPublisher,
-        journal: (Vec<JournalWrite>, nanocode_durability::ResultTiming),
+        journal: (Vec<JournalWrite>, crate::durability_rt::ResultTiming),
     ) -> Result<(ContentBlock, Option<JournalWrite>)> {
         #[derive(Serialize)]
         struct Call<'a> {
             id: &'a str,
-            input: &'a Value,
+            input: &'a crate::RawInput,
             name: &'a str,
         }
         #[derive(Serialize)]
@@ -942,23 +1983,39 @@ impl State {
             discovered: &'a HashSet<String>,
         }
         let (cursor, cancel) = control;
-        let (id, name, input) = call;
+        let (
+            id,
+            name,
+            super::history::ToolInput {
+                value: input,
+                recorded: shared,
+            },
+            cell,
+        ) = call;
         let (writes, timing) = journal;
         let index = cursor.index;
         let step = format!("tool-{index}-{id}");
         let effect = cursor.effect(self, &step);
         let admitted = if let Some(effect) = &effect {
-            effect
-                .begin_tool(
-                    serde_json::value::to_raw_value(&Call { id, input, name })
-                        .map_err(provider_error)?,
-                    writes,
-                )
-                .await?
+            let payload = if self.pages_messages() {
+                serde_json::value::to_raw_value(&Call {
+                    id,
+                    input: &input,
+                    name,
+                })
+                .map_err(provider_error)?
+            } else {
+                serde_json::value::to_raw_value(&Value::Null).map_err(provider_error)?
+            };
+            effect.begin_tool(payload, writes).await?
         } else {
             Step::Execute
         };
-        let interrupted = matches!(&admitted, Step::Interrupted);
+        let interrupted = match &admitted {
+            Step::Interrupted => true,
+            Step::Replay(_) => false,
+            Step::Execute => self.unanswered_intent(id, name).await?,
+        };
         if let Step::Replay(value) = admitted {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
@@ -980,10 +2037,11 @@ impl State {
                     ));
                 }
             };
-            super::images::prepare_tool_images(
+            super::images::prepare_tool_images_tracking(
                 content,
                 crate::prompt::ImageResolution::of(&cursor.template.model),
                 &self.images,
+                Some(&self.blob_sizes),
             )
             .await?;
             self.restore_tasks(receipt.tasks).map_err(recovery_error)?;
@@ -995,49 +2053,80 @@ impl State {
             ContentBlock::tool_result_content(id, ToolResultContent::Text("Tool execution interrupted; outcome unknown. Do not assume it did not run or automatically repeat it.".into()), true)
         };
         let recovered = match handler {
-            Some(handler) if interrupted => {
-                self.recover_tool(id, name, input, handler, events, (cursor, cancel))
+            Some(_) if interrupted => {
+                self.recover_tool(id, name, events, (cursor, cancel))
                     .await?
             }
             _ => Recovered::Unknown,
         };
+        let was_interrupted = interrupted;
         let undispatched = matches!(recovered, Recovered::NotDispatched);
-        let recovered = match recovered {
-            Recovered::Reply(block) => Some(block),
-            Recovered::NotDispatched | Recovered::Unknown => None,
+        let recovered = match (recovered, handler) {
+            (Recovered::Reply(reply), Some(handler)) => Some((reply, handler)),
+            _ => None,
         };
         let interrupted = interrupted && recovered.is_none() && !undispatched;
+        let input_value = input.to_value();
+        drop(input);
         let checked = handler
             .filter(|_| crate::upstream::tool_definition(name).is_some())
             .and_then(|_| {
                 cursor.template.tools.iter().find_map(|tool| match tool {
-                    ClaudeToolSpec::Client(tool) if tool.name == name => Some(
-                        crate::tools::input::validate(name, tool.input_schema.as_value(), input),
-                    ),
+                    ClaudeToolSpec::Client(tool) if tool.name == name => {
+                        Some(crate::tools::input::validate(
+                            name,
+                            tool.input_schema.as_value(),
+                            &input_value,
+                        ))
+                    }
                     _ => None,
                 })
             });
-        let called = match &checked {
-            Some(Ok(Some(coerced))) => coerced,
-            _ => input,
+        let unparsed = input_value
+            .as_object()
+            .filter(|input| input.len() == 1)
+            .and_then(|input| input.get("__unparsedToolInput"))
+            .map(|unparsed| {
+                (
+                    unparsed
+                        .get("raw")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    unparsed.get("len").and_then(Value::as_u64),
+                )
+            });
+        // A coerced input no longer matches the recorded bytes, so only an uncoerced one shares them.
+        let (called, invalid) = match checked {
+            _ if recovered.is_some() => ((input_value, shared), None),
+            Some(Ok(Some(coerced))) => ((coerced, None), None),
+            Some(Err(error)) => ((input_value, shared), Some(error)),
+            Some(Ok(None)) | None => ((input_value, shared), None),
         };
-        let result = if let Some(recovered) = recovered {
-            recovered
-        } else if interrupted && let Some(settled) = self.settled_fact(id).await? {
+        let mut emit_unknown = interrupted;
+        let result = if let Some((reply, handler)) = recovered {
+            self.call_tool(
+                id,
+                name,
+                called,
+                handler,
+                events,
+                (cursor, cancel, Some(reply), cell),
+            )
+            .await?
+        } else if let Some(settled) = self.settled_fact(id).await? {
+            emit_unknown = emit_unknown || was_interrupted;
             settled
         } else if interrupted {
-            ContentBlock::tool_result_content(id, ToolResultContent::Text("Tool execution interrupted by a host crash; outcome unknown. Do not assume it did not run or automatically repeat it.".into()), true)
+            let content = ToolResultContent::Text(HOST_CRASHED.into());
+            if self.facts().is_some_and(|facts| facts.facts_only()) {
+                self.fact_result(id, &content, true, None, None, None, None)
+                    .await?;
+            }
+            ContentBlock::tool_result_content(id, content, true)
         } else if cancel.is_cancelled() {
             unknown()
         } else if handler.is_some()
-            && let Some(unparsed) = input
-                .as_object()
-                .filter(|input| input.len() == 1)
-                .and_then(|input| input.get("__unparsedToolInput"))
-            && let (Some(raw), Some(len)) = (
-                unparsed.get("raw").and_then(Value::as_str),
-                unparsed.get("len").and_then(Value::as_u64),
-            )
+            && let Some((Some(raw), Some(len))) = &unparsed
         {
             let mut units = 0;
             let shown: String = raw
@@ -1055,7 +2144,7 @@ impl State {
                 )),
                 true,
             )
-        } else if let Some(Err(error)) = &checked {
+        } else if let Some(error) = &invalid {
             ContentBlock::tool_result_content(
                 id,
                 ToolResultContent::Text(format!(
@@ -1074,11 +2163,18 @@ impl State {
         } else if let Some(handler) = handler
             && matches!(name, "exec" | "wait")
         {
-            self.call_tool(id, name, called, handler, events, (cursor, cancel, None))
-                .await?
+            self.call_tool(
+                id,
+                name,
+                called,
+                handler,
+                events,
+                (cursor, cancel, None, cell),
+            )
+            .await?
         } else if let Some(handler) = handler {
             nanocode_sync::select! {
-                result = self.call_tool(id, name, called, handler, events, (cursor, cancel, None)) => result?,
+                result = self.call_tool(id, name, called, handler, events, (cursor, cancel, None, cell)) => result?,
                 () = cancel.cancelled() => match self.abandoned(id).await? {
                     Some(settled) => settled,
                     None => unknown(),
@@ -1125,6 +2221,23 @@ impl State {
                 true,
             )
         };
+        let revived = match &result {
+            ContentBlock::ToolResult {
+                content: ToolResultContent::Text(text),
+                is_error: Some(true),
+                ..
+            } if text == HOST_CRASHED => {
+                super::async_tools::crashed(self, id, name, events, cursor)
+            }
+            _ => None,
+        };
+        let result = match revived {
+            Some(block) => {
+                emit_unknown = false;
+                block
+            }
+            None => result,
+        };
         let mut deferred = None;
         if let Some(effect) = &effect {
             let completion = effect.completion(&Completed {
@@ -1133,13 +2246,13 @@ impl State {
                 discovered: &self.discovered.get(),
             })?;
             match timing {
-                nanocode_durability::ResultTiming::NextCommit => deferred = Some(completion),
-                nanocode_durability::ResultTiming::Now => {
+                crate::durability_rt::ResultTiming::NextCommit => deferred = Some(completion),
+                crate::durability_rt::ResultTiming::Now => {
                     self.policy_writes(effect, vec![completion]).await?;
                 }
             }
         }
-        if interrupted {
+        if emit_unknown {
             self.emit(
                 events,
                 AgentEventKind::ToolResult,
@@ -1147,7 +2260,7 @@ impl State {
                     "call_id": id,
                     "tool": name,
                     "status": "unknown",
-                    "result": "Tool execution interrupted by a host crash; outcome unknown. Do not assume it did not run or automatically repeat it.",
+                    "result": HOST_CRASHED,
                     "outcome_unknown": true,
                     "duration_ns": 0,
                     "started_after_ns": null,
@@ -1169,6 +2282,7 @@ impl State {
     }
 }
 
+#[cfg(not(nanocode_gates_only))]
 pub(super) fn decode_pages<T: serde::de::DeserializeOwned>(
     payloads: Vec<EncodedPayload>,
 ) -> Result<Vec<T>> {
@@ -1181,840 +2295,1501 @@ pub(super) fn decode_pages<T: serde::de::DeserializeOwned>(
     Ok(decoded)
 }
 
-fn decode_stored(payloads: Vec<EncodedPayload>) -> Result<Vec<HistoryMessage>> {
-    let messages: Vec<HistoryMessage> = decode_pages(payloads)?;
-    messages.iter().for_each(HistoryMessage::committed);
-    Ok(messages)
-}
-
-pub(super) fn prepend_compacted(
+#[cfg(nanocode_gates_only)]
+pub(super) async fn retain_code_calls(
+    _policy: Option<&dyn ClaudeExecutionPolicy>,
     conversation: &mut Conversation,
-    persisted: Vec<EncodedPayload>,
+    tool_use_id: &str,
+    calls: Vec<Value>,
 ) -> Result<()> {
-    let mut compacted: Vec<HistoryMessage> = decode_pages(persisted)?;
-    compacted.append(&mut conversation.compacted);
-    conversation.compacted = compacted;
-    conversation.compacted_pages = None;
-    Ok(())
-}
-
-pub(super) async fn load_paged(
-    policy: &dyn ClaudeExecutionPolicy,
-    messages: &[&HistoryMessage],
-) -> Result<Vec<HistoryMessage>> {
-    let records = messages
+    conversation.push_code_round(tool_use_id, calls);
+    let mut bytes = conversation
+        .code_calls
         .iter()
-        .map(|message| {
-            let original = message
-                .paged_original()
-                .expect("only paged messages are loaded");
-            EncodedPayload::from_key(&original)
-        })
-        .collect::<Vec<_>>();
-    let loaded = policy.load_records(records).await?;
-    if loaded.len() != messages.len() {
-        return Err(recovery_error(format!(
-            "loading {} paged messages returned {}",
-            messages.len(),
-            loaded.len()
-        )));
-    }
-    loaded
-        .iter()
-        .map(|record| {
-            let json = record.json().map_err(provider_error)?;
-            HistoryMessage::loaded(json).map_err(provider_error)
-        })
-        .collect()
-}
-
-pub(super) async fn unpage(
-    conversation: &mut Conversation,
-    policy: &dyn ClaudeExecutionPolicy,
-) -> Result<()> {
-    for messages in [&mut conversation.messages, &mut conversation.compacted] {
-        let paged = messages
-            .iter()
-            .enumerate()
-            .filter(|(_, message)| message.paged_original().is_some())
-            .map(|(at, _)| at)
-            .collect::<Vec<_>>();
-        if paged.is_empty() {
-            continue;
-        }
-        let loaded = load_paged(
-            policy,
-            &paged.iter().map(|&at| &messages[at]).collect::<Vec<_>>(),
-        )
-        .await?;
-        for (at, message) in paged.into_iter().zip(loaded) {
-            messages[at] = message;
-        }
+        .map(|round| round.bytes() as u64)
+        .sum::<u64>();
+    while conversation.code_calls_over(bytes) {
+        let dropped = conversation.code_calls.remove(0).bytes() as u64;
+        bytes = bytes
+            .checked_sub(dropped)
+            .expect("a dropped code round was counted in the window's bytes");
+        conversation.code_calls_omitted_rounds =
+            conversation.code_calls_omitted_rounds.saturating_add(1);
     }
     Ok(())
 }
 
-const PAGED_VERSION: u32 = 4;
+#[cfg(not(nanocode_gates_only))]
+pub(crate) use legacy_paging::CodeCallPages;
+#[cfg(not(nanocode_gates_only))]
+use legacy_paging::{
+    BODY_READS_IN_BUDGET, RECORD_READ_BYTES_PER_VALUE_BYTE, RESTORE_BATCH_GROWTH, TemplatePrompt,
+    apply_pages, decode_stored, encode_cursor, encode_snapshot, read_cost, template_record,
+};
+#[cfg(not(nanocode_gates_only))]
+pub(super) use legacy_paging::{
+    Paging, StoredRecords, load_paged, materialize_code_calls, prepend_compacted,
+    retain_code_calls, unpage,
+};
 
-#[derive(Serialize)]
-struct PagedConversation {
-    messages: Sequence,
-    code_calls: Sequence,
-    #[serde(skip_serializing_if = "unskipped")]
-    code_calls_skip: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    compacted: Option<Sequence>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    paged: Option<Sequence>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    admitted_base: Option<EncodedPayload>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    admitted_tool_ids: Vec<Arc<str>>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    unadmitted_tool_ids: Vec<Arc<str>>,
-}
+#[cfg(not(nanocode_gates_only))]
+mod legacy_paging {
+    use super::*;
 
-#[derive(Serialize)]
-struct PagedSnapshot<'a> {
-    provider: &'a str,
-    version: u32,
-    #[serde(flatten)]
-    conversation: PagedConversation,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    instructions: Option<EncodedPayload>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    template: Option<EncodedPayload>,
-    snapshot: &'a RawValue,
-}
-
-#[derive(Serialize)]
-struct PagedCursor<'a> {
-    version: u32,
-    #[serde(flatten)]
-    conversation: PagedConversation,
-    pending: Sequence,
-    template: EncodedPayload,
-    cursor: &'a RawValue,
-}
-
-#[derive(Serialize)]
-struct AdmittedBase<'a> {
-    ids: &'a BTreeSet<Arc<str>>,
-}
-
-const fn unskipped(skip: &usize) -> bool {
-    *skip == 0
-}
-
-struct Detached {
-    messages: Vec<HistoryMessage>,
-    code_calls: Vec<history::CodeRound>,
-    code_calls_omitted: u64,
-    compacted: Vec<HistoryMessage>,
-    compacted_pages: Option<Sequence>,
-    admitted_tool_ids: history::AdmittedIds,
-}
-
-impl Detached {
-    fn take(conversation: &mut Conversation) -> Self {
-        Self {
-            messages: std::mem::take(&mut conversation.messages),
-            code_calls: std::mem::take(&mut conversation.code_calls),
-            code_calls_omitted: conversation.code_calls_omitted_rounds,
-            compacted: std::mem::take(&mut conversation.compacted),
-            compacted_pages: conversation.compacted_pages.take(),
-            admitted_tool_ids: std::mem::take(&mut conversation.admitted_tool_ids),
+    pub(super) fn apply_pages(
+        conversation: &mut Conversation,
+        pages: ContinuationPages,
+    ) -> Result<()> {
+        conversation.messages = decode_stored(pages.messages)?.into();
+        if let Some(code_calls) = pages.code_calls {
+            conversation.code_calls = decode_pages(code_calls)?;
         }
+        if pages.code_call_pages.is_some() && !conversation.code_calls.is_empty() {
+            return Err(recovery_error(
+                "a paged Claude checkpoint holds both inline and paged code rounds",
+            ));
+        }
+        conversation.code_call_pages = pages.code_call_pages;
+        if let Some(compacted) = pages.compacted {
+            conversation.compacted = decode_pages(compacted)?;
+        }
+        if let Some(sequence) = pages.compacted_pages {
+            conversation.compacted_pages = Some(sequence);
+        }
+        Ok(())
     }
 
-    fn restore(self, conversation: &mut Conversation) {
-        conversation.messages = self.messages;
-        conversation.code_calls = self.code_calls;
-        conversation.compacted = self.compacted;
-        conversation.compacted_pages = self.compacted_pages;
-        conversation.admitted_tool_ids = self.admitted_tool_ids;
+    pub(super) fn decode_stored(payloads: Vec<EncodedPayload>) -> Result<Vec<HistoryMessage>> {
+        let mut messages = Vec::with_capacity(payloads.len());
+        for payload in payloads {
+            messages.push(HistoryMessage::restored_stored(payload).map_err(provider_error)?);
+        }
+        Ok(messages)
     }
 
-    fn page(
-        &mut self,
-        records: &mut Vec<EncodedPayload>,
-        paging: &mut Paging,
-        settled: bool,
-    ) -> Result<PagedConversation> {
-        let unchanged = paging.messages.unchanged(&self.messages, 0);
-        let tools = &mut paging.tools;
-        if tools.epoch != self.admitted_tool_ids.epoch()
-            || tools.seen > self.admitted_tool_ids.len()
-        {
-            *tools = ToolIds::new(&self.admitted_tool_ids);
-            for message in &paging.messages.items[..unchanged] {
-                tools.list_message(message, &self.admitted_tool_ids);
+    pub(in crate::agent) fn prepend_compacted(
+        conversation: &mut Conversation,
+        persisted: Vec<EncodedPayload>,
+    ) -> Result<()> {
+        let mut compacted = decode_stored(persisted)?;
+        compacted.append(&mut conversation.compacted);
+        conversation.compacted = compacted;
+        conversation.compacted_pages = None;
+        Ok(())
+    }
+
+    #[derive(Clone)]
+    pub(crate) struct CodeCallPages {
+        sequence: Sequence,
+        len: usize,
+        skip: usize,
+        bytes: Option<u64>,
+        references: Option<(usize, Arc<[EncodedPayload]>)>,
+    }
+
+    #[derive(Serialize)]
+    struct CodeCallPagesRef<'a> {
+        sequence: &'a Sequence,
+        #[serde(skip_serializing_if = "unskipped")]
+        skip: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        bytes: Option<u64>,
+    }
+
+    #[derive(Deserialize)]
+    struct StoredCodeCallPages {
+        sequence: Sequence,
+        #[serde(default)]
+        skip: usize,
+        #[serde(default)]
+        bytes: Option<u64>,
+    }
+
+    impl Serialize for CodeCallPages {
+        fn serialize<S: serde::Serializer>(
+            &self,
+            serializer: S,
+        ) -> std::result::Result<S::Ok, S::Error> {
+            CodeCallPagesRef {
+                sequence: &self.sequence,
+                skip: self.skip,
+                bytes: self.bytes,
             }
-        }
-        for message in &paging.messages.items[unchanged..] {
-            tools.unlist_message(message, &self.admitted_tool_ids);
-        }
-        for message in &self.messages[unchanged..] {
-            tools.list_message(message, &self.admitted_tool_ids);
-        }
-        tools.admit_new(&self.admitted_tool_ids);
-        if settled {
-            tools.settle(self.admitted_tool_ids.len());
-        }
-        let admitted_base = tools.base_record()?;
-        if let Some(base) = &admitted_base {
-            records.push(base.clone());
-        }
-        let (code_calls, code_calls_skip) = paging.code_calls.page(
-            &self.code_calls,
-            self.code_calls_omitted,
-            records,
-            paging.stored.as_ref(),
-        )?;
-        let groups = paged_groups(&self.messages);
-        let paged = if groups.is_empty() {
-            paging.paged = Pages::default();
-            None
-        } else {
-            let unchanged = paging.paged.unchanged(&groups, 0);
-            Some(
-                paging
-                    .paged
-                    .page(&groups, 0, unchanged, records, paging.stored.as_ref())?,
-            )
-        };
-        Ok(PagedConversation {
-            messages: paging.messages.page(
-                &self.messages,
-                0,
-                unchanged,
-                records,
-                paging.stored.as_ref(),
-            )?,
-            code_calls,
-            code_calls_skip,
-            compacted: paging.compacted.page(
-                &mut self.compacted,
-                &mut self.compacted_pages,
-                records,
-                paging.stored.as_ref(),
-            )?,
-            paged,
-            admitted_base: admitted_base.as_ref().map(EncodedPayload::reference),
-            admitted_tool_ids: tools.recent.iter().cloned().collect(),
-            unadmitted_tool_ids: tools.unadmitted.iter().cloned().collect(),
-        })
-    }
-}
-
-#[derive(Default)]
-struct ToolIds {
-    epoch: u64,
-    seen: usize,
-    mark: usize,
-    listed: HashMap<Arc<str>, u32>,
-    recent: BTreeSet<Arc<str>>,
-    base: BTreeSet<Arc<str>>,
-    unadmitted: BTreeSet<Arc<str>>,
-    base_record: Option<EncodedPayload>,
-}
-
-impl ToolIds {
-    fn new(admitted: &history::AdmittedIds) -> Self {
-        Self {
-            epoch: admitted.epoch(),
-            mark: admitted.len(),
-            ..Self::default()
+            .serialize(serializer)
         }
     }
 
-    fn tool_uses(message: &HistoryMessage) -> Vec<String> {
-        if message.role() != Role::Assistant || !message.mentions("tool_use") {
-            return Vec::new();
+    impl<'de> Deserialize<'de> for CodeCallPages {
+        fn deserialize<D: serde::Deserializer<'de>>(
+            deserializer: D,
+        ) -> std::result::Result<Self, D::Error> {
+            let stored = StoredCodeCallPages::deserialize(deserializer)?;
+            Self::new(&stored.sequence, stored.skip, stored.bytes).ok_or_else(|| {
+                serde::de::Error::custom(format!(
+                    "Claude code round pages skip {} of a sequence they do not resume past",
+                    stored.skip
+                ))
+            })
         }
-        message
-            .view()
-            .content
+    }
+
+    impl PartialEq for CodeCallPages {
+        fn eq(&self, other: &Self) -> bool {
+            self.sequence == other.sequence && self.skip == other.skip && self.bytes == other.bytes
+        }
+    }
+
+    impl CodeCallPages {
+        pub(crate) fn new(sequence: &Sequence, skip: usize, bytes: Option<u64>) -> Option<Self> {
+            let len = sequence.count()?;
+            (skip < len).then(|| Self {
+                sequence: sequence.clone(),
+                len,
+                skip,
+                bytes,
+                references: None,
+            })
+        }
+
+        pub(in crate::agent) const fn rounds(&self) -> usize {
+            self.len - self.skip
+        }
+
+        async fn references(
+            &mut self,
+            policy: &dyn ClaudeExecutionPolicy,
+        ) -> Result<(usize, Arc<[EncodedPayload]>)> {
+            if let Some((from, references)) = &self.references
+                && *from <= self.skip
+            {
+                return Ok((*from, Arc::clone(references)));
+            }
+            let references: Arc<[EncodedPayload]> = policy
+                .sequence_references(self.sequence.clone(), self.skip)
+                .await?
+                .into();
+            if references.len() != self.rounds() {
+                return Err(recovery_error(format!(
+                    "Claude code rounds list {} entries after {}, not {}",
+                    references.len(),
+                    self.skip,
+                    self.rounds()
+                )));
+            }
+            self.references = Some((self.skip, Arc::clone(&references)));
+            Ok((self.skip, references))
+        }
+
+        async fn loaded(
+            &mut self,
+            policy: &dyn ClaudeExecutionPolicy,
+        ) -> Result<Vec<history::CodeRound>> {
+            let (from, references) = self.references(policy).await?;
+            let wanted = references
+                .get(self.skip - from..)
+                .expect("cached code round references start at or before the window")
+                .to_vec();
+            let loaded = policy.load_records(wanted).await?;
+            if loaded.len() != self.rounds() {
+                return Err(recovery_error(format!(
+                    "loading {} Claude code rounds returned {}",
+                    self.rounds(),
+                    loaded.len()
+                )));
+            }
+            crate::sim::loaded(loaded.len() as u64, json_bytes(&loaded));
+            decode_pages(loaded)
+        }
+
+        async fn drop_front(&mut self, policy: &dyn ClaudeExecutionPolicy) -> Result<u64> {
+            assert!(
+                self.skip < self.len,
+                "a deferred code round remains to drop"
+            );
+            let held = self
+                .bytes
+                .expect("deferred code rounds drop only while their bytes are known");
+            let (from, references) = self.references(policy).await?;
+            let reference = references
+                .get(self.skip - from)
+                .expect("cached code round references cover the window")
+                .clone();
+            let loaded = policy.load_records(vec![reference]).await?;
+            crate::sim::loaded(loaded.len() as u64, json_bytes(&loaded));
+            let [round] =
+                <[history::CodeRound; 1]>::try_from(decode_pages(loaded)?).map_err(|rounds| {
+                    recovery_error(format!("loading a code round returned {}", rounds.len()))
+                })?;
+            let bytes = round.bytes() as u64;
+            self.bytes = Some(held.checked_sub(bytes).ok_or_else(|| {
+                recovery_error(format!(
+                    "Claude code rounds record {held} bytes, fewer than their round of {bytes}"
+                ))
+            })?);
+            self.skip += 1;
+            assert!(
+                self.skip <= self.len,
+                "a dropped code round was in the window"
+            );
+            Ok(bytes)
+        }
+    }
+
+    fn json_bytes(payloads: &[EncodedPayload]) -> u64 {
+        payloads
             .iter()
-            .filter_map(|block| match block {
-                ContentBlock::ToolUse { id, .. } => Some(id.clone()),
-                _ => None,
+            .filter_map(|payload| payload.json().ok())
+            .map(|json| json.len() as u64)
+            .sum()
+    }
+
+    pub(in crate::agent) async fn materialize_code_calls(
+        policy: Option<&dyn ClaudeExecutionPolicy>,
+        conversation: &mut Conversation,
+    ) -> Result<()> {
+        let Some(mut pages) = conversation.code_call_pages.take() else {
+            return Ok(());
+        };
+        let policy = policy.ok_or_else(|| {
+            NanocodeError::InvalidRequest("deferred Claude code rounds need their policy".into())
+        })?;
+        let mut rounds = pages.loaded(policy).await?;
+        rounds.append(&mut conversation.code_calls);
+        conversation.code_calls = rounds;
+        assert!(
+            conversation.code_call_pages.is_none(),
+            "materialized code rounds leave no pages"
+        );
+        Ok(())
+    }
+
+    pub(in crate::agent) async fn retain_code_calls(
+        policy: Option<&dyn ClaudeExecutionPolicy>,
+        conversation: &mut Conversation,
+        tool_use_id: &str,
+        calls: Vec<Value>,
+    ) -> Result<()> {
+        conversation.push_code_round(tool_use_id, calls);
+        if conversation
+            .code_call_pages
+            .as_ref()
+            .is_some_and(|pages| pages.bytes.is_none())
+        {
+            materialize_code_calls(policy, conversation).await?;
+        }
+        let held = conversation
+            .code_calls
+            .iter()
+            .map(|round| round.bytes() as u64)
+            .sum::<u64>();
+        let mut bytes = conversation
+            .code_call_pages
+            .as_ref()
+            .and_then(|pages| pages.bytes)
+            .unwrap_or(0)
+            + held;
+        while conversation.code_calls_over(bytes) {
+            let dropped = match conversation.code_call_pages.as_mut() {
+                Some(pages) => {
+                    let policy = policy.ok_or_else(|| {
+                        NanocodeError::InvalidRequest(
+                            "deferred Claude code rounds need their policy".into(),
+                        )
+                    })?;
+                    let dropped = pages.drop_front(policy).await?;
+                    if pages.rounds() == 0 {
+                        conversation.code_call_pages = None;
+                    }
+                    dropped
+                }
+                None => conversation.code_calls.remove(0).bytes() as u64,
+            };
+            bytes = bytes
+                .checked_sub(dropped)
+                .expect("a dropped code round was counted in the window's bytes");
+            conversation.code_calls_omitted_rounds =
+                conversation.code_calls_omitted_rounds.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    pub(in crate::agent) async fn load_paged(
+        policy: &dyn ClaudeExecutionPolicy,
+        messages: &[&HistoryMessage],
+    ) -> Result<Vec<HistoryMessage>> {
+        let records = messages
+            .iter()
+            .map(|message| {
+                let original = message
+                    .paged_original()
+                    .expect("only paged messages are loaded");
+                EncodedPayload::from_key(&original)
+            })
+            .collect::<Vec<_>>();
+        let loaded = match policy.load_records(records.clone()).await {
+            Ok(loaded) => loaded,
+            Err(error) if super::facts::missing_record(&error) => {
+                let mut kept = Vec::with_capacity(messages.len());
+                for (message, record) in messages.iter().zip(records) {
+                    match policy.load_records(vec![record]).await {
+                        Ok(loaded) => {
+                            let [record] =
+                                <[EncodedPayload; 1]>::try_from(loaded).map_err(|loaded| {
+                                    recovery_error(format!(
+                                        "loading a paged message returned {}",
+                                        loaded.len()
+                                    ))
+                                })?;
+                            let json = record.json().map_err(provider_error)?;
+                            kept.push(HistoryMessage::loaded(json).map_err(provider_error)?);
+                        }
+                        Err(error) if super::facts::missing_record(&error) => {
+                            kept.push(message.cleared());
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                return Ok(kept);
+            }
+            Err(error) => return Err(error),
+        };
+        if loaded.len() != messages.len() {
+            return Err(recovery_error(format!(
+                "loading {} paged messages returned {}",
+                messages.len(),
+                loaded.len()
+            )));
+        }
+        loaded
+            .iter()
+            .map(|record| {
+                let json = record.json().map_err(provider_error)?;
+                HistoryMessage::loaded(json).map_err(provider_error)
             })
             .collect()
     }
 
-    fn unlisted(&mut self, id: &str, admitted: &history::AdmittedIds) {
-        match admitted.position(id) {
-            Some(position) if position < self.mark => {
-                self.base.insert(id.into());
-                self.base_record = None;
-            }
-            Some(_) => {
-                self.recent.insert(id.into());
-            }
-            None => {
-                self.unadmitted.remove(id);
-            }
-        }
-    }
-
-    fn list_message(&mut self, message: &HistoryMessage, admitted: &history::AdmittedIds) {
-        for id in &Self::tool_uses(message) {
-            let id = id.as_str();
-            let count = self.listed.entry(id.into()).or_insert(0);
-            *count += 1;
-            if *count > 1 {
-                continue;
-            }
-            if admitted.contains(id) {
-                self.recent.remove(id);
-                if self.base.remove(id) {
-                    self.base_record = None;
-                }
-            } else {
-                self.unadmitted.insert(id.into());
-            }
-        }
-    }
-
-    fn unlist_message(&mut self, message: &HistoryMessage, admitted: &history::AdmittedIds) {
-        for id in &Self::tool_uses(message) {
-            let id = id.as_str();
-            let Some(count) = self.listed.get_mut(id) else {
-                continue;
-            };
-            *count -= 1;
-            if *count == 0 {
-                self.listed.remove(id);
-                self.unlisted(id, admitted);
-            }
-        }
-    }
-
-    fn admit_new(&mut self, admitted: &history::AdmittedIds) {
-        for id in admitted.since(self.seen) {
-            if self.listed.contains_key(id) {
-                self.unadmitted.remove(id);
-            } else {
-                self.unlisted(id, admitted);
-            }
-        }
-        self.seen = admitted.len();
-    }
-
-    fn settle(&mut self, mark: usize) {
-        self.mark = mark;
-        if !self.recent.is_empty() {
-            self.base.append(&mut self.recent);
-            self.base_record = None;
-        }
-    }
-
-    fn base_record(&mut self) -> Result<Option<EncodedPayload>> {
-        if self.base.is_empty() {
-            return Ok(None);
-        }
-        if self.base_record.is_none() {
-            self.base_record = Some(
-                EncodedPayload::encode(&AdmittedBase { ids: &self.base })
-                    .map_err(provider_error)?,
-            );
-        }
-        Ok(self.base_record.clone())
-    }
-}
-
-#[derive(Serialize)]
-struct TemplatePrompt<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    system: Option<&'a Arc<Value>>,
-    #[serde(skip_serializing_if = "<[_]>::is_empty")]
-    tools: &'a [ClaudeToolSpec],
-}
-
-pub(super) trait Paged: Clone {
-    fn same(&self, other: &Self) -> bool;
-    fn record(&self) -> serde_json::Result<EncodedPayload>;
-    fn committed(&self) {}
-}
-
-impl Paged for HistoryMessage {
-    fn same(&self, other: &Self) -> bool {
-        self.ptr_eq(other)
-    }
-
-    fn record(&self) -> serde_json::Result<EncodedPayload> {
-        Self::record(self)
-    }
-
-    fn committed(&self) {
-        Self::committed(self);
-    }
-}
-
-const PAGED_GROUP_MESSAGES: usize = 16;
-
-#[derive(Clone)]
-pub(super) struct PagedGroup(Arc<PagedEntries>);
-
-struct PagedEntries {
-    entries: Vec<(usize, HistoryMessage)>,
-    record: std::sync::OnceLock<EncodedPayload>,
-}
-
-#[derive(Serialize)]
-struct PagedRecord<'a> {
-    entries: Vec<(usize, &'a [(usize, u64)], &'a RawValue)>,
-}
-
-fn paged_groups(messages: &[HistoryMessage]) -> Vec<PagedGroup> {
-    let mut groups: Vec<Vec<(usize, HistoryMessage)>> = Vec::new();
-    for (at, message) in messages.iter().enumerate() {
-        if message.paged_parts().is_none() {
-            continue;
-        }
-        match groups.last_mut() {
-            Some(group)
-                if group.first().map(|(first, _)| first / PAGED_GROUP_MESSAGES)
-                    == Some(at / PAGED_GROUP_MESSAGES) =>
-            {
-                group.push((at, message.clone()));
-            }
-            _ => groups.push(vec![(at, message.clone())]),
-        }
-    }
-    groups.pop();
-    groups
-        .into_iter()
-        .map(|entries| {
-            PagedGroup(Arc::new(PagedEntries {
-                entries,
-                record: std::sync::OnceLock::new(),
-            }))
-        })
-        .collect()
-}
-
-impl Paged for PagedGroup {
-    fn same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-            || (self.0.entries.len() == other.0.entries.len()
-                && self.0.entries.iter().zip(&other.0.entries).all(
-                    |((at, message), (other_at, other))| at == other_at && message.ptr_eq(other),
-                ))
-    }
-
-    fn record(&self) -> serde_json::Result<EncodedPayload> {
-        if let Some(record) = self.0.record.get() {
-            return Ok(record.clone());
-        }
-        let parts = self
-            .0
-            .entries
-            .iter()
-            .map(|(at, message)| {
-                let (results, cleared) = message
-                    .paged_parts()
-                    .expect("a paged group holds paged messages");
-                Ok((
-                    *at,
-                    results,
-                    serde_json::from_str::<&RawValue>(&cleared)?.to_owned(),
-                ))
-            })
-            .collect::<serde_json::Result<Vec<_>>>()?;
-        let json = serde_json::to_string(&PagedRecord {
-            entries: parts
+    pub(in crate::agent) async fn unpage(
+        conversation: &mut Conversation,
+        policy: &dyn ClaudeExecutionPolicy,
+    ) -> Result<()> {
+        for messages in [conversation.messages.vec_mut(), &mut conversation.compacted] {
+            let paged = messages
                 .iter()
-                .map(|(at, results, cleared)| (*at, *results, &**cleared))
-                .collect(),
-        })?;
-        let record = EncodedPayload::from_json(json.into());
-        Ok(self.0.record.get_or_init(|| record).clone())
-    }
-}
-
-impl Paged for history::CodeRound {
-    fn same(&self, other: &Self) -> bool {
-        self.ptr_eq(other)
-    }
-
-    fn record(&self) -> serde_json::Result<EncodedPayload> {
-        Self::record(self)
-    }
-}
-
-pub(super) struct Pages<T> {
-    items: Vec<T>,
-    log: SequenceLog,
-    released: usize,
-}
-
-impl<T> Default for Pages<T> {
-    fn default() -> Self {
-        Self {
-            items: Vec::new(),
-            log: SequenceLog::default(),
-            released: 0,
-        }
-    }
-}
-
-impl<T: Paged> Pages<T> {
-    fn unchanged(&self, items: &[T], base: usize) -> usize {
-        self.items
-            .iter()
-            .zip(items)
-            .take_while(|(cached, item)| cached.same(item))
-            .count()
-            .min(self.log.len() - base)
-    }
-
-    fn page(
-        &mut self,
-        items: &[T],
-        base: usize,
-        unchanged: usize,
-        records: &mut Vec<EncodedPayload>,
-        stored: Option<&HashSet<String>>,
-    ) -> Result<Sequence> {
-        self.log
-            .sync_known(
-                base + unchanged,
-                items[unchanged..].iter().map(|item| {
-                    let record = item
-                        .record()
-                        .map_err(nanocode_durability::Error::InvalidPayload)?;
-                    Ok(match stored {
-                        Some(stored) if stored.contains(record.key()) => record.reference(),
-                        _ => record,
-                    })
-                }),
-                stored,
-            )
-            .map_err(provider_error)?;
-        self.items.truncate(unchanged);
-        self.released = self.released.min(unchanged);
-        self.items.extend_from_slice(&items[unchanged..]);
-        records.extend(self.log.frontier().cloned());
-        Ok(self.log.sequence())
-    }
-
-    fn committed(&mut self) {
-        self.items[self.released..].iter().for_each(T::committed);
-        self.released = self.items.len();
-        self.log.release();
-    }
-}
-
-#[derive(Default)]
-pub(super) struct RoundPages {
-    pages: Pages<history::CodeRound>,
-    omitted: u64,
-    skip: usize,
-}
-
-impl RoundPages {
-    fn page(
-        &mut self,
-        rounds: &[history::CodeRound],
-        omitted: u64,
-        records: &mut Vec<EncodedPayload>,
-        stored: Option<&HashSet<String>>,
-    ) -> Result<(Sequence, usize)> {
-        let dropped = omitted
-            .checked_sub(self.omitted)
-            .and_then(|dropped| usize::try_from(dropped).ok())
-            .filter(|dropped| *dropped <= self.pages.items.len());
-        match dropped {
-            Some(dropped) => {
-                self.pages.items.drain(..dropped);
-                self.pages.released = self.pages.released.saturating_sub(dropped);
-                self.skip += dropped;
+                .enumerate()
+                .filter(|(_, message)| message.paged_original().is_some())
+                .map(|(at, _)| at)
+                .collect::<Vec<_>>();
+            if paged.is_empty() {
+                continue;
             }
-            None => *self = Self::default(),
-        }
-        self.omitted = omitted;
-        let unchanged = self.pages.unchanged(rounds, self.skip);
-        if self.skip + unchanged < self.pages.log.floor() {
-            *self = Self {
-                omitted,
-                ..Self::default()
-            };
-        }
-        let unchanged = self.pages.unchanged(rounds, self.skip);
-        let sequence = self
-            .pages
-            .page(rounds, self.skip, unchanged, records, stored)?;
-        Ok((sequence, self.skip))
-    }
-
-    fn committed(&mut self) {
-        self.pages.committed();
-    }
-}
-
-#[derive(Default)]
-pub(super) struct CompactedLog {
-    log: SequenceLog,
-}
-
-impl CompactedLog {
-    fn page(
-        &mut self,
-        tail: &mut Vec<HistoryMessage>,
-        pages: &mut Option<Sequence>,
-        records: &mut Vec<EncodedPayload>,
-        stored: Option<&HashSet<String>>,
-    ) -> Result<Option<Sequence>> {
-        if tail.is_empty() && pages.is_none() {
-            return Ok(None);
-        }
-        let base = pages.take().unwrap_or_default();
-        if self.log.sequence() != base {
-            self.log = SequenceLog::resume(&base).ok_or_else(|| {
-                provider_error("Claude compacted history pages are not resumable")
-            })?;
-        }
-        let unchanged = self.log.len();
-        self.log
-            .sync_known(
-                unchanged,
-                tail.drain(..).map(|item| {
-                    let record = item
-                        .record()
-                        .map_err(nanocode_durability::Error::InvalidPayload)?;
-                    Ok(match stored {
-                        Some(stored) if stored.contains(record.key()) => record.reference(),
-                        _ => record,
-                    })
-                }),
-                stored,
+            let loaded = load_paged(
+                policy,
+                &paged.iter().map(|&at| &messages[at]).collect::<Vec<_>>(),
             )
-            .map_err(provider_error)?;
-        records.extend(self.log.frontier().cloned());
-        let sequence = self.log.sequence();
-        *pages = Some(sequence.clone());
-        Ok(Some(sequence))
+            .await?;
+            for (at, message) in paged.into_iter().zip(loaded) {
+                messages[at] = message;
+            }
+        }
+        Ok(())
     }
 
-    fn committed(&mut self) {
-        self.log.release();
-        if let Some(log) = self.log.forget_sealed() {
-            self.log = log;
+    const PAGED_VERSION: u32 = 4;
+
+    #[derive(Serialize)]
+    struct PagedConversation {
+        messages: Sequence,
+        code_calls: Sequence,
+        #[serde(skip_serializing_if = "unskipped")]
+        code_calls_skip: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        code_calls_bytes: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        compacted: Option<Sequence>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        paged: Option<Sequence>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        admitted_base: Option<EncodedPayload>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        admitted_tool_ids: Vec<Arc<str>>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        unadmitted_tool_ids: Vec<Arc<str>>,
+    }
+
+    #[derive(Serialize)]
+    struct PagedSnapshot<'a> {
+        provider: &'a str,
+        version: u32,
+        #[serde(flatten)]
+        conversation: PagedConversation,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        instructions: Option<EncodedPayload>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        template: Option<EncodedPayload>,
+        snapshot: &'a RawValue,
+    }
+
+    #[derive(Serialize)]
+    struct PagedCursor<'a> {
+        version: u32,
+        #[serde(flatten)]
+        conversation: PagedConversation,
+        pending: Sequence,
+        template: EncodedPayload,
+        cursor: &'a RawValue,
+    }
+
+    #[derive(Serialize)]
+    struct AdmittedBase<'a> {
+        ids: &'a BTreeSet<&'a str>,
+    }
+
+    const fn unskipped(skip: &usize) -> bool {
+        *skip == 0
+    }
+
+    struct Detached {
+        messages: Vec<HistoryMessage>,
+        code_calls: Vec<history::CodeRound>,
+        code_calls_omitted: u64,
+        code_call_pages: Option<CodeCallPages>,
+        compacted: Vec<HistoryMessage>,
+        compacted_pages: Option<Sequence>,
+        admitted_tool_ids: history::AdmittedIds,
+    }
+
+    impl Detached {
+        fn take(conversation: &mut Conversation) -> Self {
+            Self {
+                messages: std::mem::take(&mut conversation.messages).into_vec(),
+                code_calls: std::mem::take(&mut conversation.code_calls),
+                code_calls_omitted: conversation.code_calls_omitted_rounds,
+                code_call_pages: conversation.code_call_pages.take(),
+                compacted: std::mem::take(&mut conversation.compacted),
+                compacted_pages: conversation.compacted_pages.take(),
+                admitted_tool_ids: std::mem::take(&mut conversation.admitted_tool_ids),
+            }
+        }
+
+        fn code_calls_bytes(&self) -> Option<u64> {
+            if !crate::formats::writes(crate::formats::CODE_CALL_PAGES)
+                || (self.code_calls.is_empty() && self.code_call_pages.is_none())
+            {
+                return None;
+            }
+            let held = self
+                .code_calls
+                .iter()
+                .map(|round| round.bytes() as u64)
+                .sum::<u64>();
+            match &self.code_call_pages {
+                Some(pages) => pages.bytes.map(|bytes| bytes + held),
+                None => Some(held),
+            }
+        }
+
+        fn restore(self, conversation: &mut Conversation) {
+            conversation.messages = self.messages.into();
+            conversation.code_calls = self.code_calls;
+            conversation.code_call_pages = self.code_call_pages;
+            conversation.compacted = self.compacted;
+            conversation.compacted_pages = self.compacted_pages;
+            conversation.admitted_tool_ids = self.admitted_tool_ids;
+        }
+
+        fn page(
+            &mut self,
+            records: &mut Vec<EncodedPayload>,
+            paging: &mut Paging,
+            settled: bool,
+        ) -> Result<PagedConversation> {
+            let unchanged = paging.messages.unchanged(&self.messages, 0);
+            let tools = &mut paging.tools;
+            if tools.epoch != self.admitted_tool_ids.epoch()
+                || tools.seen > self.admitted_tool_ids.len()
+            {
+                *tools = ToolIds::new(&self.admitted_tool_ids);
+                for message in &paging.messages.items[..unchanged] {
+                    tools.list_message(message, &self.admitted_tool_ids);
+                }
+            }
+            for message in &paging.messages.items[unchanged..] {
+                tools.unlist_message(message);
+            }
+            for message in &self.messages[unchanged..] {
+                tools.list_message(message, &self.admitted_tool_ids);
+            }
+            tools.drop_unlisted(&self.admitted_tool_ids);
+            tools.admit_new(&self.admitted_tool_ids);
+            if settled {
+                tools.settle(self.admitted_tool_ids.len());
+            }
+            let admitted_base = tools.base_record(&self.admitted_tool_ids)?;
+            if let Some(base) = &admitted_base {
+                records.push(base.clone());
+            }
+            let (code_calls, code_calls_skip) = paging.code_calls.page(
+                &self.code_calls,
+                self.code_calls_omitted,
+                self.code_call_pages.as_ref(),
+                records,
+                paging.stored.as_ref(),
+            )?;
+            let code_calls_bytes = self.code_calls_bytes();
+            let groups = paged_groups(&self.messages);
+            let paged = if groups.is_empty() {
+                paging.paged = Pages::default();
+                None
+            } else {
+                let unchanged = paging.paged.unchanged(&groups, 0);
+                Some(
+                    paging
+                        .paged
+                        .page(&groups, 0, unchanged, records, paging.stored.as_ref())?,
+                )
+            };
+            Ok(PagedConversation {
+                messages: paging.messages.page(
+                    &self.messages,
+                    0,
+                    unchanged,
+                    records,
+                    paging.stored.as_ref(),
+                )?,
+                code_calls,
+                code_calls_skip,
+                code_calls_bytes,
+                compacted: paging.compacted.page(
+                    &mut self.compacted,
+                    &mut self.compacted_pages,
+                    records,
+                    paging.stored.as_ref(),
+                )?,
+                paged,
+                admitted_base: admitted_base.as_ref().map(EncodedPayload::reference),
+                admitted_tool_ids: tools.recent.iter().cloned().collect(),
+                unadmitted_tool_ids: tools.unadmitted.iter().cloned().collect(),
+            })
         }
     }
-}
 
-#[derive(Default)]
-pub(super) struct Paging {
-    paged: Pages<PagedGroup>,
-    messages: Pages<HistoryMessage>,
-    code_calls: RoundPages,
-    compacted: CompactedLog,
-    pending: Pages<HistoryMessage>,
-    tools: ToolIds,
-    template: Option<Arc<EncodedTemplate>>,
-    pooled: Option<String>,
-    stored: Option<HashSet<String>>,
-}
+    #[derive(Default)]
+    enum BaseRecord {
+        #[default]
+        Stale,
+        Empty,
+        Encoded(EncodedPayload),
+    }
 
-impl Paging {
-    fn stored(&mut self, policy: Option<&dyn ClaudeExecutionPolicy>) {
-        if let Some(stored) = policy.and_then(ClaudeExecutionPolicy::take_stored_records) {
-            self.stored = Some(stored);
+    #[derive(Default)]
+    struct ToolIds {
+        epoch: u64,
+        seen: usize,
+        mark: usize,
+        listed: HashMap<Arc<str>, u32>,
+        recent: BTreeSet<Arc<str>>,
+        unadmitted: BTreeSet<Arc<str>>,
+        base: BaseRecord,
+        dropped: Vec<Arc<str>>,
+    }
+
+    impl ToolIds {
+        fn new(admitted: &history::AdmittedIds) -> Self {
+            Self {
+                epoch: admitted.epoch(),
+                mark: admitted.len(),
+                ..Self::default()
+            }
+        }
+
+        fn unlisted(&mut self, id: &str, admitted: &history::AdmittedIds) {
+            match admitted.position(id) {
+                Some(position) if position < self.mark => {
+                    self.base = BaseRecord::Stale;
+                }
+                Some(_) => {
+                    self.recent.insert(id.into());
+                }
+                None => {
+                    self.unadmitted.remove(id);
+                }
+            }
+        }
+
+        fn list_message(&mut self, message: &HistoryMessage, admitted: &history::AdmittedIds) {
+            for id in &history::tool_use_ids(message) {
+                let id = id.as_str();
+                if let Some(count) = self.listed.get_mut(id) {
+                    *count += 1;
+                    continue;
+                }
+                self.listed.insert(id.into(), 1);
+                if let Some(position) = admitted.position(id) {
+                    self.recent.remove(id);
+                    if position < self.mark {
+                        self.base = BaseRecord::Stale;
+                    }
+                } else {
+                    self.unadmitted.insert(id.into());
+                }
+            }
+        }
+
+        fn unlist_message(&mut self, message: &HistoryMessage) {
+            for id in history::tool_use_ids(message) {
+                let Some(count) = self.listed.get_mut(id.as_str()).filter(|count| **count > 0)
+                else {
+                    continue;
+                };
+                *count -= 1;
+                if *count == 0 {
+                    self.dropped.push(id.into());
+                }
+            }
+        }
+
+        fn drop_unlisted(&mut self, admitted: &history::AdmittedIds) {
+            for id in std::mem::take(&mut self.dropped) {
+                if self.listed.get(&id) == Some(&0) {
+                    self.listed.remove(&id);
+                    self.unlisted(&id, admitted);
+                }
+            }
+            assert!(self.dropped.is_empty(), "every dropped tool id is settled");
+        }
+
+        fn admit_new(&mut self, admitted: &history::AdmittedIds) {
+            for id in admitted.since(self.seen) {
+                if self.listed.contains_key(id) {
+                    self.unadmitted.remove(id);
+                } else {
+                    self.unlisted(id, admitted);
+                }
+            }
+            self.seen = admitted.len();
+        }
+
+        fn settle(&mut self, mark: usize) {
+            assert!(mark >= self.mark, "a settled mark never moves back");
+            self.mark = mark;
+            if !self.recent.is_empty() {
+                self.recent.clear();
+                self.base = BaseRecord::Stale;
+            }
+            assert!(self.recent.is_empty(), "a settle leaves no recent tool ids");
+        }
+
+        fn base_record(
+            &mut self,
+            admitted: &history::AdmittedIds,
+        ) -> Result<Option<EncodedPayload>> {
+            if matches!(self.base, BaseRecord::Stale) {
+                let ids = admitted
+                    .before(self.mark)
+                    .filter(|id| !self.listed.contains_key(*id))
+                    .collect::<BTreeSet<_>>();
+                self.base = if ids.is_empty() {
+                    BaseRecord::Empty
+                } else {
+                    BaseRecord::Encoded(
+                        EncodedPayload::encode(&AdmittedBase { ids: &ids })
+                            .map_err(provider_error)?,
+                    )
+                };
+            }
+            Ok(match &self.base {
+                BaseRecord::Encoded(record) => Some(record.clone()),
+                BaseRecord::Stale | BaseRecord::Empty => None,
+            })
         }
     }
 
-    fn committed(&mut self) {
-        self.stored = None;
-        self.messages.committed();
-        self.code_calls.committed();
-        self.compacted.committed();
-        self.pending.committed();
-        self.paged.committed();
+    #[derive(Serialize)]
+    pub(super) struct TemplatePrompt<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub(super) system: Option<&'a Arc<Value>>,
+        #[serde(skip_serializing_if = "<[_]>::is_empty")]
+        pub(super) tools: &'a [ClaudeToolSpec],
     }
-}
 
-struct EncodedTemplate {
-    system: Option<Arc<Value>>,
-    tools: Vec<ClaudeToolSpec>,
-    record: EncodedPayload,
-}
+    pub(super) const BODY_READS_IN_BUDGET: u64 = 4;
+    const RECORDS_KEPT_IN_BUDGET: u64 = 4;
+    const RECORDS_STATE: &str = "";
+    pub(super) const RESTORE_BATCH_GROWTH: usize = 2;
+    pub(super) const RECORD_READ_BYTES_PER_VALUE_BYTE: u64 = 4;
+    const RECORD_READ_IN_BUDGET: u64 = 2;
 
-impl EncodedTemplate {
-    fn encodes(&self, prompt: &TemplatePrompt<'_>) -> bool {
-        let system = match (&self.system, prompt.system) {
-            (Some(kept), Some(system)) => Arc::ptr_eq(kept, system) || kept == system,
-            (kept, system) => kept.is_none() && system.is_none(),
-        };
-        system && self.tools.as_slice() == prompt.tools
+    pub(super) fn read_cost(bytes: u64, bytes_max: u64) -> u64 {
+        let cost = bytes.saturating_mul(RECORD_READ_BYTES_PER_VALUE_BYTE);
+        let capped = cost.min(bytes_max / RECORD_READ_IN_BUDGET);
+        assert!(
+            capped <= bytes_max,
+            "a record read reserves at most the whole budget"
+        );
+        capped
     }
-}
 
-fn template_record(prompt: &TemplatePrompt<'_>, paging: &mut Paging) -> Result<EncodedPayload> {
-    static LAST: std::sync::LazyLock<nanocode_sync::Atom<Option<Arc<EncodedTemplate>>>> =
-        std::sync::LazyLock::new(nanocode_sync::Atom::default);
-    if let Some(template) = &paging.template
-        && template.encodes(prompt)
-    {
-        return Ok(template.record.clone());
+    pub(in crate::agent) struct StoredRecords {
+        policy: Arc<dyn ClaudeExecutionPolicy>,
+        budget: nanocode_sync::Budget,
+        kept: crate::durability_rt::RecordCache,
+        hits: std::sync::atomic::AtomicU64,
+        spilled: std::sync::atomic::AtomicBool,
     }
-    let template = match LAST.read(Clone::clone).filter(|last| last.encodes(prompt)) {
-        Some(last) => last,
-        None => {
-            let template = Arc::new(EncodedTemplate {
-                system: prompt.system.cloned(),
-                tools: prompt.tools.to_vec(),
-                record: EncodedPayload::encode(prompt).map_err(provider_error)?,
+
+    impl StoredRecords {
+        pub(in crate::agent) fn new(
+            policy: Arc<dyn ClaudeExecutionPolicy>,
+            budget: nanocode_sync::Budget,
+        ) -> Self {
+            let bytes_max = budget
+                .bytes_max()
+                .expect("stored records read under a bounded budget");
+            let kept_bytes = usize::try_from(bytes_max / RECORDS_KEPT_IN_BUDGET)
+                .expect("a budget share fits usize");
+            let kept = crate::durability_rt::RecordCache::new(kept_bytes)
+                .expect("a record cache needs no I/O")
+                .with_memory_budget(budget.clone());
+            Self {
+                policy,
+                budget,
+                kept,
+                hits: std::sync::atomic::AtomicU64::new(0),
+                spilled: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+
+        fn spilled(&self) -> bool {
+            self.spilled.load(std::sync::atomic::Ordering::Acquire)
+        }
+
+        fn kept(&self, keys: &[Arc<str>]) -> Vec<Option<Arc<str>>> {
+            if self.spilled() {
+                return vec![None; keys.len()];
+            }
+            let keys = keys.iter().map(|key| key.to_string()).collect::<Vec<_>>();
+            let kept = self.kept.get(RECORDS_STATE, &keys);
+            assert_eq!(kept.len(), keys.len(), "a kept lookup answers every key");
+            let hits = kept.iter().flatten().count() as u64;
+            self.hits
+                .fetch_add(hits, std::sync::atomic::Ordering::AcqRel);
+            kept
+        }
+
+        async fn load(
+            &self,
+            keys: Vec<Arc<str>>,
+            bytes: u64,
+        ) -> std::result::Result<(Vec<Arc<str>>, nanocode_sync::Reservation), crate::ClaudeError>
+        {
+            let wanted = keys.len();
+            let bytes_max = self
+                .budget
+                .bytes_max()
+                .expect("stored records read under a bounded budget");
+            let reading = self
+                .budget
+                .reserve(read_cost(bytes, bytes_max))
+                .await
+                .map_err(|error| crate::ClaudeError::Protocol(error.to_string()))?;
+            let loaded = self
+                .policy
+                .load_records(
+                    keys.iter()
+                        .map(|key| EncodedPayload::from_key(key))
+                        .collect(),
+                )
+                .await
+                .map_err(|error| crate::ClaudeError::Protocol(error.to_string()))?;
+            let records = loaded
+                .iter()
+                .map(EncodedPayload::shared_json)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|error| crate::ClaudeError::Protocol(error.to_string()))?;
+            assert_eq!(
+                records.len(),
+                wanted,
+                "a record read returns every key it was given"
+            );
+            self.keep(&keys, &records);
+            Ok((records, reading))
+        }
+
+        fn keep(&self, keys: &[Arc<str>], records: &[Arc<str>]) {
+            if self.spilled() {
+                return;
+            }
+            let batch = || {
+                keys.iter()
+                    .zip(records)
+                    .map(|(key, record)| (key.to_string(), Arc::clone(record)))
+                    .collect::<Vec<_>>()
+            };
+            if self.kept.put_whole(RECORDS_STATE, batch()) {
+                return;
+            }
+            let hits = self.hits.swap(0, std::sync::atomic::Ordering::AcqRel);
+            if hits == 0 || !self.kept.put_whole(RECORDS_STATE, batch()) {
+                self.spilled
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+
+    impl crate::RecordSource for StoredRecords {
+        fn batch_bytes(&self) -> u64 {
+            self.budget
+                .bytes_max()
+                .expect("stored records read under a bounded budget")
+                / BODY_READS_IN_BUDGET
+                / RECORD_READ_BYTES_PER_VALUE_BYTE
+        }
+
+        fn hold(
+            &self,
+            bytes: u64,
+        ) -> crate::transport::layer::BoxFuture<
+            '_,
+            std::result::Result<crate::Hold, crate::ClaudeError>,
+        > {
+            Box::pin(async move {
+                let held = self
+                    .budget
+                    .reserve(bytes)
+                    .await
+                    .map_err(|error| crate::ClaudeError::Protocol(error.to_string()))?;
+                assert_eq!(held.bytes(), bytes, "a chunk hold reserves its bytes");
+                let hold: crate::Hold = Box::new(held);
+                Ok(hold)
+            })
+        }
+
+        fn read(
+            &self,
+            keys: Vec<Arc<str>>,
+            bytes: u64,
+        ) -> crate::transport::layer::BoxFuture<
+            '_,
+            std::result::Result<crate::RecordBatch, crate::ClaudeError>,
+        > {
+            Box::pin(async move {
+                let wanted = keys.len();
+                let mut records = self.kept(&keys);
+                let missing = keys
+                    .iter()
+                    .zip(&records)
+                    .filter(|(_, kept)| kept.is_none())
+                    .map(|(key, _)| Arc::clone(key))
+                    .collect::<Vec<_>>();
+                if missing.is_empty() {
+                    let records = records.into_iter().flatten().collect::<Vec<_>>();
+                    assert_eq!(records.len(), wanted, "kept records answer every key");
+                    let hold: crate::Hold = Box::new(());
+                    return Ok(crate::RecordBatch { records, hold });
+                }
+                let kept_bytes = records.iter().flatten().map(|record| record.len() as u64);
+                let missing_bytes = bytes.saturating_sub(kept_bytes.sum());
+                let (loaded, mut hold) = self.load(missing, missing_bytes).await?;
+                let mut loaded = loaded.into_iter();
+                for slot in records.iter_mut().filter(|slot| slot.is_none()) {
+                    *slot = loaded.next();
+                }
+                assert!(loaded.next().is_none(), "every loaded record fills a slot");
+                let records = records.into_iter().flatten().collect::<Vec<_>>();
+                assert_eq!(records.len(), wanted, "a record read returns every key");
+                hold.shrink(missing_bytes.min(hold.bytes()));
+                Ok(crate::RecordBatch {
+                    records,
+                    hold: Box::new(hold),
+                })
+            })
+        }
+    }
+
+    pub(super) trait Paged: Clone {
+        fn same(&self, other: &Self) -> bool;
+        fn record(&self) -> serde_json::Result<EncodedPayload>;
+        fn committed(&self) {}
+    }
+
+    impl Paged for HistoryMessage {
+        fn same(&self, other: &Self) -> bool {
+            self.ptr_eq(other)
+        }
+
+        fn record(&self) -> serde_json::Result<EncodedPayload> {
+            Self::record(self)
+        }
+
+        fn committed(&self) {
+            Self::committed(self);
+        }
+    }
+
+    const PAGED_GROUP_MESSAGES: usize = 16;
+
+    #[derive(Clone)]
+    pub(super) struct PagedGroup(Arc<PagedEntries>);
+
+    struct PagedEntries {
+        entries: Vec<(usize, HistoryMessage)>,
+        record: std::sync::OnceLock<EncodedPayload>,
+    }
+
+    #[derive(Serialize)]
+    struct PagedRecord<'a> {
+        entries: Vec<(usize, &'a [(usize, u64)], &'a RawValue)>,
+    }
+
+    fn paged_groups(messages: &[HistoryMessage]) -> Vec<PagedGroup> {
+        let mut groups: Vec<Vec<(usize, HistoryMessage)>> = Vec::new();
+        for (at, message) in messages.iter().enumerate() {
+            if message.paged_parts().is_none() {
+                continue;
+            }
+            match groups.last_mut() {
+                Some(group)
+                    if group.first().map(|(first, _)| first / PAGED_GROUP_MESSAGES)
+                        == Some(at / PAGED_GROUP_MESSAGES) =>
+                {
+                    group.push((at, message.clone()));
+                }
+                _ => groups.push(vec![(at, message.clone())]),
+            }
+        }
+        groups.pop();
+        groups
+            .into_iter()
+            .map(|entries| {
+                PagedGroup(Arc::new(PagedEntries {
+                    entries,
+                    record: std::sync::OnceLock::new(),
+                }))
+            })
+            .collect()
+    }
+
+    impl Paged for PagedGroup {
+        fn same(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.0, &other.0)
+                || (self.0.entries.len() == other.0.entries.len()
+                    && self.0.entries.iter().zip(&other.0.entries).all(
+                        |((at, message), (other_at, other))| {
+                            at == other_at && message.ptr_eq(other)
+                        },
+                    ))
+        }
+
+        fn record(&self) -> serde_json::Result<EncodedPayload> {
+            if let Some(record) = self.0.record.get() {
+                return Ok(record.clone());
+            }
+            let parts = self
+                .0
+                .entries
+                .iter()
+                .map(|(at, message)| {
+                    let (results, cleared) = message
+                        .paged_parts()
+                        .expect("a paged group holds paged messages");
+                    Ok((
+                        *at,
+                        results,
+                        serde_json::from_str::<&RawValue>(&cleared)?.to_owned(),
+                    ))
+                })
+                .collect::<serde_json::Result<Vec<_>>>()?;
+            let json = serde_json::to_string(&PagedRecord {
+                entries: parts
+                    .iter()
+                    .map(|(at, results, cleared)| (*at, &**results, &**cleared))
+                    .collect(),
+            })?;
+            let record = EncodedPayload::from_json(json.into());
+            Ok(self.0.record.get_or_init(|| record).clone())
+        }
+    }
+
+    impl Paged for history::CodeRound {
+        fn same(&self, other: &Self) -> bool {
+            self.ptr_eq(other)
+        }
+
+        fn record(&self) -> serde_json::Result<EncodedPayload> {
+            Self::record(self)
+        }
+    }
+
+    pub(super) struct Pages<T> {
+        items: Vec<T>,
+        log: SequenceLog,
+        released: usize,
+    }
+
+    impl<T> Default for Pages<T> {
+        fn default() -> Self {
+            Self {
+                items: Vec::new(),
+                log: SequenceLog::default(),
+                released: 0,
+            }
+        }
+    }
+
+    impl<T: Paged> Pages<T> {
+        fn unchanged(&self, items: &[T], base: usize) -> usize {
+            self.items
+                .iter()
+                .zip(items)
+                .take_while(|(cached, item)| cached.same(item))
+                .count()
+                .min(self.log.len() - base)
+        }
+
+        fn page(
+            &mut self,
+            items: &[T],
+            base: usize,
+            unchanged: usize,
+            records: &mut Vec<EncodedPayload>,
+            stored: Option<&HashSet<String>>,
+        ) -> Result<Sequence> {
+            self.log
+                .sync_known(
+                    base + unchanged,
+                    items[unchanged..].iter().map(|item| {
+                        let record = item
+                            .record()
+                            .map_err(crate::durability_rt::Error::InvalidPayload)?;
+                        Ok(match stored {
+                            Some(stored) if stored.contains(record.key()) => record.reference(),
+                            _ => record,
+                        })
+                    }),
+                    stored,
+                )
+                .map_err(provider_error)?;
+            self.items.truncate(unchanged);
+            self.released = self.released.min(unchanged);
+            self.items.extend_from_slice(&items[unchanged..]);
+            records.extend(self.log.frontier().cloned());
+            Ok(self.log.sequence())
+        }
+
+        fn committed(&mut self) -> std::ops::Range<usize> {
+            let committed = self.released..self.items.len();
+            self.items[committed.clone()].iter().for_each(T::committed);
+            self.released = self.items.len();
+            self.log.release();
+            committed
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct RoundPages {
+        pages: Pages<history::CodeRound>,
+        omitted: u64,
+        skip: usize,
+        deferred: usize,
+        adopted: Option<Sequence>,
+    }
+
+    impl RoundPages {
+        fn adopt(pages: Option<&CodeCallPages>, omitted: u64) -> Result<Self> {
+            let Some(pages) = pages else {
+                return Ok(Self {
+                    omitted,
+                    ..Self::default()
+                });
+            };
+            let log = SequenceLog::resume(&pages.sequence)
+                .ok_or_else(|| provider_error("Claude code round pages are not resumable"))?;
+            assert_eq!(
+                log.len(),
+                pages.len,
+                "a resumed code round log holds its entries"
+            );
+            Ok(Self {
+                pages: Pages {
+                    items: Vec::new(),
+                    log,
+                    released: 0,
+                },
+                omitted,
+                skip: pages.skip,
+                deferred: pages.rounds(),
+                adopted: Some(pages.sequence.clone()),
+            })
+        }
+
+        fn forget(&mut self, omitted: u64) -> bool {
+            let dropped = omitted
+                .checked_sub(self.omitted)
+                .and_then(|dropped| usize::try_from(dropped).ok())
+                .filter(|dropped| *dropped <= self.deferred + self.pages.items.len());
+            let Some(dropped) = dropped else {
+                return false;
+            };
+            let deferred = dropped.min(self.deferred);
+            let held = dropped - deferred;
+            self.deferred -= deferred;
+            self.pages.items.drain(..held);
+            self.pages.released = self.pages.released.saturating_sub(held);
+            self.skip += dropped;
+            self.omitted = omitted;
+            true
+        }
+
+        fn page(
+            &mut self,
+            rounds: &[history::CodeRound],
+            omitted: u64,
+            pages: Option<&CodeCallPages>,
+            records: &mut Vec<EncodedPayload>,
+            stored: Option<&HashSet<String>>,
+        ) -> Result<(Sequence, usize)> {
+            let forgot = self.forget(omitted);
+            let adopted = pages.is_none_or(|pages| {
+                self.adopted.as_ref() == Some(&pages.sequence) && self.skip == pages.skip
             });
-            LAST.update(|last| *last = Some(Arc::clone(&template)));
-            template
+            if !forgot || !adopted || self.deferred != pages.map_or(0, CodeCallPages::rounds) {
+                *self = Self::adopt(pages, omitted)?;
+            }
+            let mut base = self.skip + self.deferred;
+            if base + self.pages.unchanged(rounds, base) < self.pages.log.floor() {
+                assert!(
+                    pages.is_none(),
+                    "an adopted code round log starts past its floor"
+                );
+                *self = Self::adopt(None, omitted)?;
+                base = 0;
+            }
+            let unchanged = self.pages.unchanged(rounds, base);
+            let sequence = self.pages.page(rounds, base, unchanged, records, stored)?;
+            assert_eq!(
+                self.pages.log.len(),
+                base + rounds.len(),
+                "a paged code round log ends with its rounds"
+            );
+            Ok((sequence, self.skip))
         }
-    };
-    let record = template.record.clone();
-    paging.template = Some(template);
-    Ok(record)
-}
 
-fn encode_snapshot(
-    snapshot: &mut Snapshot,
-    paged: bool,
-    paging: &mut Paging,
-) -> Result<EncodedState> {
-    if !paged {
-        return serde_json::value::to_raw_value(&*snapshot)
+        fn committed(&mut self) {
+            self.pages.committed();
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct CompactedLog {
+        pub(super) log: SequenceLog,
+    }
+
+    impl CompactedLog {
+        fn page(
+            &mut self,
+            tail: &mut Vec<HistoryMessage>,
+            pages: &mut Option<Sequence>,
+            records: &mut Vec<EncodedPayload>,
+            stored: Option<&HashSet<String>>,
+        ) -> Result<Option<Sequence>> {
+            if tail.is_empty() && pages.is_none() {
+                return Ok(None);
+            }
+            let base = pages.take().unwrap_or_default();
+            if self.log.sequence() != base {
+                self.log = SequenceLog::resume(&base).ok_or_else(|| {
+                    provider_error("Claude compacted history pages are not resumable")
+                })?;
+            }
+            let unchanged = self.log.len();
+            self.log
+                .sync_known(
+                    unchanged,
+                    tail.drain(..).map(|item| {
+                        let record = item
+                            .record()
+                            .map_err(crate::durability_rt::Error::InvalidPayload)?;
+                        Ok(match stored {
+                            Some(stored) if stored.contains(record.key()) => record.reference(),
+                            _ => record,
+                        })
+                    }),
+                    stored,
+                )
+                .map_err(provider_error)?;
+            records.extend(self.log.frontier().cloned());
+            let sequence = self.log.sequence();
+            *pages = Some(sequence.clone());
+            Ok(Some(sequence))
+        }
+
+        fn committed(&mut self) {
+            self.log.release();
+            if let Some(log) = self.log.forget_sealed() {
+                self.log = log;
+            }
+        }
+    }
+
+    #[derive(Default)]
+    pub(in crate::agent) struct Paging {
+        paged: Pages<PagedGroup>,
+        messages: Pages<HistoryMessage>,
+        code_calls: RoundPages,
+        pub(super) compacted: CompactedLog,
+        pending: Pages<HistoryMessage>,
+        tools: ToolIds,
+        template: Option<Arc<EncodedTemplate>>,
+        pub(super) pooled: Option<String>,
+        stored: Option<HashSet<String>>,
+    }
+
+    impl Paging {
+        pub(super) fn stored(&mut self, policy: Option<&dyn ClaudeExecutionPolicy>) {
+            if let Some(stored) = policy.and_then(ClaudeExecutionPolicy::take_stored_records) {
+                self.stored = Some(stored);
+            }
+        }
+
+        pub(super) fn committed(&mut self, index_only: bool) {
+            self.stored = None;
+            let messages = self.messages.committed();
+            self.code_calls.committed();
+            self.compacted.committed();
+            let pending = self.pending.committed();
+            self.paged.committed();
+            if index_only {
+                self.messages.items[messages]
+                    .iter()
+                    .chain(&self.pending.items[pending])
+                    .for_each(HistoryMessage::index_only);
+                self.messages
+                    .items
+                    .iter()
+                    .chain(&self.pending.items)
+                    .for_each(|message| message.load(None));
+            }
+        }
+    }
+
+    struct EncodedTemplate {
+        system: Option<Arc<Value>>,
+        tools: Vec<ClaudeToolSpec>,
+        record: EncodedPayload,
+    }
+
+    impl EncodedTemplate {
+        fn encodes(&self, prompt: &TemplatePrompt<'_>) -> bool {
+            let system = match (&self.system, prompt.system) {
+                (Some(kept), Some(system)) => Arc::ptr_eq(kept, system) || kept == system,
+                (kept, system) => kept.is_none() && system.is_none(),
+            };
+            system && self.tools.as_slice() == prompt.tools
+        }
+    }
+
+    pub(super) fn template_record(
+        prompt: &TemplatePrompt<'_>,
+        paging: &mut Paging,
+    ) -> Result<EncodedPayload> {
+        static LAST: std::sync::LazyLock<nanocode_sync::Atom<Option<Arc<EncodedTemplate>>>> =
+            std::sync::LazyLock::new(nanocode_sync::Atom::default);
+        if let Some(template) = &paging.template
+            && template.encodes(prompt)
+        {
+            return Ok(template.record.clone());
+        }
+        let template = match LAST.read(Clone::clone).filter(|last| last.encodes(prompt)) {
+            Some(last) => last,
+            None => {
+                let template = Arc::new(EncodedTemplate {
+                    system: prompt.system.cloned(),
+                    tools: prompt.tools.to_vec(),
+                    record: EncodedPayload::encode(prompt).map_err(provider_error)?,
+                });
+                LAST.update(|last| *last = Some(Arc::clone(&template)));
+                template
+            }
+        };
+        let record = template.record.clone();
+        paging.template = Some(template);
+        Ok(record)
+    }
+
+    pub(super) fn encode_snapshot(
+        snapshot: &mut Snapshot,
+        paged: bool,
+        paging: &mut Paging,
+    ) -> Result<EncodedState> {
+        if !paged {
+            return serde_json::value::to_raw_value(&*snapshot)
+                .map(|json| EncodedState {
+                    json,
+                    records: Vec::new(),
+                })
+                .map_err(provider_error);
+        }
+        let mut detached = Detached::take(&mut snapshot.conversation);
+        let encoded = paged_snapshot(snapshot, &mut detached, paging);
+        detached.restore(&mut snapshot.conversation);
+        encoded
+    }
+
+    fn paged_snapshot(
+        snapshot: &Snapshot,
+        detached: &mut Detached,
+        paging: &mut Paging,
+    ) -> Result<EncodedState> {
+        let mut records = Vec::new();
+        let conversation = detached.page(&mut records, paging, true)?;
+        let instructions = snapshot
+            .context
+            .as_ref()
+            .filter(|_| {
+                snapshot
+                    .lineage
+                    .as_ref()
+                    .is_none_or(|lineage| lineage.depth == 0)
+            })
+            .and_then(|context| context.text.as_deref())
+            .map(EncodedPayload::encode)
+            .transpose()
+            .map_err(provider_error)?;
+        let template = snapshot
+            .context
+            .as_ref()
+            .and_then(|context| context.prefix.as_ref())
+            .map(|prefix| {
+                let template = template_record(
+                    &TemplatePrompt {
+                        system: prefix.system.as_ref(),
+                        tools: &prefix.tools,
+                    },
+                    paging,
+                )?;
+                crate::durability::keep_prefix(template.key(), prefix);
+                Ok::<_, NanocodeError>(template)
+            })
+            .transpose()?;
+        let inner = serde_json::value::to_raw_value(snapshot).map_err(provider_error)?;
+        let json = serde_json::value::to_raw_value(&PagedSnapshot {
+            provider: &snapshot.provider,
+            version: PAGED_VERSION,
+            conversation,
+            instructions: instructions.as_ref().map(EncodedPayload::reference),
+            template: template.as_ref().map(EncodedPayload::reference),
+            snapshot: &inner,
+        })
+        .map_err(provider_error)?;
+        records.extend(instructions);
+        records
+            .extend(template.filter(|template| paging.pooled.as_deref() != Some(template.key())));
+        Ok(EncodedState { json, records })
+    }
+
+    fn paged_cursor(
+        cursor: &Cursor,
+        detached: &mut Detached,
+        pending: &[HistoryMessage],
+        prompt: &TemplatePrompt<'_>,
+        paging: &mut Paging,
+    ) -> Result<EncodedState> {
+        let mut records = Vec::new();
+        let conversation = detached.page(&mut records, paging, false)?;
+        let unchanged = paging.pending.unchanged(pending, 0);
+        let pending =
+            paging
+                .pending
+                .page(pending, 0, unchanged, &mut records, paging.stored.as_ref())?;
+        let template = template_record(prompt, paging)?;
+        let inner = serde_json::value::to_raw_value(cursor).map_err(provider_error)?;
+        let json = serde_json::value::to_raw_value(&PagedCursor {
+            version: PAGED_VERSION,
+            conversation,
+            pending,
+            template: template.reference(),
+            cursor: &inner,
+        })
+        .map_err(provider_error)?;
+        if paging.pooled.as_deref() != Some(template.key()) {
+            records.push(template);
+        }
+        Ok(EncodedState { json, records })
+    }
+
+    fn pending_shared(cursor: &Cursor) -> (Option<u32>, usize) {
+        let shared = cursor
+            .snapshot
+            .conversation
+            .messages
+            .iter()
+            .zip(&cursor.pending)
+            .take_while(|(committed, pending)| committed.ptr_eq(pending))
+            .count();
+        let base = u32::try_from(shared).ok().filter(|base| *base > 0);
+        let skipped = base.map_or(0, |_| shared);
+        assert!(
+            skipped <= cursor.pending.len(),
+            "a pending base is a prefix of the pending list"
+        );
+        assert!(
+            skipped <= cursor.snapshot.conversation.messages.len(),
+            "a pending base is a prefix of the conversation"
+        );
+        (base, skipped)
+    }
+
+    pub(super) fn encode_cursor(
+        cursor: &mut Cursor,
+        paged: bool,
+        paging: &mut Paging,
+    ) -> Result<EncodedState> {
+        let (base, skipped) = pending_shared(cursor);
+        if paged {
+            let mut detached = Detached::take(&mut cursor.snapshot.conversation);
+            let pending = std::mem::take(&mut cursor.pending);
+            let system = cursor.template.system.take();
+            let tools = std::mem::take(&mut cursor.template.tools);
+            let prompt = TemplatePrompt {
+                system: system.as_ref(),
+                tools: &tools,
+            };
+            cursor.pending_base = base;
+            let unshared = pending.get(skipped..).unwrap_or_default();
+            let encoded = paged_cursor(cursor, &mut detached, unshared, &prompt, paging);
+            cursor.pending_base = None;
+            detached.restore(&mut cursor.snapshot.conversation);
+            cursor.pending = pending;
+            cursor.template.system = system;
+            cursor.template.tools = tools;
+            return encoded;
+        }
+        let pending = std::mem::take(&mut cursor.pending);
+        cursor.pending = pending.get(skipped..).unwrap_or_default().to_vec().into();
+        cursor.pending_base = base;
+        let encoded = serde_json::value::to_raw_value(&*cursor);
+        cursor.pending = pending;
+        cursor.pending_base = None;
+        encoded
             .map(|json| EncodedState {
                 json,
                 records: Vec::new(),
             })
-            .map_err(provider_error);
+            .map_err(provider_error)
     }
-    let mut detached = Detached::take(&mut snapshot.conversation);
-    let encoded = paged_snapshot(snapshot, &mut detached, paging);
-    detached.restore(&mut snapshot.conversation);
-    encoded
 }
 
-fn paged_snapshot(
-    snapshot: &Snapshot,
-    detached: &mut Detached,
-    paging: &mut Paging,
-) -> Result<EncodedState> {
-    let mut records = Vec::new();
-    let conversation = detached.page(&mut records, paging, true)?;
-    let instructions = snapshot
-        .context
-        .as_ref()
-        .filter(|_| {
-            snapshot
-                .lineage
-                .as_ref()
-                .is_none_or(|lineage| lineage.depth == 0)
-        })
-        .and_then(|context| context.text.as_deref())
-        .map(EncodedPayload::encode)
-        .transpose()
-        .map_err(provider_error)?;
-    let template = snapshot
-        .context
-        .as_ref()
-        .and_then(|context| context.prefix.as_ref())
-        .map(|prefix| {
-            let template = template_record(
-                &TemplatePrompt {
-                    system: prefix.system.as_ref(),
-                    tools: &prefix.tools,
-                },
-                paging,
-            )?;
-            crate::durability::keep_prefix(template.key(), prefix);
-            Ok::<_, NanocodeError>(template)
-        })
-        .transpose()?;
-    let inner = serde_json::value::to_raw_value(snapshot).map_err(provider_error)?;
-    let json = serde_json::value::to_raw_value(&PagedSnapshot {
-        provider: &snapshot.provider,
-        version: PAGED_VERSION,
-        conversation,
-        instructions: instructions.as_ref().map(EncodedPayload::reference),
-        template: template.as_ref().map(EncodedPayload::reference),
-        snapshot: &inner,
+fn settlement_of(result: &Result<TurnResult>, last: Option<&HistoryMessage>) -> Result<Settlement> {
+    Ok(match result {
+        Ok(result) => Settlement::Complete(turn_output(result, last)?),
+        Err(NanocodeError::TurnCancelled) => Settlement::Cancel,
+        Err(error @ NanocodeError::TurnStopped) => Settlement::FailAttempt(error.to_string()),
+        Err(NanocodeError::Response(error)) if error.retryable() => {
+            Settlement::FailAttempt(error.to_string())
+        }
+        Err(error) => Settlement::Fail(error.to_string()),
     })
-    .map_err(provider_error)?;
-    records.extend(instructions);
-    records.extend(template.filter(|template| paging.pooled.as_deref() != Some(template.key())));
-    Ok(EncodedState { json, records })
-}
-
-fn paged_cursor(
-    cursor: &Cursor,
-    detached: &mut Detached,
-    pending: &[HistoryMessage],
-    prompt: &TemplatePrompt<'_>,
-    paging: &mut Paging,
-) -> Result<EncodedState> {
-    let mut records = Vec::new();
-    let conversation = detached.page(&mut records, paging, false)?;
-    let unchanged = paging.pending.unchanged(pending, 0);
-    let pending =
-        paging
-            .pending
-            .page(pending, 0, unchanged, &mut records, paging.stored.as_ref())?;
-    let template = template_record(prompt, paging)?;
-    let inner = serde_json::value::to_raw_value(cursor).map_err(provider_error)?;
-    let json = serde_json::value::to_raw_value(&PagedCursor {
-        version: PAGED_VERSION,
-        conversation,
-        pending,
-        template: template.reference(),
-        cursor: &inner,
-    })
-    .map_err(provider_error)?;
-    if paging.pooled.as_deref() != Some(template.key()) {
-        records.push(template);
-    }
-    Ok(EncodedState { json, records })
-}
-
-fn encode_cursor(cursor: &mut Cursor, paged: bool, paging: &mut Paging) -> Result<EncodedState> {
-    if paged {
-        let mut detached = Detached::take(&mut cursor.snapshot.conversation);
-        let pending = std::mem::take(&mut cursor.pending);
-        let system = cursor.template.system.take();
-        let tools = std::mem::take(&mut cursor.template.tools);
-        let prompt = TemplatePrompt {
-            system: system.as_ref(),
-            tools: &tools,
-        };
-        let encoded = paged_cursor(cursor, &mut detached, &pending, &prompt, paging);
-        detached.restore(&mut cursor.snapshot.conversation);
-        cursor.pending = pending;
-        cursor.template.system = system;
-        cursor.template.tools = tools;
-        return encoded;
-    }
-    let shared = cursor
-        .snapshot
-        .conversation
-        .messages
-        .iter()
-        .zip(&cursor.pending)
-        .take_while(|(committed, pending)| committed.ptr_eq(pending))
-        .count();
-    let base = u32::try_from(shared).ok().filter(|base| *base > 0);
-    let pending = std::mem::take(&mut cursor.pending);
-    cursor.pending = pending[base.map_or(0, |_| shared)..].to_vec();
-    cursor.pending_base = base;
-    let encoded = serde_json::value::to_raw_value(&*cursor);
-    cursor.pending = pending;
-    cursor.pending_base = None;
-    encoded
-        .map(|json| EncodedState {
-            json,
-            records: Vec::new(),
-        })
-        .map_err(provider_error)
 }
 
 fn turn_output(result: &TurnResult, last: Option<&HistoryMessage>) -> Result<Box<RawValue>> {
@@ -2165,6 +3940,7 @@ pub fn decode_checkpoint(checkpoint: Value) -> Result<ClaudeCheckpointView> {
 /// the whole conversation: opening a stored session asks for it first, and
 /// on a session of thousands of messages the full round trip took as long
 /// as the rest of the open.
+#[cfg(not(nanocode_gates_only))]
 pub fn checkpoint_thinking(checkpoint: &Value) -> Result<Thinking> {
     let invalid = |message: String| NanocodeError::InvalidCheckpoint(message);
     if checkpoint.get("provider").and_then(Value::as_str) != Some("claude")
@@ -2368,6 +4144,83 @@ fn unavailable(name: &str, tools: &[ClaudeToolSpec]) -> String {
     format!("<tool_use_error>Error: No such tool available: {name}{hint}</tool_use_error>")
 }
 
+impl ClaudeBuilder {
+    pub(crate) fn folded_standing(mut self, standing: crate::durability::Standing) -> Self {
+        if crate::sim::mutated(crate::sim::Mutation::StandingUnrestored) {
+            return self;
+        }
+        let Some(snapshot) = self.restored.as_mut() else {
+            return self;
+        };
+        let crate::durability::Standing {
+            course,
+            effort_pin,
+            active_context_tokens,
+            tokens_anchor,
+            suppressed,
+            rapid_compactions,
+            rounds_since_compaction,
+            tasks,
+            code_rounds,
+            code_omitted,
+        } = standing;
+        snapshot.tasks = tasks;
+        let conversation = &mut snapshot.conversation;
+        conversation.effort_pin = effort_pin;
+        conversation.fallback_latch = course.fallback_latch;
+        conversation.escalated = course.escalated;
+        conversation.summary_refused = course.summary_refused
+            && !crate::sim::mutated(crate::sim::Mutation::SummaryRefusalForgotten);
+        if let Some(tokens) = active_context_tokens {
+            conversation.active_context_tokens = tokens;
+        }
+        conversation.auto_compaction_suppressed |= suppressed;
+        if !crate::sim::mutated(crate::sim::Mutation::CompactionPaceUnrestored) {
+            conversation.rapid_compactions = rapid_compactions;
+            conversation.rounds_since_compaction = rounds_since_compaction;
+        }
+        if !crate::sim::mutated(crate::sim::Mutation::TokensAnchorUnrestored) {
+            conversation.tokens_anchor = tokens_anchor;
+        }
+        conversation.tool_error_streak = course.tool_error_streak;
+        conversation.code_calls = code_rounds
+            .into_iter()
+            .map(history::CodeRound::from)
+            .collect();
+        conversation.code_calls_omitted_rounds = code_omitted;
+        self
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn fresh_tasks(tasks: &Value) -> bool {
+    crate::tools::tasks::ClaudeTasks::new()
+        .snapshot()
+        .is_ok_and(|fresh| fresh == *tasks)
+}
+
+#[cfg(target_family = "wasm")]
+const fn fresh_tasks(_: &Value) -> bool {
+    true
+}
+
+impl State {
+    pub(super) fn course(&self, conversation: &Conversation) -> crate::durability::ClaudeCourse {
+        crate::durability::ClaudeCourse {
+            fallback_latch: conversation.fallback_latch.clone(),
+            escalated: conversation.escalated,
+            tool_error_streak: conversation.tool_error_streak,
+            summary_refused: self.summary_refused.load(Ordering::SeqCst),
+        }
+    }
+
+    pub(super) fn standing_tasks(&self) -> Result<Option<(bool, Value)>> {
+        Ok(self
+            .task_snapshot()?
+            .map(|tasks| (fresh_tasks(&tasks), tasks)))
+    }
+}
+
 #[cfg(test)]
 mod thinking_tests {
     use super::*;
@@ -2440,7 +4293,7 @@ mod scan_tests {
             let block: ContentBlock = serde_json::from_value(block.clone()).unwrap();
             let json = serde_json::to_string(&block).unwrap();
             assert_eq!(
-                serializes_str_containing(&block, needle),
+                serializes_str_containing(&block, &memchr::memmem::Finder::new(needle)),
                 json.contains(needle),
                 "{json}"
             );
@@ -2523,7 +4376,7 @@ mod compacted_tests {
                     .push(compacted_message(turn, index));
             }
             encode_snapshot(&mut snapshot, true, &mut paging).unwrap();
-            paging.committed();
+            paging.committed(false);
             let held = held_compacted_bytes(&snapshot, &paging);
             assert!(
                 held <= 64 * 1024,
@@ -2549,13 +4402,13 @@ mod compacted_tests {
                 snapshot.conversation.compacted.push(message);
             }
             let encoded = encode_snapshot(&mut snapshot, true, &mut paging).unwrap();
-            let mut records: Vec<nanocode_durability::StoreRecord> = Vec::new();
+            let mut records: Vec<crate::durability_rt::StoreRecord> = Vec::new();
             for mut record in encoded.records {
                 record.stage(&mut records);
             }
             staged.extend(records.into_iter().map(|record| record.key));
             last = Some(encoded.json);
-            paging.committed();
+            paging.committed(false);
         }
         let sequence = snapshot.conversation.compacted_pages.clone().unwrap();
         assert!(snapshot.conversation.compacted.is_empty());
@@ -2579,8 +4432,10 @@ mod compacted_tests {
             ContinuationPages {
                 messages: Vec::new(),
                 code_calls: None,
+                code_call_pages: None,
                 compacted: None,
                 compacted_pages: Some(sequence.clone()),
+                admits: None,
             },
         )
         .unwrap();
@@ -2611,7 +4466,7 @@ mod compacted_tests {
                 snapshot.conversation.compacted.push(message);
             }
             encode_snapshot(snapshot, paged, paging).unwrap();
-            paging.committed();
+            paging.committed(false);
         }
         added
     }

@@ -1,4 +1,4 @@
-use nanocode_home::SessionEnvironment;
+pub use nanocode_home::SessionEnvironment;
 use serde::Serialize;
 use std::{
     ffi::OsString,
@@ -26,6 +26,8 @@ pub struct ExecCommand {
     pub caller: Option<String>,
     pub output_token_budget: Option<usize>,
     pub min_wait_ms: Option<u64>,
+    pub session: Option<SessionEnvironment>,
+    pub task: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -57,7 +59,21 @@ impl ExecCommand {
             caller: None,
             output_token_budget: None,
             min_wait_ms: None,
+            session: None,
+            task: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_session(mut self, session: SessionEnvironment) -> Self {
+        self.session = Some(session);
+        self
+    }
+
+    #[must_use]
+    pub fn with_task(mut self, task: String) -> Self {
+        self.task = Some(task);
+        self
     }
 
     #[must_use]
@@ -165,6 +181,9 @@ pub trait ShellExecutor: Send + Sync {
     ) -> ProcessFuture<'a, ExecCommandResult>;
     fn write_stdin(&self, request: WriteStdin) -> ProcessFuture<'_, ExecCommandResult>;
     fn terminate_all(&self) -> ProcessFuture<'_, ()>;
+    fn terminate(&self, _session_id: i64, _caller: Option<String>) -> ProcessFuture<'_, ()> {
+        Box::pin(async {})
+    }
     fn running(&self) -> Vec<RunningProcess> {
         Vec::new()
     }
@@ -254,6 +273,17 @@ pub trait FileHost: Send + Sync {
         contents: &'a str,
     ) -> ProcessFuture<'a, Result<(), String>>;
     fn remove<'a>(&'a self, path: &'a Path) -> ProcessFuture<'a, Result<(), String>>;
+    fn append<'a>(
+        &'a self,
+        path: &'a Path,
+        contents: &'a str,
+    ) -> ProcessFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let mut full = self.read(path).await?.unwrap_or_default();
+            full.push_str(contents);
+            self.write(path, &full).await
+        })
+    }
     fn read_bytes<'a>(
         &'a self,
         path: &'a Path,

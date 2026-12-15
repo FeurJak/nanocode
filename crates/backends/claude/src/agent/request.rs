@@ -1,6 +1,229 @@
 use super::*;
 use serde_json::json;
 
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn emit_model_call_completed(
+    state: &State,
+    events: Option<&AgentEventPublisher>,
+    index: u32,
+    started: nanocode_platform::Instant,
+    response: &crate::MessageResponse,
+    attempt: u32,
+    first_event: u64,
+    first_output: Option<u64>,
+    dispatch: Option<u64>,
+    mut timing: telemetry::CallTiming,
+    thread: Option<ThreadMode>,
+    hedge: HedgeOutcome,
+    speed: Option<crate::Speed>,
+    tool_results: &[String],
+) {
+    let Some(events) = events else { return };
+    let duration_ns =
+        u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX);
+    timing.total_ns = duration_ns;
+    telemetry::record_model_response(
+        &nanocode_trace::Span::current(),
+        response,
+        &telemetry::ModelCallTiming {
+            attempt,
+            first_event_ns: first_event,
+            first_output_ns: first_output,
+            dispatch_ns: dispatch,
+        },
+    );
+    let input_tokens = response
+        .usage
+        .input_tokens
+        .saturating_add(response.usage.cache_read_input_tokens)
+        .saturating_add(response.usage.cache_creation_input_tokens);
+    state.emit(
+        events,
+        AgentEventKind::ModelCallCompleted,
+        event::ModelCallCompleted {
+            call_index: index.saturating_add(1),
+            model: &response.model,
+            response_id: &response.id,
+            attempt,
+            connection_generation: 0,
+            status: response.stop_reason.unwrap_or(StopReason::Unknown),
+            duration_ns,
+            time_to_first_event_ns: first_event,
+            time_to_first_output_ns: first_output,
+            time_to_dispatch_ns: dispatch,
+            tool_calls: response
+                .content
+                .iter()
+                .filter(|block| matches!(block, ContentBlock::ToolUse { .. }))
+                .count(),
+            usage: event::ModelCallUsage {
+                input_tokens,
+                input_tokens_details: event::InputTokensDetails {
+                    cached_tokens: response.usage.cache_read_input_tokens,
+                    cache_write_tokens: response.usage.cache_creation_input_tokens,
+                },
+                output_tokens: response.usage.output_tokens,
+                output_tokens_details: (response.usage.reasoning_output_tokens > 0).then_some(
+                    event::OutputTokensDetails {
+                        reasoning_tokens: response.usage.reasoning_output_tokens,
+                    },
+                ),
+                total_tokens: input_tokens.saturating_add(response.usage.output_tokens),
+                estimated_cost_nano_usd: state
+                    .call_cost(&response.model, &response.usage, speed)
+                    .map(|cost| cost.amount().nano_usd()),
+            },
+            speed: match speed {
+                Some(crate::Speed::Fast) => "fast",
+                Some(crate::Speed::Standard) | None => "standard",
+            },
+            timing,
+            message_thread: thread.map(|mode| event::MessageThread {
+                mode: mode.as_str(),
+                create_reason: mode.create_reason().map(CreateReason::as_str),
+            }),
+            hedge,
+            tool_results,
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn process_stream_event(
+    state: &State,
+    events: Option<&AgentEventPublisher>,
+    index: u32,
+    started: nanocode_platform::Instant,
+    next: Option<std::result::Result<StreamEvent, ClaudeError>>,
+    pipeline: &mut telemetry::CallPipeline,
+    first_event: &mut Option<u64>,
+    first_output: &mut Option<u64>,
+    response_completed_ns: &mut Option<u64>,
+    recovery: &mut Option<ServerRecovery>,
+    shown: &mut Option<String>,
+    message_id: &mut Option<String>,
+    thinking_item: &mut Option<(usize, String)>,
+    tool_blocks: &mut HashMap<usize, (String, String)>,
+    accumulator: &mut Option<MessageAccumulator>,
+) -> Option<std::result::Result<crate::MessageResponse, ClaudeError>> {
+    let event = match next {
+        Some(Ok(event)) => event,
+        Some(Err(error)) => return Some(Err(error)),
+        None => return Some(Err(ClaudeError::IncompleteStream)),
+    };
+    let elapsed_ns =
+        || u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX);
+    pipeline.event_count = pipeline.event_count.saturating_add(1);
+    if first_event.is_none() {
+        *first_event = Some(elapsed_ns());
+    }
+    if let Some(recovery) = recovery.as_mut() {
+        recovery.observe(&event);
+    }
+    if let StreamEvent::MessageStart { message } = &event {
+        *message_id = Some(shown.get_or_insert_with(|| message.id.clone()).clone());
+    }
+    if let StreamEvent::ContentBlockStart {
+        index: block,
+        content_block: ContentBlock::ToolUse { id, name, .. },
+    } = &event
+        && state.tool_input_deltas
+    {
+        tool_blocks.insert(*block, (id.clone(), name.clone()));
+    }
+    let delta = match &event {
+        StreamEvent::ContentBlockStart {
+            index: block,
+            content_block: ContentBlock::Thinking { thinking, .. },
+        } if !thinking.is_empty() => {
+            Some((AgentEventKind::ReasoningSummaryDelta, *block, thinking))
+        }
+        StreamEvent::ContentBlockDelta {
+            index: block,
+            delta: ContentDelta::TextDelta { text },
+        } if !text.is_empty() => Some((AgentEventKind::AssistantDelta, *block, text)),
+        StreamEvent::ContentBlockDelta {
+            index: block,
+            delta: ContentDelta::ThinkingDelta { thinking },
+        } if !thinking.is_empty() => {
+            Some((AgentEventKind::ReasoningSummaryDelta, *block, thinking))
+        }
+        StreamEvent::ContentBlockDelta {
+            index: block,
+            delta: ContentDelta::InputJsonDelta { partial_json },
+        } if !partial_json.is_empty() && tool_blocks.contains_key(block) => {
+            Some((AgentEventKind::ToolInputDelta, *block, partial_json))
+        }
+        _ => None,
+    };
+    if let Some((kind, block, text)) = delta {
+        let model_elapsed_ns = elapsed_ns();
+        first_output.get_or_insert(model_elapsed_ns);
+        if let Some(events) = events {
+            if kind == AgentEventKind::ReasoningSummaryDelta
+                && let Some(id) = message_id.as_ref()
+                && thinking_item
+                    .as_ref()
+                    .is_none_or(|(cached, _)| *cached != block)
+            {
+                *thinking_item = Some((block, format!("{id}:thinking:{block}")));
+            }
+            let tool = (kind == AgentEventKind::ToolInputDelta)
+                .then(|| tool_blocks.get(&block))
+                .flatten();
+            let item_id = match (kind, thinking_item.as_ref()) {
+                (AgentEventKind::ToolInputDelta, _) => None,
+                (AgentEventKind::ReasoningSummaryDelta, Some((_, item))) => Some(item.as_str()),
+                _ => message_id.as_deref(),
+            };
+            let emit_started = nanocode_platform::now();
+            let _ = events.emit_text_delta(
+                kind,
+                TextDeltaRef {
+                    model_call_index: index.saturating_add(1),
+                    item_id: item_id.map(std::borrow::Cow::Borrowed),
+                    call_id: tool.map(|(id, _)| std::borrow::Cow::Borrowed(id.as_str())),
+                    tool: tool.map(|(_, name)| std::borrow::Cow::Borrowed(name.as_str())),
+                    phase: None,
+                    text: std::borrow::Cow::Borrowed(text),
+                    model_elapsed_ns: Some(model_elapsed_ns),
+                },
+                None,
+            );
+            pipeline.display_delta_emit_ns = pipeline
+                .display_delta_emit_ns
+                .saturating_add(telemetry::elapsed_ns(emit_started));
+            pipeline.display_delta_count = pipeline.display_delta_count.saturating_add(1);
+            pipeline.display_delta_bytes = pipeline
+                .display_delta_bytes
+                .saturating_add(u64::try_from(text.len()).unwrap_or(u64::MAX));
+        }
+    }
+    let pushed = match accumulator.as_mut() {
+        Some(accumulator) => accumulator.push(event),
+        None => MessageAccumulator::new(event).map(|started| {
+            *accumulator = Some(started);
+            false
+        }),
+    };
+    match pushed {
+        Err(error) => Some(Err(error)),
+        Ok(true) => {
+            *response_completed_ns = Some(elapsed_ns());
+            let collect_started = nanocode_platform::now();
+            let collected = accumulator.take().map_or(
+                Err(ClaudeError::IncompleteStream),
+                MessageAccumulator::finish,
+            );
+            pipeline.collect_ns = telemetry::elapsed_ns(collect_started);
+            Some(collected)
+        }
+        Ok(false) => None,
+    }
+}
+
 pub(super) fn request_response<'a>(
     state: &'a State,
     messages: &'a [HistoryMessage],
@@ -19,77 +242,40 @@ pub(super) fn request_response<'a>(
                          first_event: u64,
                          first_output: Option<u64>,
                          dispatch: Option<u64>,
-                         mut timing: telemetry::CallTiming,
+                         timing: telemetry::CallTiming,
                          thread: Option<ThreadMode>,
                          hedge: HedgeOutcome,
-                         speed: Option<crate::Speed>| {
-            let Some(events) = events else { return };
-            let duration_ns = elapsed_ns();
-            timing.total_ns = duration_ns;
-            telemetry::record_model_response(
-                &nanocode_trace::Span::current(),
-                response,
-                &telemetry::ModelCallTiming {
-                    attempt,
-                    first_event_ns: first_event,
-                    first_output_ns: first_output,
-                    dispatch_ns: dispatch,
-                },
-            );
-
-            let input_tokens = response
-                .usage
-                .input_tokens
-                .saturating_add(response.usage.cache_read_input_tokens)
-                .saturating_add(response.usage.cache_creation_input_tokens);
-            state.emit(
+                         speed: Option<crate::Speed>,
+                         tool_results: &[String]| {
+            emit_model_call_completed(
+                state,
                 events,
-                AgentEventKind::ModelCallCompleted,
-                event::ModelCallCompleted {
-                    call_index: index.saturating_add(1),
-                    model: &response.model,
-                    response_id: &response.id,
-                    attempt,
-                    connection_generation: 0,
-                    status: response.stop_reason.unwrap_or(StopReason::Unknown),
-                    duration_ns,
-                    time_to_first_event_ns: first_event,
-                    time_to_first_output_ns: first_output,
-                    time_to_dispatch_ns: dispatch,
-                    tool_calls: response
-                        .content
-                        .iter()
-                        .filter(|block| matches!(block, ContentBlock::ToolUse { .. }))
-                        .count(),
-                    usage: event::ModelCallUsage {
-                        input_tokens,
-                        input_tokens_details: event::InputTokensDetails {
-                            cached_tokens: response.usage.cache_read_input_tokens,
-                            cache_write_tokens: response.usage.cache_creation_input_tokens,
-                        },
-                        output_tokens: response.usage.output_tokens,
-                        total_tokens: input_tokens.saturating_add(response.usage.output_tokens),
-                        estimated_cost_nano_usd: state
-                            .call_cost(&response.model, &response.usage, speed)
-                            .map(|cost| cost.amount().nano_usd()),
-                    },
-                    speed: match speed {
-                        Some(crate::Speed::Fast) => "fast",
-                        Some(crate::Speed::Standard) | None => "standard",
-                    },
-                    timing,
-                    message_thread: thread.map(|mode| event::MessageThread {
-                        mode: mode.as_str(),
-                        create_reason: mode.create_reason().map(CreateReason::as_str),
-                    }),
-                    hedge,
-                },
+                index,
+                started,
+                response,
+                attempt,
+                first_event,
+                first_output,
+                dispatch,
+                timing,
+                thread,
+                hedge,
+                speed,
+                tool_results,
             );
+        };
+        let cache_key = if crate::sim::mutated(crate::sim::Mutation::OpenAiForkChangesCacheKey)
+            || state.conversation_id.is_empty()
+        {
+            state.session_id.as_str()
+        } else {
+            state.conversation_id.as_str()
         };
         let client = state
             .client
             .restore_wire_profile(context.wire_profile)
-            .for_session(&state.session_id);
+            .for_session(&state.session_id)
+            .with_prompt_cache_key(cache_key);
         let mut request = context
             .template
             .cloned()
@@ -111,30 +297,24 @@ pub(super) fn request_response<'a>(
         }
         request.tool_choice = context.force_text.then(|| json!({"type":"none"}));
 
-        let (cleared, floors) = state
-            .wire_cleared(messages, &suffix, request.effort_updates)
-            .await?;
-        let (mut sent, kept) = images::evict_images(
-            request_images(&state.model, state.context_window_tokens),
-            cleared,
-        );
-        let kept = if kept.iter().any(Option::is_some) {
-            kept
-        } else {
-            floors
-        };
-        request
-            .cache_floors_editing(
-                state.wire_cache.layout(&sent),
-                &mut sent,
-                kept,
-                client.uses_subscription(),
-                |message: &mut HistoryMessage, edit| edit(&mut message.make_mut()),
+        let cleared = state
+            .wire_cleared(
+                messages,
+                context.stamp,
+                &suffix,
+                request.effort_updates,
+                request.cache_control.as_ref(),
             )
-            .map_err(provider_error)?;
-        request
-            .cache_prefix_with(state.wire_cache.layout(&sent), client.uses_subscription())
-            .map_err(provider_error)?;
+            .await?;
+        images::hydrate_blob_sizes(&state.images, &cleared.sent, &state.blob_sizes).await?;
+        let render = state.render(
+            &request.model,
+            context
+                .wire_profile
+                .map_or_else(|| client.wire_profile(), crate::FrozenWireProfile::view),
+        );
+        let (mut sent, mut wire, mut imaged) = render.wire(&mut request, cleared, true)?;
+        state.sync_wire_lineage(&sent);
         telemetry::record_prompt(
             &nanocode_trace::Span::current(),
             &request,
@@ -145,9 +325,6 @@ pub(super) fn request_response<'a>(
         if cancel.is_cancelled() && context.effect.is_none() {
             return Err(NanocodeError::TurnCancelled.into());
         }
-        let mut wire = client
-            .prepare_cached_wire(&request, &sent, true, Some(&state.wire_cache))
-            .map_err(provider_error)?;
         let needs_upgrade = state.code_only && !durable::is_code_only_catalog(&request.tools);
 
         let mut journal = context.journal;
@@ -192,6 +369,7 @@ pub(super) fn request_response<'a>(
             ),
             Step::Replay(value) => {
                 let response = serde_json::from_value(value).map_err(durable::recovery_error)?;
+                let carried = intact_tool_results(&sent);
                 completed(
                     &response,
                     0,
@@ -205,12 +383,18 @@ pub(super) fn request_response<'a>(
                     None,
                     HedgeOutcome::Unneeded,
                     None,
+                    &carried,
                 );
                 return Ok(ResponseOutcome {
                     hedge: HedgeOutcome::Unneeded,
                     message: response,
+                    record: None,
                     upgrade: None,
                     replayed: true,
+                    duration_ns: None,
+                    attempt: None,
+                    time_to_first_event_ns: None,
+                    time_to_first_output_ns: None,
                 });
             }
             Step::Execute if needs_upgrade => {
@@ -236,31 +420,17 @@ pub(super) fn request_response<'a>(
         if let Some(upgrade) = &upgrade {
             request.tools = upgrade.code_only_tools.clone();
             suffix.push(Message::text(Role::User, &upgrade.notice).into());
-            let (cleared, floors) = state
-                .wire_cleared(messages, &suffix, request.effort_updates)
-                .await?;
-            let kept;
-            (sent, kept) = images::evict_images(
-                request_images(&state.model, state.context_window_tokens),
-                cleared,
-            );
-            let kept = if kept.iter().any(Option::is_some) {
-                kept
-            } else {
-                floors
-            };
-            request
-                .cache_floors_editing(
-                    state.wire_cache.layout(&sent),
-                    &mut sent,
-                    kept,
-                    client.uses_subscription(),
-                    |message: &mut HistoryMessage, edit| edit(&mut message.make_mut()),
+            let cleared = state
+                .wire_cleared(
+                    messages,
+                    None,
+                    &suffix,
+                    request.effort_updates,
+                    request.cache_control.as_ref(),
                 )
-                .map_err(provider_error)?;
-            wire = client
-                .prepare_cached_wire(&request, &sent, true, Some(&state.wire_cache))
-                .map_err(provider_error)?;
+                .await?;
+            (sent, wire, imaged) = render.wire(&mut request, cleared, false)?;
+            state.sync_wire_lineage(&sent);
 
             recovery = Some(ServerRecovery {
                 retirement_notice: Some(upgrade.notice.clone()),
@@ -270,6 +440,7 @@ pub(super) fn request_response<'a>(
                 && let Step::Replay(value) = effect.begin_model(&wire, Vec::new()).await?
             {
                 let response = serde_json::from_value(value).map_err(durable::recovery_error)?;
+                let carried = intact_tool_results(&sent);
                 completed(
                     &response,
                     0,
@@ -283,29 +454,70 @@ pub(super) fn request_response<'a>(
                     None,
                     HedgeOutcome::Unneeded,
                     None,
+                    &carried,
                 );
                 return Ok(ResponseOutcome {
                     hedge: HedgeOutcome::Unneeded,
                     message: response,
+                    record: None,
                     upgrade: Some(upgrade.clone()),
                     replayed: true,
+                    duration_ns: None,
+                    attempt: None,
+                    time_to_first_event_ns: None,
+                    time_to_first_output_ns: None,
                 });
             }
         }
 
-        let inlined = images::inline_images(&state.images, &sent).await?;
+        let inlined = match imaged {
+            true => images::inline_images(&state.images, &sent).await?,
+            false => None,
+        };
         if let Some(inlined) = &inlined {
-            wire = client
-                .prepare_cached_wire(&request, inlined, true, Some(&state.wire_cache))
+            wire = render.body_fresh(&request, inlined)?;
+        }
+        if crate::sim::request_bodies_verified() {
+            let outgoing = inlined.as_deref().unwrap_or(&sent);
+            let assembled = render
+                .body_fresh(&request, outgoing)?
+                .resolved()
+                .await
                 .map_err(provider_error)?;
+            let written = wire.resolved().await.map_err(provider_error)?;
+            if written.body() != assembled.body() {
+                return Err(provider_error(
+                    "a planned request body differs from the assembled bytes",
+                )
+                .into());
+            }
+            if written.durable_input().map_err(provider_error)?.get()
+                != assembled.durable_input().map_err(provider_error)?.get()
+            {
+                return Err(provider_error(
+                    "a planned request body durable input differs from the assembled input",
+                )
+                .into());
+            }
+            if written.wire_digests() != assembled.wire_digests() {
+                return Err(provider_error(
+                    "a planned request body digests differ from the assembled digests",
+                )
+                .into());
+            }
+        }
+        if crate::sim::mutated(crate::sim::Mutation::BufferRequestBody) {
+            wire = wire.resolved().await.map_err(provider_error)?;
         }
         let request = Arc::new(request);
         let sent = Arc::new(sent);
+        state.recycle_wire(&sent);
         let outgoing = inlined.as_deref().unwrap_or(&sent);
-        let thread = state
-            .message_thread
-            .as_ref()
-            .filter(|_| context.threaded && !client.uses_subscription());
+        let thread = state.message_thread.as_ref().filter(|_| {
+            context.threaded
+                && !client.uses_subscription()
+                && !crate::openai_responses::is_openai_model(&request.model)
+        });
         let max_attempts = if context.disable_tools { 3 } else { 11 };
         let mut attempt = 0;
         let mut waited = Duration::ZERO;
@@ -339,9 +551,27 @@ pub(super) fn request_response<'a>(
                     let turn = thread
                         .read(|thread| thread.plan(&request, outgoing, nanocode_platform::now()))
                         .map_err(provider_error)?;
-                    client
-                        .attach_thread(&mut wire, &request, outgoing, &turn)
-                        .map_err(provider_error)?;
+                    // A continuation writes its new messages whole, so the ones only indexed
+                    // are read for it; a creation plans the conversation from its records.
+                    let loaded = match turn.mode() {
+                        ThreadMode::Continue => state
+                            .load_stored(turn.new_messages(outgoing))
+                            .await
+                            .map_err(|error| ResponseFailure {
+                                error,
+                                recovery: None,
+                            })?,
+                        _ => Vec::new(),
+                    };
+                    let attached = client.attach_thread(
+                        &mut wire,
+                        &request,
+                        outgoing,
+                        &turn,
+                        Some(&state.wire_cache),
+                    );
+                    State::unload_stored(loaded);
+                    attached.map_err(provider_error)?;
                     if let ThreadMode::Create(reason) = turn.mode() {
                         nanocode_trace::debug!(
                             target: "nanocode_claude",
@@ -415,27 +645,17 @@ pub(super) fn request_response<'a>(
                 result = opening.instrument(attempt_span.clone()) => result,
             };
             telemetry::record_hedge(&attempt_span, hedge);
+            let mut keep_reach = None;
             if opened.is_ok() {
                 response_headers_ns = Some(elapsed_ns());
-                send_ns = Some(telemetry::elapsed_ns(attempt_started));
+                let reach = nanocode_platform::elapsed(attempt_started);
+                send_ns = Some(u64::try_from(reach.as_nanos()).unwrap_or(u64::MAX));
+                keep_reach = Some(reach);
+                state.kept.set(None);
                 state.requested.set(Some(attempt_started));
                 state
                     .requested_at
                     .store(nanocode_platform::unix_millis() / 1000, Ordering::SeqCst);
-                if let Some(events) = events
-                    && request.cache_control.is_some()
-                    && turn.is_none()
-                {
-                    state.keep(keep::KeptRequest {
-                        at: attempt_started,
-                        events: events.downgrade(),
-                        request: Arc::clone(&request),
-                        sent: Arc::clone(&sent),
-                        wire_profile: context.wire_profile.cloned(),
-                        origin: context.origin.clone(),
-                        reach: nanocode_platform::elapsed(attempt_started),
-                    });
-                }
             }
             let result = match opened {
                 Err(error) => Err(error),
@@ -448,6 +668,11 @@ pub(super) fn request_response<'a>(
                     let mut tool_blocks: HashMap<usize, (String, String)> = HashMap::new();
                     loop {
                         let receive_started = nanocode_platform::now();
+                        let idle_limit = if first_output.is_some() {
+                            nanocode_backend_claude_client::MESSAGES_STREAM_IDLE_TIMEOUT
+                        } else {
+                            nanocode_backend_claude_client::MESSAGES_HEAD_TIMEOUT
+                        };
                         let mut next = nanocode_sync::select! {
                             () = &mut cancelled => {
                                 telemetry::cancel_attempt(&attempt_span);
@@ -457,138 +682,43 @@ pub(super) fn request_response<'a>(
                                 telemetry::cancel_attempt(&attempt_span);
                                 return Err(ResponseFailure { error: NanocodeError::TurnCancelled, recovery: None });
                             }
+                            () = sleep(idle_limit) => {
+                                break Err(ClaudeError::Transport(
+                                    crate::transport::HttpError::Transport {
+                                        detail: format!(
+                                            "Messages stream stalled without progress for {}s",
+                                            idle_limit.as_secs()
+                                        ),
+                                        retryable: true,
+                                        timeout: true,
+                                        unsent: false,
+                                    },
+                                ));
+                            }
                             event = stream.next().instrument(attempt_span.clone()) => event,
                         };
                         pipeline.receive_decode_ns = pipeline
                             .receive_decode_ns
                             .saturating_add(telemetry::elapsed_ns(receive_started));
                         let ended = loop {
-                            let event = match next {
-                                Some(Ok(event)) => event,
-                                Some(Err(error)) => break Some(Err(error)),
-                                None => break Some(Err(ClaudeError::IncompleteStream)),
-                            };
-                            pipeline.event_count = pipeline.event_count.saturating_add(1);
-                            if first_event.is_none() {
-                                first_event = Some(elapsed_ns());
-                            }
-                            if let Some(recovery) = &mut recovery {
-                                recovery.observe(&event);
-                            }
-                            if let StreamEvent::MessageStart { message } = &event {
-                                message_id =
-                                    Some(shown.get_or_insert_with(|| message.id.clone()).clone());
-                            }
-                            if let StreamEvent::ContentBlockStart {
-                                index: block,
-                                content_block: ContentBlock::ToolUse { id, name, .. },
-                            } = &event
-                                && state.tool_input_deltas
-                            {
-                                tool_blocks.insert(*block, (id.clone(), name.clone()));
-                            }
-                            let shown = match &event {
-                                StreamEvent::ContentBlockStart {
-                                    index: block,
-                                    content_block: ContentBlock::Thinking { thinking, .. },
-                                } if !thinking.is_empty() => {
-                                    Some((AgentEventKind::ReasoningSummaryDelta, *block, thinking))
-                                }
-                                StreamEvent::ContentBlockDelta {
-                                    index: block,
-                                    delta: ContentDelta::TextDelta { text },
-                                } if !text.is_empty() => {
-                                    Some((AgentEventKind::AssistantDelta, *block, text))
-                                }
-                                StreamEvent::ContentBlockDelta {
-                                    index: block,
-                                    delta: ContentDelta::ThinkingDelta { thinking },
-                                } if !thinking.is_empty() => {
-                                    Some((AgentEventKind::ReasoningSummaryDelta, *block, thinking))
-                                }
-                                StreamEvent::ContentBlockDelta {
-                                    index: block,
-                                    delta: ContentDelta::InputJsonDelta { partial_json },
-                                } if !partial_json.is_empty()
-                                    && tool_blocks.contains_key(block) =>
-                                {
-                                    Some((AgentEventKind::ToolInputDelta, *block, partial_json))
-                                }
-                                _ => None,
-                            };
-                            if let Some((kind, block, text)) = shown {
-                                let model_elapsed_ns = elapsed_ns();
-                                first_output.get_or_insert(model_elapsed_ns);
-                                if let Some(events) = events {
-                                    if kind == AgentEventKind::ReasoningSummaryDelta
-                                        && let Some(id) = &message_id
-                                        && thinking_item
-                                            .as_ref()
-                                            .is_none_or(|(cached, _)| *cached != block)
-                                    {
-                                        thinking_item =
-                                            Some((block, format!("{id}:thinking:{block}")));
-                                    }
-                                    let tool = (kind == AgentEventKind::ToolInputDelta)
-                                        .then(|| tool_blocks.get(&block))
-                                        .flatten();
-                                    let item_id = match (kind, &thinking_item) {
-                                        (AgentEventKind::ToolInputDelta, _) => None,
-                                        (
-                                            AgentEventKind::ReasoningSummaryDelta,
-                                            Some((_, item)),
-                                        ) => Some(item.as_str()),
-                                        _ => message_id.as_deref(),
-                                    };
-                                    let emit_started = nanocode_platform::now();
-                                    let _ = events.emit_text_delta(
-                                        kind,
-                                        TextDeltaRef {
-                                            model_call_index: index.saturating_add(1),
-                                            item_id: item_id.map(std::borrow::Cow::Borrowed),
-                                            call_id: tool.map(|(id, _)| {
-                                                std::borrow::Cow::Borrowed(id.as_str())
-                                            }),
-                                            tool: tool.map(|(_, name)| {
-                                                std::borrow::Cow::Borrowed(name.as_str())
-                                            }),
-                                            phase: None,
-                                            text: std::borrow::Cow::Borrowed(text),
-                                            model_elapsed_ns: Some(model_elapsed_ns),
-                                        },
-                                        None,
-                                    );
-                                    pipeline.display_delta_emit_ns = pipeline
-                                        .display_delta_emit_ns
-                                        .saturating_add(telemetry::elapsed_ns(emit_started));
-                                    pipeline.display_delta_count =
-                                        pipeline.display_delta_count.saturating_add(1);
-                                    pipeline.display_delta_bytes =
-                                        pipeline.display_delta_bytes.saturating_add(
-                                            u64::try_from(text.len()).unwrap_or(u64::MAX),
-                                        );
-                                }
-                            }
-                            let pushed = match &mut accumulator {
-                                Some(accumulator) => accumulator.push(event),
-                                None => MessageAccumulator::new(event).map(|started| {
-                                    accumulator = Some(started);
-                                    false
-                                }),
-                            };
-                            match pushed {
-                                Err(error) => break Some(Err(error)),
-                                Ok(true) => {
-                                    response_completed_ns = Some(elapsed_ns());
-                                    let collect_started = nanocode_platform::now();
-                                    let collected = accumulator.take().map_or(
-                                        Err(ClaudeError::IncompleteStream),
-                                        MessageAccumulator::finish,
-                                    );
-                                    pipeline.collect_ns = telemetry::elapsed_ns(collect_started);
-                                    break Some(collected);
-                                }
-                                Ok(false) => {}
+                            if let Some(finished) = process_stream_event(
+                                state,
+                                events,
+                                index,
+                                started,
+                                next,
+                                &mut pipeline,
+                                &mut first_event,
+                                &mut first_output,
+                                &mut response_completed_ns,
+                                &mut recovery,
+                                &mut shown,
+                                &mut message_id,
+                                &mut thinking_item,
+                                &mut tool_blocks,
+                                &mut accumulator,
+                            ) {
+                                break Some(finished);
                             }
                             let receive_started = nanocode_platform::now();
                             let ready = stream.next().now_or_never();
@@ -638,6 +768,22 @@ pub(super) fn request_response<'a>(
             let error = match result {
                 Ok(mut response) => {
                     telemetry::complete_attempt(&attempt_span);
+                    if let Some(reach) = keep_reach
+                        && let Some(events) = events
+                        && request.cache_control.is_some()
+                        && !crate::openai_responses::is_openai_model(&request.model)
+                        && turn.is_none()
+                    {
+                        state.keep(keep::KeptRequest {
+                            at: attempt_started,
+                            events: events.downgrade(),
+                            request: Arc::clone(&request),
+                            sent: Arc::clone(&sent),
+                            wire_profile: context.wire_profile.cloned(),
+                            origin: context.origin.clone(),
+                            reach,
+                        });
+                    }
                     let blank = |block: &ContentBlock| matches!(block, ContentBlock::Text { text, .. } if text.trim().is_empty());
                     if !response.content.iter().all(blank) {
                         response.content.retain(|block| !blank(block));
@@ -659,9 +805,13 @@ pub(super) fn request_response<'a>(
                         .clone()
                         .for_session(&state.session_id)
                         .clear_root_region();
-                    if let Some(effect) = active_effect {
-                        let completion =
+                    let mut record = None;
+                    if let Some(effect) = active_effect
+                        && !effect.hold(&response)
+                    {
+                        let (completion, owner) =
                             effect.model_completion(&mut response, state.pages_messages())?;
+                        record = owner;
                         match journal.as_deref_mut() {
                             Some(journal) => journal.complete(completion),
                             None => state.policy_writes(effect, vec![completion]).await?,
@@ -688,16 +838,33 @@ pub(super) fn request_response<'a>(
                         turn.as_ref().map(ThreadTurn::mode),
                         hedge,
                         request.speed,
+                        &intact_tool_results(outgoing),
                     );
+                    let response_duration_ns = elapsed_ns();
                     return Ok(ResponseOutcome {
                         hedge,
                         message: response,
+                        record,
                         upgrade,
                         replayed: false,
+                        duration_ns: Some(response_duration_ns),
+                        attempt: Some(attempt),
+                        time_to_first_event_ns: first_event.map(|ns| ns),
+                        time_to_first_output_ns: first_output,
                     });
                 }
                 Err(error) => error,
             };
+            if matches!(
+                &error,
+                ClaudeError::Transport(crate::transport::HttpError::Interrupted { .. })
+            ) {
+                telemetry::fail_attempt(&attempt_span, &error, None, false);
+                return Err(ResponseFailure {
+                    error: NanocodeError::TurnStopped,
+                    recovery: None,
+                });
+            }
             if let (Some(thread), Some(turn)) = (thread, &turn)
                 && thread.update(|thread| thread.recover(turn, &error)) == ThreadRecovery::Resend
             {
@@ -715,7 +882,7 @@ pub(super) fn request_response<'a>(
 
             let patient = !accepted
                 && !context.disable_tools
-                && matches!(&error, ClaudeError::Http { status, .. } if retry::patient_status(*status));
+                && matches!(&error, ClaudeError::Http { status, body, .. } if retry::patient_status_with_body(*status, body));
             let uncertain = !patient
                 && (accepted
                     || matches!(&error, ClaudeError::Transport(error) if !error.is_unsent())
@@ -746,14 +913,15 @@ pub(super) fn request_response<'a>(
             };
 
             let stall = accepted
-                && matches!(
+                && (matches!(
                     &error,
                     ClaudeError::Transport(crate::transport::HttpError::Transport {
                         timeout: true,
                         unsent: false,
                         ..
                     })
-                );
+                ) || (first_output.is_none()
+                    && matches!(&error, ClaudeError::IncompleteStream)));
             let stalled_again = stall && stalled;
             stalled |= stall;
             let delay = if patient {
@@ -790,6 +958,7 @@ pub(super) fn request_response<'a>(
                 let error =
                     NanocodeError::Response(nanocode_agent_core::BackendError(Box::new(error)));
                 if (unsigned_thinking(&error)
+                    || refused_thinking_binding(&error)
                     || request_too_large(&error)
                     || (refused_summary(&error)
                         && (request.compaction.is_some()
@@ -839,4 +1008,263 @@ pub(super) fn request_response<'a>(
             }
         }
     })
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingRetention {
+    #[default]
+    Session,
+    Turn,
+}
+
+#[doc(hidden)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RenderPolicy {
+    pub(crate) model: String,
+    pub(super) context_window_tokens: u64,
+    pub(super) omit_custom_model_thinking: bool,
+    pub(super) thinking: ThinkingRetention,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) total_tokens_reminder: bool,
+}
+
+impl RenderPolicy {
+    pub(super) fn prepared(&self, mut messages: history::History) -> history::History {
+        if self.thinking == ThinkingRetention::Turn {
+            history::strip_closed_thinking(&mut messages);
+        }
+        if self.omit_custom_model_thinking
+            && self
+                .model
+                .parse::<nanocode_agent_core::ClaudeModel>()
+                .is_err()
+            && !crate::openai_responses::is_openai_model(&self.model)
+        {
+            history::strip_thinking(&mut messages);
+        }
+        messages
+    }
+
+    pub(super) fn render<'a>(
+        &self,
+        cache: &'a crate::WireCache,
+        profile: crate::WireProfile<'a>,
+    ) -> Render<'a> {
+        Render {
+            images: request_images(&self.model, self.context_window_tokens),
+            cache,
+            profile,
+            blob_sizes: None,
+        }
+    }
+}
+
+pub(crate) fn rendered_body(
+    policy: &RenderPolicy,
+    profile: &crate::FrozenWireProfile,
+    request: MessagesRequest,
+    messages: Vec<Message>,
+) -> Result<String> {
+    rendered_wire(policy, profile, request, messages).map(|wire| wire.body().to_owned())
+}
+
+pub(crate) fn rendered_wire(
+    policy: &RenderPolicy,
+    profile: &crate::FrozenWireProfile,
+    mut request: MessagesRequest,
+    messages: Vec<Message>,
+) -> Result<crate::PreparedWire> {
+    let messages = messages
+        .into_iter()
+        .map(HistoryMessage::from)
+        .collect::<Vec<_>>();
+    let cache = crate::WireCache::default();
+    let cleared = policy.prepared(history::History::from(wire_messages(
+        &messages,
+        &[],
+        request.effort_updates,
+    )));
+    let (_, wire, _) = policy.render(&cache, profile.view()).wire(
+        &mut request,
+        WireScratch::from_history(cleared),
+        true,
+    )?;
+    Ok(wire)
+}
+
+pub(super) struct Render<'a> {
+    images: ImageWindow,
+    cache: &'a crate::WireCache,
+    profile: crate::WireProfile<'a>,
+    blob_sizes: Option<&'a Atom<HashMap<String, usize>>>,
+}
+
+impl State {
+    pub(super) fn render<'a>(&'a self, model: &str, profile: crate::WireProfile<'a>) -> Render<'a> {
+        Render {
+            images: request_images(model, self.context_window_tokens),
+            cache: &self.wire_cache,
+            profile,
+            blob_sizes: Some(&self.blob_sizes),
+        }
+    }
+}
+
+impl Render<'_> {
+    pub(super) fn wire(
+        &self,
+        request: &mut MessagesRequest,
+        mut cleared: WireScratch,
+        prefix: bool,
+    ) -> Result<(WireScratch, crate::PreparedWire, bool)> {
+        let openai = crate::openai_responses::is_openai_model(&request.model);
+        let subscription = self.profile.uses_subscription() && !openai;
+        let sizes = self.blob_sizes.map(|sizes| sizes.read(Clone::clone));
+        let (sent, kept, total, evicted) = images::evict_images_cached_with(
+            self.images,
+            cleared.sent,
+            Some(self.cache),
+            sizes.as_ref(),
+        );
+        cleared.sent = sent;
+        if evicted > 0 {
+            cleared.mark_dirty();
+        }
+        if openai {
+            let wire = self.body(request, &cleared.sent, Some(cleared.sent.wire_stamp()))?;
+            return Ok((cleared, wire, total > 0));
+        }
+        if cleared.released_system {
+            request.release_system_marker_for(subscription);
+        }
+        if kept.iter().any(Option::is_some) {
+            let layout = self
+                .cache
+                .layout_stamped(&cleared.sent, Some(cleared.sent.wire_stamp()));
+            let system_before = request.system.as_ref().map(Arc::as_ptr);
+            let floor_edited = std::cell::Cell::new(false);
+            let first_edited = std::cell::Cell::new(usize::MAX);
+            let marked = std::cell::RefCell::new(Vec::new());
+            cleared
+                .sent
+                .edit_in_place_tracked(|messages, changed| {
+                    let base = messages.as_ptr() as usize;
+                    let result = request.cache_floors_editing(
+                        layout,
+                        messages,
+                        kept,
+                        subscription,
+                        |message: &mut HistoryMessage, edit| {
+                            floor_edited.set(true);
+                            let idx = (std::ptr::from_ref(message) as usize - base)
+                                / std::mem::size_of::<HistoryMessage>();
+                            first_edited.set(first_edited.get().min(idx));
+                            let mut edited = message.make_mut();
+                            let before: Vec<bool> = edited
+                                .content
+                                .iter()
+                                .map(crate::ContentBlock::has_cache_control)
+                                .collect();
+                            let res = edit(&mut edited);
+                            if res.is_ok() {
+                                for (block_idx, block) in edited.content.iter().enumerate() {
+                                    if block.has_cache_control()
+                                        && !before.get(block_idx).copied().unwrap_or(false)
+                                    {
+                                        marked.borrow_mut().push((idx, block_idx));
+                                    }
+                                }
+                            }
+                            res
+                        },
+                    );
+                    *changed = floor_edited.get();
+                    (result, first_edited.get())
+                })
+                .map_err(provider_error)?;
+            if floor_edited.get() {
+                let released_system = request.system.as_ref().map(Arc::as_ptr) != system_before;
+                cleared.record_floor_edit(
+                    request.cache_control.as_ref(),
+                    released_system,
+                    true,
+                    first_edited.get(),
+                    marked.into_inner(),
+                );
+            }
+        }
+        if prefix {
+            let layout = self
+                .cache
+                .layout_stamped(&cleared.sent, Some(cleared.sent.wire_stamp()));
+            request
+                .cache_prefix_with(layout, subscription)
+                .map_err(provider_error)?;
+        }
+        let wire = self.body(request, &cleared.sent, Some(cleared.sent.wire_stamp()))?;
+        Ok((cleared, wire, total > 0))
+    }
+
+    pub(super) fn body(
+        &self,
+        request: &MessagesRequest,
+        sent: &[HistoryMessage],
+        stamp: Option<crate::WireStamp>,
+    ) -> Result<crate::PreparedWire> {
+        self.profile
+            .prepare_cached_wire_stamped(request, sent, true, Some(self.cache), stamp)
+            .map_err(provider_error)
+    }
+
+    pub(super) fn body_fresh(
+        &self,
+        request: &MessagesRequest,
+        sent: &[HistoryMessage],
+    ) -> Result<crate::PreparedWire> {
+        let fresh = self.cache.fresh_empty();
+        self.profile
+            .prepare_cached_wire_stamped(request, sent, true, Some(&fresh), None)
+            .map_err(provider_error)
+    }
+}
+
+fn intact_tool_results(messages: &[HistoryMessage]) -> Vec<String> {
+    let mut ids = Vec::new();
+    for message in messages.iter().rev() {
+        if message.role() == Role::Assistant {
+            break;
+        }
+        if message.role() != Role::User || message.is_cleared() {
+            continue;
+        }
+        if let Some(intact) = message.intact_results() {
+            ids.extend(intact);
+            continue;
+        }
+        let view = message.view();
+        for block in &view.content {
+            if let ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+                ..
+            } = block
+                && *is_error != Some(true)
+                && !is_cleared_tool_result(content)
+            {
+                ids.push(tool_use_id.clone());
+            }
+        }
+    }
+    ids
+}
+
+fn is_cleared_tool_result(content: &ToolResultContent) -> bool {
+    match content {
+        ToolResultContent::Text(text) => text == clearing::CLEARED,
+        ToolResultContent::Blocks(blocks) => {
+            blocks.len() == 1 && blocks[0]["text"].as_str() == Some(clearing::CLEARED)
+        }
+    }
 }

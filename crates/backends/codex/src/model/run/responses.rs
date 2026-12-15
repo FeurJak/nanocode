@@ -75,9 +75,11 @@ impl ModelRun {
     pub(super) async fn perform_model_call(
         &mut self,
         call_index: u32,
+        workspace: &str,
         conversation: &ConversationState,
         factory: &ResponsesAttemptFactory,
         admitted: Option<crate::agent::ExecutionStep<RecordedModelResult>>,
+        refusal_nudged: &mut bool,
     ) -> Result<ModelCallOutcome> {
         let step_id = model_step_id(call_index);
         let model = self.model;
@@ -85,12 +87,7 @@ impl ModelRun {
         let reasoning_mode = self.config.reasoning_mode;
         let service_tier = self.service_tier;
         let request_history = conversation.managed.generation_request();
-        let sent = evict_images(&request_history, model);
-        let sent = if self.config.omit_custom_model_reasoning && matches!(model, Model::Custom(_)) {
-            omit_reasoning(&sent)
-        } else {
-            sent
-        };
+        let sent = sent_history(&request_history, model, &self.config);
         let previous_response_id = sent.previous_response_id();
         let started_at = Instant::now();
         self.stats.model_calls += 1;
@@ -136,7 +133,7 @@ impl ModelRun {
             model,
             tool_output_tokens(model, self.config.custom_tool_output_tokens),
         );
-        if let Some(facts) = facts {
+        if let Some(facts) = facts.filter(|facts| !facts.replays()) {
             let mut template = serde_json::Map::new();
             template.insert("model".into(), Value::from(model.as_str()));
             template.insert("service_tier".into(), Value::from(service_tier.as_str()));
@@ -147,6 +144,49 @@ impl ModelRun {
                     tool_output_tokens: history_tokens,
                     prefix: factory.profile().shared_prefix(),
                     sent: sent.full().clone(),
+                    turn: execution_steps
+                        .as_ref()
+                        .map(|steps| steps.operation_id().to_owned())
+                        .unwrap_or_default(),
+                    render: facts
+                        .keeps_only_facts()
+                        .then(|| {
+                            RenderTemplate::resolve(
+                                &self.config,
+                                model,
+                                effort,
+                                service_tier,
+                                factory.profile(),
+                            )
+                            .map(|template| (template, factory.profile().logical_turn()))
+                        })
+                        .transpose()
+                        .map_err(|error| {
+                            NanocodeError::InvalidExecutionPolicy(format!(
+                                "a Codex render template does not encode: {error}"
+                            ))
+                        })?,
+                    context: facts.keeps_only_facts().then(|| {
+                        (
+                            workspace.to_owned(),
+                            (*conversation.canonical_context).clone(),
+                        )
+                    }),
+                    settings: self.defaults.filter(|_| facts.keeps_only_facts()),
+                    continued: (facts.keeps_only_facts() && self.config.store_responses).then(
+                        || {
+                            sent.previous_response_id().map(|id| {
+                                (
+                                    id.to_owned(),
+                                    sent.incremental_start()
+                                        + factory.profile().shared_prefix().len(),
+                                )
+                            })
+                        },
+                    ),
+                    reasoning: facts
+                        .keeps_only_facts()
+                        .then(|| conversation.reasoning.clone()),
                 },
             )
             .await?;
@@ -177,22 +217,31 @@ impl ModelRun {
         };
         let replayed = recovered.is_some();
         let mut images_omitted = false;
-        let (recorded_result, transport_continuation_valid) = if let Some(output) = recovered {
-            (output, false)
+        let (recorded_result, transport_continuation_valid, carried_results) = if let Some(output) =
+            recovered
+        {
+            let continues = self.config.store_responses
+                && facts.is_some_and(crate::durability::CodexFacts::keeps_only_facts);
+            (output, continues, intact_tool_results(&sent))
         } else {
             let mut current = sent.clone();
             let request = build(&inline_images(&self.images, current.clone()).await?)
                 .with_input_trace(trace.clone());
             let preparation_ns = elapsed_ns(started_at);
             let mut outcome = self.client.execute(request).instrument(span.clone()).await;
-            if let Err(error) = &outcome
+            let mut empty_retries = 0_u32;
+            let max_empty_retries = STREAM_MAX_RETRIES.min(2);
+            while let Err(error) = &outcome
                 && error
                     .responses_error()
                     .is_some_and(ResponsesError::is_empty_incomplete)
-                && let Some(omitted) = omit_images(&current)
+                && advance_empty_incomplete_retry(
+                    &mut current,
+                    &mut empty_retries,
+                    max_empty_retries,
+                    &mut images_omitted,
+                )
             {
-                current = omitted;
-                images_omitted = true;
                 let request = build(&inline_images(&self.images, current.clone()).await?)
                     .with_input_trace(trace.clone());
                 outcome = self.client.execute(request).instrument(span.clone()).await;
@@ -204,15 +253,32 @@ impl ModelRun {
                 && let Some(items) = error.responses_error().and_then(ResponsesError::cut_output)
             {
                 cuts += 1;
-                let answered = items
-                    .iter()
-                    .any(|item| !matches!(item, ResponseItem::Reasoning { .. }));
-                for item in items {
-                    if answered {
-                        cut.push(item.clone());
-                    }
-                    current.push(item);
-                }
+                append_cut_output(&mut current, &mut cut, items);
+                let request = build(&inline_images(&self.images, current.clone()).await?)
+                    .with_input_trace(trace.clone());
+                outcome = self.client.execute(request).instrument(span.clone()).await;
+            }
+            if self.config.headless_tuning()
+                && !*refusal_nudged
+                && outcome.as_ref().is_err_and(|error| {
+                    error
+                        .responses_error()
+                        .is_some_and(ResponsesError::is_content_filter)
+                })
+            {
+                *refusal_nudged = true;
+                nanocode_trace::info!(
+                    target: "nanocode",
+                    model_call_index = call_index,
+                    "headless model call ended with content_filter in an authorized sandbox; continuing once"
+                );
+                current.clear_continuation();
+                current.push(ResponseItem::message(
+                    crate::client::responses::MessageRole::User,
+                    [crate::client::responses::ContentItem::input_text(
+                        nanocode_tool_host::deadline::REFUSAL_RECOVERY_NUDGE,
+                    )],
+                ));
                 let request = build(&inline_images(&self.images, current.clone()).await?)
                     .with_input_trace(trace.clone());
                 outcome = self.client.execute(request).instrument(span.clone()).await;
@@ -241,7 +307,10 @@ impl ModelRun {
                     detail: "generation returned a non-generation response",
                 });
             };
-            response.output_items.splice(0..0, cut);
+            if !cut.is_empty() {
+                response.output_items.splice(0..0, cut);
+                response.restore_derived_fields();
+            }
             let output = RecordedModelResult {
                 response,
                 attempt,
@@ -254,7 +323,8 @@ impl ModelRun {
             if let Some(steps) = &execution_steps {
                 steps.complete_model(&step_id, &output).await?;
             }
-            (output, true)
+            let carried = intact_tool_results(&current);
+            (output, true, carried)
         };
         let RecordedModelResult {
             response,
@@ -270,8 +340,15 @@ impl ModelRun {
                 facts,
                 steps.operation_id(),
                 &response.id,
+                Some(model.as_str()),
+                Some(response.status.as_str()),
                 &response.output_items,
+                response.usage.as_ref(),
                 replayed,
+                Some(duration_ns),
+                Some(attempt),
+                Some(response.time_to_first_event_ns),
+                response.time_to_first_output_ns,
             )
             .await?;
         }
@@ -323,6 +400,7 @@ impl ModelRun {
                     &response.timing,
                     &response.pipeline_stats,
                 ),
+                tool_results: &carried_results,
             },
         )?;
         Ok(ModelCallOutcome {
@@ -615,10 +693,11 @@ pub(super) fn record_usage(
     span.record("output_tokens", usage.output_tokens);
     span.record("reasoning_output_tokens", reasoning_output_tokens);
     span.record("total_tokens", usage.total_tokens);
-    let estimate = estimate_for_model(usage, model, service_tier);
-    let amount = estimate.amount().decimal();
-    span.record("cost.usd", amount.as_str());
-    span.record("cost.service_tier", estimate.service_tier().as_str());
+    if let Some(estimate) = try_estimate_for_model(usage, model, service_tier) {
+        let amount = estimate.amount().decimal();
+        span.record("cost.usd", amount.as_str());
+        span.record("cost.service_tier", estimate.service_tier().as_str());
+    }
 }
 
 pub(super) fn record_turn_usage(span: &nanocode_trace::Span, usage: &TurnUsage) {
@@ -696,6 +775,19 @@ pub(super) fn record_model_response(span: &nanocode_trace::Span, response: &Turn
     );
 }
 
+pub(super) fn sent_history(
+    history: &RequestHistory,
+    model: Model,
+    config: &ModelConfig,
+) -> RequestHistory {
+    let sent = evict_images(history, model);
+    if config.omit_custom_model_reasoning && matches!(model, Model::Custom(_)) {
+        omit_reasoning(&sent)
+    } else {
+        sent
+    }
+}
+
 fn omit_reasoning(history: &RequestHistory) -> RequestHistory {
     let full = history.full();
     if !full
@@ -714,6 +806,71 @@ fn omit_reasoning(history: &RequestHistory) -> RequestHistory {
     sent
 }
 
+pub(super) fn model_tools(
+    tools: &ToolRuntime,
+    config: &ModelConfig,
+    model: Model,
+    session_id: &str,
+) -> Vec<ToolDefinition> {
+    let (mut tool_specs, _) = model_tool_contract(tools, session_id);
+    append_web_search(tools, config, model, &mut tool_specs);
+    tool_specs
+}
+
+pub(super) fn try_model_tools(
+    tools: &ToolRuntime,
+    config: &ModelConfig,
+    model: Model,
+    session_id: &str,
+) -> Result<Vec<ToolDefinition>> {
+    let (mut tool_specs, _) =
+        try_model_tool_contract(tools, session_id).map_err(NanocodeError::InvalidRequest)?;
+    append_web_search(tools, config, model, &mut tool_specs);
+    Ok(tool_specs)
+}
+
+fn append_web_search(
+    tools: &ToolRuntime,
+    config: &ModelConfig,
+    model: Model,
+    tool_specs: &mut Vec<ToolDefinition>,
+) {
+    if tools.web_search_enabled()
+        && !model.uses_responses_lite()
+        && config.responses_gateway.is_none()
+        && config.chat_gateway.is_none()
+    {
+        tool_specs.push(ToolDefinition::web_search(true));
+    }
+}
+
+#[doc(hidden)]
+pub fn prefix_key_for_sim(
+    model: Model,
+    tool_specs: Vec<ToolDefinition>,
+    system_prompt: &str,
+    lean_arguments: bool,
+    headless: bool,
+) -> Result<(String, Vec<ResponseItem>)> {
+    let (tool_specs, system_prompt) =
+        transformed_prefix(tool_specs, system_prompt, model, lean_arguments, headless);
+    let cache = ModelPromptCache::new(None, Arc::from("sim-seed"), None);
+    let key = cache.key(model, &tool_specs, &system_prompt)?;
+    let prefix = shared_request_prefix(&key, tool_specs, &system_prompt)
+        .map_err(NanocodeError::SerializePromptPrefix)?;
+    Ok((key.to_string(), prefix.to_vec()))
+}
+
+fn transformed_prefix<'a>(
+    tool_specs: Vec<ToolDefinition>,
+    system_prompt: &'a str,
+    _model: Model,
+    _lean_arguments: bool,
+    _headless: bool,
+) -> (Vec<ToolDefinition>, Cow<'a, str>) {
+    (tool_specs, Cow::Borrowed(system_prompt))
+}
+
 pub(super) fn request_profile(
     session_id: &str,
     prompt_cache_key: &str,
@@ -723,235 +880,11 @@ pub(super) fn request_profile(
     lean_arguments: bool,
     headless: bool,
 ) -> Result<RequestProfile> {
-    let tool_specs = match model {
-        Model::Custom(_) => unknown_model_tools(tool_specs, lean_arguments),
-        _ => tool_specs,
-    };
-    let tool_specs = if headless {
-        headless_tools(tool_specs)
-    } else {
-        tool_specs
-    };
-    let system_prompt = if tool_specs.iter().any(|spec| spec.name() == "exec") {
-        Cow::Borrowed(system_prompt)
-    } else {
-        Cow::Owned(without_lines(system_prompt, |line| {
-            line.contains("functions.exec")
-        }))
-    };
+    let (tool_specs, system_prompt) =
+        transformed_prefix(tool_specs, system_prompt, model, lean_arguments, headless);
     let prefix = shared_request_prefix(prompt_cache_key, tool_specs, &system_prompt)
         .map_err(NanocodeError::SerializePromptPrefix)?;
     Ok(RequestProfile::new(session_id, prompt_cache_key, prefix))
-}
-
-const HEADLESS_EXEC_COMMAND_FIELDS: [&str; 5] = [
-    "justification",
-    "login",
-    "prefix_rule",
-    "sandbox_permissions",
-    "shell",
-];
-const HEADLESS_EXEC_DROPPED_LINES: [&str; 6] = [
-    "- `audio(",
-    "- `generatedImage(",
-    "- `notify(",
-    "- `yield_control()`",
-    "- Nanocode extension: a call to a name missing from `ALL_TOOLS`",
-    "- Nanocode extension: `image` takes an image file's path",
-];
-const HEADLESS_EXEC_GLOBALS: [&str; 4] = [
-    "`audio(",
-    "`generatedImage(",
-    "`notify(",
-    "`yield_control()`",
-];
-const HEADLESS_EXEC_MCP_TEXT: [(&str, &str); 3] = [
-    (" or `await tools.mcp__ologs__get_profile(...)`", ""),
-    (
-        ", `{ file_id }` or an MCP `ImageContent` block",
-        " or `{ file_id }`",
-    ),
-    (
-        " Exports of a `WebAssembly` instance, when the host provides one, return their results synchronously.",
-        "",
-    ),
-];
-const HEADLESS_RESULT_FIELDS: [&str; 2] = ["chunk_id?:", "original_token_count?:"];
-const HEADLESS_WAIT_DROPPED_LINES: [&str; 4] = [
-    "- `cell_id` identifies",
-    "- `yield_time_ms` controls",
-    "- `max_tokens` limits",
-    "- `terminate: true` stops",
-];
-
-fn without_lines(text: &str, dropped: impl Fn(&str) -> bool) -> String {
-    text.split_inclusive('\n')
-        .filter(|line| !dropped(line))
-        .collect()
-}
-
-fn headless_globals(line: &str) -> String {
-    line.split("; ")
-        .filter(|item| {
-            !HEADLESS_EXEC_GLOBALS
-                .iter()
-                .any(|global| item.starts_with(global))
-        })
-        .collect::<Vec<_>>()
-        .join("; ")
-}
-
-fn headless_exec_description(description: &str) -> String {
-    let mcp = description
-        .lines()
-        .any(|line| line.starts_with("### `mcp__") || line == "Shared MCP Types:");
-    let mut kept: Vec<String> = Vec::new();
-    let mut section = "";
-    let mut result_type = false;
-    for line in description.split('\n') {
-        if let Some(heading) = line.strip_prefix("### ") {
-            section = heading;
-        } else if line.starts_with("## ") {
-            section = "";
-        }
-        if line.starts_with("}): Promise<{") {
-            result_type = true;
-        } else if line.starts_with("}>; };") {
-            result_type = false;
-        }
-        let field = line.trim_start();
-        if section.starts_with("`update_plan`")
-            || (result_type && field.starts_with("//"))
-            || HEADLESS_EXEC_DROPPED_LINES
-                .iter()
-                .any(|prefix| line.starts_with(prefix))
-        {
-            continue;
-        }
-        if (result_type
-            && HEADLESS_RESULT_FIELDS
-                .iter()
-                .any(|name| field.starts_with(name)))
-            || (!result_type
-                && section.starts_with("`exec_command`")
-                && HEADLESS_EXEC_COMMAND_FIELDS
-                    .iter()
-                    .any(|name| field.starts_with(&format!("{name}?:"))))
-        {
-            if kept
-                .last()
-                .is_some_and(|last| last.trim_start().starts_with("//"))
-            {
-                kept.pop();
-            }
-            continue;
-        }
-        let mut line = if section.is_empty() && line.starts_with("- Globals: ") {
-            headless_globals(line)
-        } else {
-            line.to_owned()
-        };
-        if section.is_empty() && !mcp {
-            for (text, replacement) in HEADLESS_EXEC_MCP_TEXT {
-                line = line.replacen(text, replacement, 1);
-            }
-        }
-        kept.push(line);
-    }
-    kept.join("\n")
-}
-
-fn headless_tools(specs: Vec<ToolDefinition>) -> Vec<ToolDefinition> {
-    specs
-        .into_iter()
-        .filter(|spec| {
-            !matches!(spec, ToolDefinition::Function { name, .. } if &**name == "update_plan")
-        })
-        .map(|mut spec| {
-            if let ToolDefinition::Custom {
-                name, description, ..
-            } = &mut spec
-                && &**name == "exec"
-            {
-                *description = headless_exec_description(description).into();
-            }
-            if let ToolDefinition::Function {
-                name,
-                description,
-                parameters,
-                ..
-            } = &mut spec
-            {
-                if &**name == "exec_command" {
-                    let mut schema = parameters.as_value().clone();
-                    if let Some(properties) = schema
-                        .get_mut("properties")
-                        .and_then(serde_json::Value::as_object_mut)
-                    {
-                        for field in HEADLESS_EXEC_COMMAND_FIELDS {
-                            properties.remove(field);
-                        }
-                    }
-                    *parameters = schema.into();
-                } else if &**name == "wait" {
-                    *description = without_lines(description, |line| {
-                        HEADLESS_WAIT_DROPPED_LINES
-                            .iter()
-                            .any(|prefix| line.starts_with(prefix))
-                    })
-                    .into();
-                }
-            }
-            spec
-        })
-        .collect()
-}
-
-fn unknown_model_tools(specs: Vec<ToolDefinition>, lean_arguments: bool) -> Vec<ToolDefinition> {
-    specs
-        .into_iter()
-        .filter(|spec| {
-            !matches!(
-                spec,
-                ToolDefinition::Function { name, .. } | ToolDefinition::Custom { name, .. }
-                    if matches!(&**name, "apply_patch" | "update_plan")
-            )
-        })
-        .map(|mut spec| {
-            if let ToolDefinition::Function {
-                name, parameters, ..
-            } = &mut spec
-            {
-                let removed: &[&str] = match &**name {
-                    "view_image" => &["detail"],
-                    "exec_command" if lean_arguments => &[
-                        "justification",
-                        "login",
-                        "max_output_tokens",
-                        "prefix_rule",
-                        "sandbox_permissions",
-                        "shell",
-                        "tty",
-                    ],
-                    "write_stdin" if lean_arguments => &["max_output_tokens"],
-                    _ => &[],
-                };
-                if !removed.is_empty() {
-                    let mut schema = parameters.as_value().clone();
-                    if let Some(properties) = schema
-                        .get_mut("properties")
-                        .and_then(serde_json::Value::as_object_mut)
-                    {
-                        for field in removed {
-                            properties.remove(*field);
-                        }
-                    }
-                    *parameters = schema.into();
-                }
-            }
-            spec
-        })
-        .collect()
 }
 
 pub(super) fn attempt_factory(
@@ -964,19 +897,20 @@ pub(super) fn attempt_factory(
     config: &ModelConfig,
 ) -> Result<ResponsesAttemptFactory> {
     let system_prompt = config.base_system_prompt();
-    let (tool_specs, _) = model_tool_contract(tools, events.request_id());
+    let tool_specs = try_model_tools(tools, config, model, events.request_id())?;
+    let (tool_specs, system_prompt) = transformed_prefix(
+        tool_specs,
+        &system_prompt,
+        model,
+        config.lean_custom_tool_arguments,
+        config.headless_tuning(),
+    );
     let prompt_cache_key = prompt_cache.key(model, &tool_specs, &system_prompt)?;
+    let prefix = shared_request_prefix(&prompt_cache_key, tool_specs, &system_prompt)
+        .map_err(NanocodeError::SerializePromptPrefix)?;
     Ok(ResponsesAttemptFactory::new(
-        request_profile(
-            provider_session_id,
-            &prompt_cache_key,
-            tool_specs,
-            &system_prompt,
-            model,
-            config.lean_custom_tool_arguments,
-            config.headless_tuning(),
-        )?
-        .with_thread_id(events.request_id()),
+        RequestProfile::new(provider_session_id, &*prompt_cache_key, prefix)
+            .with_thread_id(events.request_id()),
         events.clone(),
         Arc::clone(transport_stats),
     ))
@@ -988,4 +922,246 @@ pub(super) const fn status(success: bool) -> &'static str {
 
 pub(super) const fn otel_status(success: bool) -> &'static str {
     if success { "OK" } else { "ERROR" }
+}
+
+fn intact_tool_results(history: &RequestHistory) -> Vec<String> {
+    let mut ids = Vec::new();
+    let start = history.incremental_start();
+    if start > 0 {
+        for item in history.full().iter_from(start) {
+            if let Some(id) = intact_output_call_id(item) {
+                ids.push(id.to_owned());
+            }
+        }
+        return ids;
+    }
+    let items = history.full().iter().collect::<Vec<_>>();
+    for item in items.into_iter().rev() {
+        match item {
+            ResponseItem::Message { role, .. }
+                if *role == nanocode_backend_codex_client::MessageRole::Assistant =>
+            {
+                break;
+            }
+            ResponseItem::FunctionCall { .. }
+            | ResponseItem::CustomToolCall { .. }
+            | ResponseItem::Compaction { .. } => break,
+            other => {
+                if let Some(id) = intact_output_call_id(other) {
+                    ids.push(id.to_owned());
+                }
+            }
+        }
+    }
+    ids
+}
+
+fn intact_output_call_id(item: &ResponseItem) -> Option<&str> {
+    let trimmed = nanocode_backend_codex_client::session::CONTEXT_WINDOW_TRUNCATED_OUTPUT_MESSAGE;
+    match item {
+        ResponseItem::FunctionCallOutput {
+            call_id, output, ..
+        }
+        | ResponseItem::CustomToolCallOutput {
+            call_id, output, ..
+        } => {
+            if matches!(output, nanocode_backend_codex_client::FunctionOutputBody::Text(text) if text.as_ref() == trimmed)
+            {
+                None
+            } else {
+                Some(call_id.as_ref())
+            }
+        }
+        _ => None,
+    }
+}
+
+fn advance_empty_incomplete_retry(
+    current: &mut RequestHistory,
+    empty_retries: &mut u32,
+    max_empty_retries: u32,
+    images_omitted: &mut bool,
+) -> bool {
+    if *empty_retries == 0 && *empty_retries < max_empty_retries {
+        *empty_retries += 1;
+        current.clear_continuation();
+        return true;
+    }
+    if !*images_omitted && let Some(omitted) = omit_images(current) {
+        *current = omitted;
+        *images_omitted = true;
+        return true;
+    }
+    if *empty_retries < max_empty_retries {
+        *empty_retries += 1;
+        current.clear_continuation();
+        return true;
+    }
+    false
+}
+
+fn append_cut_output(
+    current: &mut RequestHistory,
+    cut: &mut Vec<ResponseItem>,
+    items: Vec<ResponseItem>,
+) {
+    current.clear_continuation();
+    let answered = items
+        .iter()
+        .any(|item| !matches!(item, ResponseItem::Reasoning { .. }));
+    for item in items {
+        if answered {
+            cut.push(item.clone());
+        }
+        current.push(item);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::responses::{ContentItem, MessageRole};
+
+    fn continued_request_history(user_content: Vec<ContentItem>) -> RequestHistory {
+        let mut managed =
+            ManagedSessionState::new(vec![ResponseItem::message(MessageRole::User, user_content)]);
+        let first = managed.generation_request();
+        managed
+            .complete_generation(
+                first,
+                Some("resp_prev".to_owned()),
+                vec![ResponseItem::message(
+                    MessageRole::Assistant,
+                    [ContentItem::output_text("ok")],
+                )],
+                None,
+                true,
+            )
+            .expect("complete first");
+        managed.commit().expect("commit first");
+        managed.append([ResponseItem::message(
+            MessageRole::User,
+            [ContentItem::input_text("follow up")],
+        )]);
+        managed.generation_request()
+    }
+
+    #[test]
+    fn text_only_empty_incomplete_clears_continuation_and_caps_at_two_retries() {
+        let mut current = continued_request_history(vec![ContentItem::input_text("hello")]);
+        assert_eq!(current.previous_response_id(), Some("resp_prev"));
+        assert!(current.incremental_start() > 0);
+
+        let mut retries = 0;
+        let mut images_omitted = false;
+        let max_retries = STREAM_MAX_RETRIES.min(2);
+
+        assert!(advance_empty_incomplete_retry(
+            &mut current,
+            &mut retries,
+            max_retries,
+            &mut images_omitted,
+        ));
+        assert_eq!(retries, 1);
+        assert!(!images_omitted);
+        assert_eq!(current.previous_response_id(), None);
+        assert_eq!(current.incremental_start(), 0);
+
+        assert!(advance_empty_incomplete_retry(
+            &mut current,
+            &mut retries,
+            max_retries,
+            &mut images_omitted,
+        ));
+        assert_eq!(retries, 2);
+
+        assert!(!advance_empty_incomplete_retry(
+            &mut current,
+            &mut retries,
+            max_retries,
+            &mut images_omitted,
+        ));
+        assert_eq!(retries, 2);
+    }
+
+    #[test]
+    fn image_prompt_empty_incomplete_retries_with_images_before_omitting() {
+        let mut current = continued_request_history(vec![
+            ContentItem::input_text("describe"),
+            ContentItem::input_image("data:image/png;base64,AAAA"),
+        ]);
+        let mut retries = 0;
+        let mut images_omitted = false;
+        let max_retries = STREAM_MAX_RETRIES.min(2);
+
+        assert!(advance_empty_incomplete_retry(
+            &mut current,
+            &mut retries,
+            max_retries,
+            &mut images_omitted,
+        ));
+        assert!(!images_omitted);
+        assert_eq!(retries, 1);
+        assert_eq!(current.previous_response_id(), None);
+        assert_eq!(current.incremental_start(), 0);
+
+        assert!(advance_empty_incomplete_retry(
+            &mut current,
+            &mut retries,
+            max_retries,
+            &mut images_omitted,
+        ));
+        assert!(images_omitted);
+        assert_eq!(retries, 1);
+    }
+
+    #[test]
+    fn append_cut_output_clears_continuation_before_pushing_items() {
+        let mut current = continued_request_history(vec![ContentItem::input_text("hello")]);
+        assert_eq!(current.previous_response_id(), Some("resp_prev"));
+        assert!(current.incremental_start() > 0);
+
+        let mut cut = Vec::new();
+        let partial = ResponseItem::message(
+            MessageRole::Assistant,
+            [ContentItem::output_text("partial")],
+        );
+        let initial_len = current.full().len();
+        append_cut_output(&mut current, &mut cut, vec![partial.clone()]);
+
+        assert_eq!(current.previous_response_id(), None);
+        assert_eq!(current.incremental_start(), 0);
+        assert_eq!(current.full().len(), initial_len + 1);
+        assert_eq!(
+            serde_json::to_value(&cut).expect("serializes"),
+            serde_json::to_value(&[partial]).expect("serializes")
+        );
+    }
+
+    #[test]
+    fn append_cut_output_preserves_encrypted_reasoning_without_polluting_cut() {
+        let mut current = continued_request_history(vec![ContentItem::input_text("solve")]);
+        let before = current.full().len();
+        let mut cut = Vec::new();
+        let reasoning = ResponseItem::Reasoning {
+            id: Some("rs_cut".into()),
+            summary: Vec::new(),
+            content: None,
+            encrypted_content: Some("gAAAA_blob".into()),
+            status: None,
+            internal_chat_message_metadata_passthrough: None,
+        };
+        append_cut_output(&mut current, &mut cut, vec![reasoning]);
+        assert_eq!(current.previous_response_id(), None);
+        assert_eq!(current.incremental_start(), 0);
+        assert!(cut.is_empty());
+        assert_eq!(current.full().len(), before + 1);
+        assert!(matches!(
+            current.full().into_iter().last(),
+            Some(ResponseItem::Reasoning {
+                encrypted_content: Some(blob),
+                ..
+            }) if blob.as_ref() == "gAAAA_blob"
+        ));
+    }
 }

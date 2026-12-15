@@ -161,6 +161,14 @@ impl AwsAuth {
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|error| Error::new(format!("the clock is before 1970: {error}")))?
             .as_secs();
+        if request.body.as_bytes().is_none() {
+            request.body = request
+                .body
+                .collect()
+                .await
+                .map_err(|error| Error::new(format!("{}: {error}", request.url)))?
+                .into();
+        }
         sign_request(request, &credentials, scope, unix_seconds)?;
         Ok(Authorized::Signed {
             access_key_id: credentials.access_key_id().to_owned(),

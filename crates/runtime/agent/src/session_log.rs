@@ -42,6 +42,7 @@ pub mod sim {
         HeldAfterJob,
         HeldUnwritten,
         StartWriterKeepsStopped,
+        RewritesPrompt,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -1234,6 +1235,12 @@ impl<H: Sql + ?Sized> Log<H> {
             };
         }
         if let Some(holder) = &writer.holder
+            && (holder
+                .other
+                .saturating_add(holder.tail)
+                .saturating_add(total)
+                <= SEAL_BYTES
+                || sim::mutated(sim::Mutation::RewritesPrompt))
             && self.turn_fits(&holder.request_id, holder.other, holder.tail, total)
         {
             let start = writer.started.contains(&holder.request_id);
@@ -2833,6 +2840,21 @@ pub struct SessionLog<H: ?Sized> {
 
 impl<H: Sql + ?Sized> SessionLog<H> {
     pub const FORMAT: u32 = MIGRATIONS.len() as u32;
+
+    pub const SCHEMAS: [crate::durability::Schema; 3] = [
+        crate::durability::Schema {
+            component: COMPONENT,
+            migrations: &MIGRATIONS,
+        },
+        crate::durability::Schema {
+            component: INDEXES_COMPONENT,
+            migrations: &INDEXES,
+        },
+        crate::durability::Schema {
+            component: ORDER_COMPONENT,
+            migrations: &ORDER,
+        },
+    ];
 
     pub fn new(host: Arc<H>, scope: impl Into<Arc<str>>, migrated: &Migrated) -> Self {
         migrated.assert_opens(COMPONENT, &MIGRATIONS);

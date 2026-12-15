@@ -33,6 +33,19 @@ pub trait HostTransport: Send + Sync + 'static {
         Box::pin(async { Err(HostError::new("host HTTPS transport is unavailable")) })
     }
 
+    fn http_body<'a>(
+        &'a self,
+        request: HostConnectRequest<'a>,
+        body: layer::RequestBody,
+    ) -> HostFuture<'a, Result<HostHttpResponse, HostError>> {
+        Box::pin(async move {
+            let bytes = body.collect().await?;
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|error| HostError::new(format!("request body: {error}")))?;
+            self.http(request, text).await
+        })
+    }
+
     fn sleep<'a>(&'a self, session_id: &'a str, duration: Duration) -> HostFuture<'a, ()>;
 }
 
@@ -41,12 +54,20 @@ pub async fn send_http(
     request: HostConnectRequest<'_>,
     body: &str,
 ) -> Result<HostHttpResponse, HostError> {
+    send_http_body(sender, request, body.as_bytes().to_vec().into()).await
+}
+
+pub async fn send_http_body(
+    sender: &dyn layer::Sender,
+    request: HostConnectRequest<'_>,
+    body: layer::RequestBody,
+) -> Result<HostHttpResponse, HostError> {
     let response = sender
         .send(layer::Request {
             method: nanocode_http::types::Method::POST,
             url: request.endpoint().to_owned(),
             headers: request.http_headers()?,
-            body: body.as_bytes().to_vec().into(),
+            body,
         })
         .await?;
     let (status, headers, mut stream, _) = response.into_parts();
@@ -103,6 +124,7 @@ pub struct HostConnectRequest<'a> {
     turn_state: Option<&'a str>,
     headers: &'a [super::GatewayHeader],
     responses_lite: bool,
+    plain_headers: bool,
 }
 
 impl<'a> HostConnectRequest<'a> {
@@ -145,12 +167,18 @@ impl<'a> HostConnectRequest<'a> {
             turn_state,
             headers: &[],
             responses_lite: true,
+            plain_headers: false,
         }
     }
 
     #[must_use]
     pub const fn without_responses_lite(mut self) -> Self {
         self.responses_lite = false;
+        self
+    }
+
+    pub(crate) const fn with_plain_headers(mut self) -> Self {
+        self.plain_headers = true;
         self
     }
 
@@ -223,6 +251,10 @@ impl<'a> HostConnectRequest<'a> {
         }
         if self.responses_lite {
             headers.insert(RESPONSES_LITE_HEADER, HeaderValue::from_static("true"));
+            headers.insert(
+                super::BETA_FEATURES_HEADER,
+                HeaderValue::from_static(super::REMOTE_COMPACTION_V2_FEATURE),
+            );
         }
         headers.insert("session-id", header_value("session-id", self.session_id)?);
         let thread = header_value("thread-id", self.thread_id)?;
@@ -234,12 +266,24 @@ impl<'a> HostConnectRequest<'a> {
         {
             headers.insert(TURN_STATE_HEADER, turn_state);
         }
+        headers.insert(
+            super::EXCLUDE_HEADER,
+            HeaderValue::from_static(super::EXCLUDED_FIELDS),
+        );
+        headers.insert(
+            super::EXCLUDE_STREAM_FIELDS_HEADER,
+            HeaderValue::from_static(super::EXCLUDED_STREAM_FIELDS),
+        );
         headers.insert(header::USER_AGENT, HeaderValue::from_static(USER_AGENT));
         Ok(headers)
     }
 
     pub fn http_headers(&self) -> Result<HeaderMap, HostError> {
-        let mut headers = self.common_headers()?;
+        let mut headers = if self.plain_headers {
+            HeaderMap::new()
+        } else {
+            self.common_headers()?
+        };
         headers.insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
@@ -398,6 +442,10 @@ pub enum HostError {
         reconnectable: bool,
     },
 
+    Interrupted {
+        detail: String,
+    },
+
     HandshakeRejected {
         status: u16,
 
@@ -412,7 +460,9 @@ pub enum HostError {
 impl std::fmt::Display for HostError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Transport { detail, .. } => write!(formatter, "{detail}"),
+            Self::Transport { detail, .. } | Self::Interrupted { detail } => {
+                write!(formatter, "{detail}")
+            }
             Self::HandshakeRejected { status, body, .. } => write!(
                 formatter,
                 "WebSocket handshake was rejected with HTTP {status}: {body}"
@@ -463,14 +513,14 @@ impl HostError {
                 detail,
                 reconnectable,
             },
-            rejected @ Self::HandshakeRejected { .. } => rejected,
+            other @ (Self::Interrupted { .. } | Self::HandshakeRejected { .. }) => other,
         }
     }
 
     #[must_use]
     pub fn detail(&self) -> &str {
         match self {
-            Self::Transport { detail, .. } => detail,
+            Self::Transport { detail, .. } | Self::Interrupted { detail } => detail,
             Self::HandshakeRejected { body, .. } => body,
         }
     }
@@ -489,6 +539,11 @@ impl HostError {
 
 impl From<layer::Error> for HostError {
     fn from(error: layer::Error) -> Self {
+        if error.is_interrupted() {
+            return Self::Interrupted {
+                detail: error.detail().to_owned(),
+            };
+        }
         Self::new(error.detail()).with_reconnectable(error.is_retryable() || error.is_timeout())
     }
 }

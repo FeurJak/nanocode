@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use nanocode_tool_contracts::{SharedHistory, ToolContext, ToolOutputBody, ToolSettings};
+use nanocode_tool_contracts::{CellGate, SharedHistory, ToolContext, ToolOutputBody, ToolSettings};
 use nanocode_types_core::responses::ResponseItem;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
@@ -9,12 +9,15 @@ pub struct OwnedToolContext {
     pub instruction_revision: Option<u64>,
     pub model: String,
     pub session_id: String,
+    pub root_session_id: Option<String>,
     pub call_id: String,
     pub turn_id: Option<Arc<str>>,
     pub history: Arc<SharedHistory>,
     pub output_token_budget: usize,
     pub host_context: Option<Arc<str>>,
     pub tool_settings: ToolSettings,
+    pub cell_gate: Option<Arc<dyn CellGate>>,
+    pub deferred_output: bool,
 }
 
 pub(crate) fn shared_history(context: ToolContext<'_>) -> Arc<SharedHistory> {
@@ -37,12 +40,15 @@ impl OwnedToolContext {
             instruction_revision: None,
             model: model.into(),
             session_id: session_id.into(),
+            root_session_id: None,
             call_id: call_id.into(),
             turn_id: None,
             history: Arc::new(SharedHistory::new(history)),
             output_token_budget,
             host_context: None,
             tool_settings: ToolSettings::DEFAULT,
+            cell_gate: None,
+            deferred_output: false,
         }
     }
 
@@ -63,15 +69,18 @@ impl OwnedToolContext {
             context.output_token_budget(),
         )
         .with_history(history)
+        .with_root_session_id(Some(context.root_session_id().into()))
         .with_instruction_revision(context.instruction_revision())
         .with_host_context(context.host_context().map(Arc::from))
         .with_turn_id(context.turn_id().map(Arc::from))
         .with_tool_settings(context.tool_settings())
+        .with_cell_gate(context.cell_gate().cloned())
+        .with_deferred_output(context.deferred_output())
     }
 
     #[must_use]
     pub fn as_context(&self) -> ToolContext<'_> {
-        ToolContext::new(
+        let context = ToolContext::new(
             &self.model,
             &self.session_id,
             &self.call_id,
@@ -79,10 +88,36 @@ impl OwnedToolContext {
             self.output_token_budget,
         )
         .with_shared_history(&self.history)
+        .with_root_session_id(self.root_session_id.as_deref())
         .with_instruction_revision(self.instruction_revision)
         .with_host_context(self.host_context.as_deref())
         .with_turn_id(self.turn_id.as_deref())
         .with_tool_settings(self.tool_settings)
+        .with_cell_gate(self.cell_gate.as_ref());
+        match self.deferred_output {
+            true => context.with_deferred_output(),
+            false => context,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_deferred_output(mut self, deferred_output: bool) -> Self {
+        self.deferred_output = deferred_output;
+        self
+    }
+
+    #[must_use]
+    pub fn with_cell_gate(mut self, cell_gate: Option<Arc<dyn CellGate>>) -> Self {
+        if cell_gate.is_some() {
+            self.cell_gate = cell_gate;
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn with_root_session_id(mut self, root_session_id: Option<String>) -> Self {
+        self.root_session_id = root_session_id;
+        self
     }
 
     #[must_use]
@@ -144,6 +179,9 @@ pub struct CodeModeExecution {
 
     #[serde(default)]
     pub notifications: Vec<CodeModeNotification>,
+
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 impl CodeModeExecution {
@@ -156,6 +194,7 @@ impl CodeModeExecution {
             success: false,
             nested_calls,
             notifications: Vec::new(),
+            truncated: false,
         }
     }
 }
@@ -197,6 +236,8 @@ pub trait CodeModeObserver: Send {
     fn completed(&mut self) {}
 
     fn cell_terminated(&mut self, _origin_call_id: &str, _output: &str) {}
+
+    fn yield_extended(&mut self, _remaining: std::time::Duration) {}
 }
 
 #[derive(Debug, Deserialize)]
@@ -220,4 +261,7 @@ pub struct NestedToolCall {
 
     #[serde(default)]
     pub metadata: Option<Box<RawValue>>,
+
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub settled_after_script: bool,
 }

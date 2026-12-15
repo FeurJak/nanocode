@@ -19,11 +19,12 @@ mod state;
 
 pub mod facts {
     pub use nanocode_durability_core::{
-        Append, Base, BlobRef, BlockRef, DIGEST_BYTES, Decision, Digest, Divergence, DurableFold,
-        EffectResult, Fact, FactLog, FactLogs, FactSink, FoldError, Folded, Input, InputKind,
-        Intent, IntentTarget, Marker, ModelOut, Outcome, OwnedFact, Replay, Seen, Snapshot, Start,
-        StoredFact, TurnStatus, VALUE_INLINE_BYTES, Value, Values, commit_fact, fold_facts,
-        referenced,
+        Append, Base, BlobRef, BlockRef, COMPLETION_REQUEST_PREFIX, ContentRef, DIGEST_BYTES,
+        Decision, Digest, Divergence, DurableFold, EffectResult, Fact, FactLog, FactLogs, FactSink,
+        FoldError, Folded, Input, InputKind, Intent, IntentTarget, MOVED, Marker, ModelOut,
+        Opening, Outcome, OwnedFact, PENDING_AFTER, PackRead, PackSource, Packed, Replay,
+        SectionSource, Seen, Snapshot, Split, Start, StoredFact, TurnStatus, VALUE_INLINE_BYTES,
+        Value, Values, commit_fact, commit_fact_with, fold_facts, referenced,
     };
 }
 
@@ -36,28 +37,29 @@ pub use catalog::{
     Advance, BranchCursor, BranchExport, BranchExportMode, BranchImport, BranchPage, BranchPoint,
     CancelTo, CancelledPending, IntoSessionStore, LIST_LIMIT, Resumable, ResumableSession,
     SessionBrief, SessionPage, SessionQuery, SessionReader, SessionStore, SessionSummary,
-    StoredSession, StoredTurn, TranscriptItem, TurnStatus,
+    StoredSession, StoredTurn, TranscriptItem, TurnStatus, Unfinished,
 };
 pub use catalog::{BranchBoundary, InitialSettings, SessionRecord};
 pub use child_journal::{JournalClaim, JournalSeed};
 pub use format::{
     AdmittedTurn, Advanced, Checkpoint, CheckpointFormat, FormatFuture, Hydrated, Previous,
-    RenderCheckpoint,
+    RenderCheckpoint, SeedFact, UnfinishedFacts, UnfinishedSteer, UnfinishedStep, UnfinishedTurn,
 };
 pub use kept_checkpoints::{ChildPreload, ChildReuse};
 pub use memory::MemoryStore;
 pub use nanocode_agent_core::backend::{ContinuationAhead, Prefetched};
 pub use nanocode_durability_core::{
-    BlobKey, BlobStore, BlobUrl, BriefFilter, BriefState, Colocation, Committed, ConcurrentIndex,
-    EncodedPayload, Error, EventCursor, EventHit, EventHits, EventOrder, EventPage, EventQuery,
-    EventRange, Examined, FactLog, FactLogs, IndexedState, KeyValue, KeyValueStore, KnownSummary,
-    ListedState, ListedSummary, Migrated, Migration, MissingColumn, OwnedCommit, OwnedState,
-    OwnerId, OwnerToken, PageCodec, Result, RowStore, Settle, SharedBlobStore, Sql, SqlAccess,
-    SqlDialect, SqlRow, SqlStatement, SqlStore, StagedStore, StagedWrites, StateCommit,
-    StateCursor, StatePage, StateQuery, StateReader, StateStore, StateSummary, StoreError,
-    StoreEvent, StoreFuture, StoreHandles, StoreRecord, StoreReplacement, StoreUpdate, StoredEvent,
-    StoredState, SummaryFilter, SummaryUpdate, Versioned, base64_data_url,
-    build_index_concurrently, drop_index_concurrently, get_blob, migrate_format, migrate_format_then,
+    BlobKey, BlobStore, BlobUrl, BriefFilter, BriefState, ChildPlace, ChildScopes, Colocation,
+    Committed, ConcurrentIndex, EncodedPayload, Error, EventCursor, EventHit, EventHits,
+    EventOrder, EventPage, EventQuery, EventRange, FactLog, FactLogs, IndexedState, KnownSummary,
+    ListedState, ListedSummary, Loading, MemoryBudgeted, Migrated, Migration, MissingColumn,
+    OwnedCommit, OwnedState, OwnerId, OwnerToken, PayloadPart, Result, Schema, Settle,
+    SharedBlobStore, Sql, SqlAccess, SqlDialect, SqlRow, SqlStatement, SqlStore, StagedStore,
+    StagedWrites, StateCommit, StateCursor, StatePage, StateQuery, StateReader, StateStore,
+    StateSummary, Statements, StoreError, StoreEvent, StoreFuture, StoreHandles, StoreRecord,
+    StoreReplacement, StoreUpdate, StoredEvent, StoredState, SummaryFilter, SummaryUpdate,
+    WakeRider, WakeSummary, base64_data_url, build_index_concurrently, drop_index_concurrently,
+    get_blob, migrate_format, migrate_format_then,
 };
 pub use paged::{
     PagedWriter, PayloadReader, Prepared, Sequence, SequenceLog, load_sequence, load_sequence_from,

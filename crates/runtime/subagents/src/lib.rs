@@ -1,12 +1,18 @@
+mod coordination;
+pub use coordination::{BoardAgents, Coordination};
+#[cfg(feature = "board")]
 mod board;
+#[cfg(feature = "board")]
 pub use board::{
-    BoardAgents, BoardCoordination, BoardStats, Coordination, DISPATCH_LABEL, DISPATCH_POLL_MS,
-    DISPATCH_POSTER, DISPATCH_ROLE, Dispatching, ENTRIES_MAX, HostedView, MAX_WORKER_BOARDS,
-    SETTLED_MAX, bounded, dispatch_policy, dispatch_scope,
+    BoardCoordination, BoardStats, DISPATCH_LABEL, DISPATCH_POLL_MS, DISPATCH_POSTER,
+    DISPATCH_ROLE, Dispatching, ENTRIES_MAX, HostedView, MAX_WORKER_BOARDS, SETTLED_MAX, bounded,
+    dispatch_policy, dispatch_scope,
 };
 mod capacity;
+pub use capacity::SpawnQueued;
 mod diagnostics;
 mod durable;
+pub mod facts;
 pub use durable::{
     MemorySubagentStore, RestoreReport, SubagentStore, SubagentStoreFuture, checkpoint_key,
 };
@@ -18,7 +24,9 @@ mod message;
 mod model;
 mod platform;
 mod policy;
+#[cfg(feature = "board")]
 mod pool;
+#[cfg(feature = "board")]
 pub use pool::{Ended, PoolClock, SubagentPool};
 mod roster;
 mod routing;
@@ -42,15 +50,16 @@ pub use runtime::{
     Registry, Restoration, RunningSubagents, SessionReleased, SubagentActivity, SubagentCompletion,
     SubagentControl, TreeCost, channel, completion_continuation_prompt, completion_retry_delay,
     parse_completion_prompt, resumable_sessions,
+    completion_coalesce_delay_for_sim,
 };
 pub use tools::{
-    AgentStartReport, AgentTask, AgentToolResult, install_tools, start_agent, start_agent_with,
-    start_agents, start_agents_observed, start_fork_agent,
+    AgentStartReport, AgentTask, AgentToolResult, install_tools, list_facts, reopen_facts, start_agent,
+    start_agent_called, start_agent_with, start_agents, start_agents_observed, start_fork_agent,
 };
 
 pub const DEFAULT_MAX_SUBAGENTS: usize = usize::MAX;
 
-pub const COMPLETION_REQUEST_PREFIX: &str = "subagent-completion:";
+pub use nanocode_durability_core::COMPLETION_REQUEST_PREFIX;
 
 pub const DEFAULT_MAX_RESIDENT_SUBAGENTS: usize = 16;
 

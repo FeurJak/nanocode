@@ -27,6 +27,12 @@ pub struct OpenAi<F = StandardServiceFactory> {
     factory: F,
 }
 
+impl<F> OpenAi<F> {
+    pub(crate) const fn stores_responses(&self) -> bool {
+        self.config.store_responses
+    }
+}
+
 impl OpenAi<StandardServiceFactory> {
     pub fn new(auth: impl Into<OpenAiAuth>) -> Result<Self, OpenAiError> {
         Self::builder(auth).build()
@@ -132,6 +138,18 @@ impl<F> OpenAiBuilder<F> {
     }
 
     #[must_use]
+    pub const fn websocket_message_bytes_max(mut self, bytes: u64) -> Self {
+        self.config.websocket_message_bytes_max = Some(bytes);
+        self
+    }
+
+    #[must_use]
+    pub fn memory_budget(mut self, budget: nanocode_sync::Budget) -> Self {
+        self.config.memory_budget = budget;
+        self
+    }
+
+    #[must_use]
     pub const fn raw_api_events(mut self, enabled: bool) -> Self {
         self.config.raw_api_events = enabled;
         self
@@ -171,6 +189,21 @@ impl<F> OpenAiBuilder<F> {
     #[must_use]
     pub fn strict_json_schema(mut self, schema: StrictJsonSchema) -> Self {
         self.config.strict_json_schema = Some(schema);
+        self
+    }
+
+    #[must_use]
+    pub fn prompt_cache_retention(
+        mut self,
+        retention: impl Into<Option<PromptCacheRetention>>,
+    ) -> Self {
+        self.config.prompt_cache_retention = retention.into();
+        self
+    }
+
+    #[must_use]
+    pub fn prompt_cache_ttl(mut self, ttl: impl Into<Option<PromptCacheTtl>>) -> Self {
+        self.config.prompt_cache_ttl = ttl.into();
         self
     }
 
@@ -233,6 +266,7 @@ impl<F> OpenAiBuilder<F> {
             Some(maximum) if tokens > maximum => maximum,
             _ => tokens,
         };
+        self.config.context_window_explicit = true;
         self
     }
 
@@ -341,9 +375,15 @@ impl<F> OpenAiBuilder<F>
 where
     F: ResponsesServiceFactory,
 {
-    pub fn build(self) -> Result<OpenAi<F>, OpenAiError> {
+    pub fn build(mut self) -> Result<OpenAi<F>, OpenAiError> {
         #[cfg(not(target_family = "wasm"))]
         crate::client::transport::install_default_rustls_crypto_provider();
+        if crate::client::transport::anthropic::is_anthropic_model(self.config.model.as_str()) {
+            self.config.responses_transport = ResponsesTransport::Https;
+            self.config.responses_history = ResponsesHistory::FullReplay;
+            self.config.store_responses = false;
+            self.config.websocket_warmup = false;
+        }
         validate(&self.config)?;
         self.factory.validate_config(&self.config)?;
         Ok(OpenAi {

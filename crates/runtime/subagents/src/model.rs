@@ -287,26 +287,40 @@ pub(super) fn agent_prompt(id: AgentId, task: &str, budget: Option<UsdAmount>) -
                         concurrent changes as owned by their authors and avoid overwriting them. \
                         You may exchange bounded directed messages with any other agent in this \
                         task tree through send_agent_message. Deferred messages start an idle \
-                        agent or wait for its active turn to finish. If a send is queued, do not \
-                        wait for it inside your current turn: finish the turn so queued messages \
-                        can be delivered. Urgent messages steer active turns. Ordinary messages \
-                        provide coordination context; only a delegate message from an authorized \
-                        manager replaces your assigned task.";
-    format!(
-        "Act as a specialist subagent. You have no inherited conversation context. Work only on \
-         the delegated task and produce the required evidence-backed structured result. Your \
-         agent ID is {id}. The runtime automatically places agents you delegate beneath you in \
-         the task tree.{coordination} After completing your work, call submit_result({{output}}) \
-         with the required JSON value. When its receipt says accepted, send a brief final \
-         assistant message with no further tool calls; do not end with an empty model \
-         response. If the receipt says superseded, follow the updated instructions instead.{}\
-         \n\nDelegated task:\n{task}",
-        budget.map_or_else(String::new, |budget| format!(
+                        agent or queue for a later turn of the recipient. If a send is queued, \
+                        continue your work and do not wait for a message reply. Urgent messages \
+                        steer active turns. Ordinary messages provide coordination context; only a \
+                        delegate message from an authorized manager replaces your assigned task.";
+    let budget = budget.map_or_else(String::new, |budget| {
+        format!(
             " You and the subagents you delegate to may spend at most {budget} together. Once it \
              is spent, your requests are refused and your turn ends, so spend it on what matters \
              most and submit what you have before it runs out."
-        ))
-    )
+        )
+    });
+    if crate::sim::mutated(crate::sim::Mutation::SubagentIdBeforePreamble) {
+        format!(
+            "Act as a specialist subagent. You have no inherited conversation context. Work only \
+             on the delegated task and produce the required evidence-backed structured result. \
+             Your agent ID is {id}. The runtime automatically places agents you delegate beneath \
+             you in the task tree.{coordination} After completing your work, call \
+             submit_result({{output}}) with the required JSON value. When its receipt says \
+             accepted, send a brief final assistant message with no further tool calls; do not \
+             end with an empty model response. If the receipt says superseded, follow the updated \
+             instructions instead.{budget}\n\nDelegated task:\n{task}"
+        )
+    } else {
+        format!(
+            "Act as a specialist subagent. You have no inherited conversation context. Work only \
+             on the delegated task and produce the required evidence-backed structured result. The \
+             runtime automatically places agents you delegate beneath you in the task \
+             tree.{coordination} After completing your work, call submit_result({{output}}) with \
+             the required JSON value. When its receipt says accepted, send a brief final assistant \
+             message with no further tool calls; do not end with an empty model response. If the \
+             receipt says superseded, follow the updated instructions instead. Your agent ID is \
+             {id}.{budget}\n\nDelegated task:\n{task}"
+        )
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

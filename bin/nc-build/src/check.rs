@@ -13,6 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::downstream::{self, Verdict};
 use nanocode_build_opt::{
     check::{self as gate, Finished, Kind, Modules, Outcome, SimJob, Simulator, Unit},
     graph::Graph,
@@ -24,10 +25,17 @@ const USAGE: &str = "usage: nc-build check [--full] [--base REF] [-j N] [--seeds
   with their dependents (cargo check --locked: --lib --bins --examples native, --lib wasm32), the simulator's --tidy and --machines walks, and the pass jobs and canaries of
   bin/nanocode-sim/cfo.sh's table for every scenario that reaches them; --full: the whole workspace, every scenario and canary, and
   cargo test --lib --bins of the crates in FULL_TESTS
-  -j N: parallel jobs (default: CARGO_BUILD_JOBS, else the cores this process may run on); --seeds N: seeds per pass job (default 8, 64 with --full)
-  a canary passes once a seed catches it, trying seeds 0, then 1..8, then the rest of its budget in units of 16 seeds;
-  a unit that gives no result within NANOCODE_CHECK_UNIT_TIMEOUT seconds (default 120) fails; logs: output/check/<check>.log
-  --plan: print the crates line, the scenarios line and the simulator jobs, and run nothing";
+  -j N: parallel jobs (default: CARGO_BUILD_JOBS, else the cores this process may run on); --seeds N: seeds per pass job (default 8, 64 with --full; a pass:M job runs at least M, a pass:M:U job in units of U seeds, a pass:M:U:S job's units get at least S seconds)
+  a canary passes once a seed catches it, trying seeds 0, then 1..8, then the rest of its budget in units of 16 seeds (U seeds, 1..8 too, for a canary:N:F:U job, and at least S seconds for canary:N:F:U:S);
+  a unit that gives no result within NANOCODE_CHECK_UNIT_TIMEOUT seconds (default 120, at least S for a pass:M:U:S or canary:N:F:U:S job) past its last measured time fails; logs: output/check/<check>.log
+  --plan: print the crates line, the scenarios line and the simulator jobs, and run nothing
+  --full and --downstream (that step alone): with NANOCODE_DOWNSTREAM naming a consumer list, one line per
+  consumer built against this worktree, each `name source cargo [dir...]`, `name source run command` or
+  `name source pinned reason` (scripts/downstream.example); a pinned consumer is reported and skipped;
+  `deployed <commit> [<YYYY-MM-DD>]` after the source records the nanocode commit it runs in production and the day
+  its 24 h clean window ended, `excluded (reason)` after that marks a consumer that reads no persisted nanocode
+  state in production, which still builds but no format waits on, and one info line per format that a release reads but that is not deployed lists
+  which consumers run a reader build (a report: it never fails the check)";
 
 const SIM: Simulator = Simulator {
     package: "nanocode-sim",
@@ -82,6 +90,12 @@ struct Options {
     seeds: u64,
     sim: bool,
     plan: bool,
+    steps: Steps,
+}
+
+enum Steps {
+    Gate,
+    Downstream,
 }
 
 enum Parsed {
@@ -100,6 +114,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         seeds: 0,
         sim: true,
         plan: false,
+        steps: Steps::Gate,
     };
     let mut seeds = None;
     let mut args = args.iter();
@@ -126,6 +141,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             }
             "--no-sim" => options.sim = false,
             "--plan" => options.plan = true,
+            "--downstream" => options.steps = Steps::Downstream,
             "-h" | "--help" => return Ok(Parsed::Help),
             other => return Err(format!("unknown option {other}")),
         }
@@ -143,6 +159,7 @@ enum Status {
     Ok,
     Fail,
     Skip,
+    Info,
 }
 
 struct Ui {
@@ -157,6 +174,7 @@ impl Ui {
             Status::Ok => ("ok", "\x1b[32m"),
             Status::Fail => ("FAIL", "\x1b[31m"),
             Status::Skip => ("skip", "\x1b[33m"),
+            Status::Info => ("info", "\x1b[36m"),
         };
         let (word, rest) = gate::line(word, name, secs, detail);
         let (on, off) = if self.color {
@@ -184,6 +202,100 @@ impl Ui {
     fn fail(&mut self, name: &str) {
         let _ = File::create(self.logs.join(format!("{name}.failed")));
         self.failed.push(name.to_owned());
+    }
+
+    fn downstream(&mut self, report: &downstream::Report) {
+        let log = format!("downstream-{}", report.consumer());
+        let (name, secs, detail) = ("downstream", report.secs(), report.detail());
+        match report.verdict() {
+            Verdict::Built => self.line(Status::Ok, name, secs, detail),
+            Verdict::Pinned(reason) => {
+                self.line(
+                    Status::Skip,
+                    name,
+                    secs,
+                    &format!("{detail} pinned: {reason}"),
+                );
+            }
+            Verdict::Failed { errors, exit } => {
+                let noun = if *errors == 1 { "error" } else { "errors" };
+                self.line(
+                    Status::Fail,
+                    name,
+                    secs,
+                    &format!("{detail}: {errors} {noun} (exit {exit}, output/check/{log}.log)"),
+                );
+                let text = fs::read_to_string(self.log(&log)).unwrap_or_default();
+                Self::print(&gate::failure_lines(&text));
+                self.fail(&log);
+            }
+            Verdict::Broken(error) => {
+                self.line(Status::Fail, name, secs, &format!("{detail}: {error}"));
+                self.fail(&log);
+            }
+        }
+    }
+
+    /// Never fails the check: says when crates/core/sys/text.order, the hot-function layout of dist builds, may no
+    /// longer match the code (scripts/text-order --check measures it, scripts/text-order regenerates it).
+    fn text_order(&self, root: &Path) {
+        let started = Instant::now();
+        let detail = Command::new("python3")
+            .arg("-I")
+            .arg(root.join("scripts/text-order"))
+            .arg("--stale")
+            .current_dir(root)
+            .output()
+            .map_or_else(
+                |error| format!("scripts/text-order: {error}"),
+                |out| String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+            );
+        self.line(
+            Status::Info,
+            "text-order",
+            started.elapsed().as_secs_f64(),
+            &detail,
+        );
+    }
+
+    fn downstreams(&mut self, root: &Path, target: &Path, jobs: usize) {
+        let Some(list) = std::env::var_os(downstream::LIST) else {
+            let why = format!("{} names no consumer list", downstream::LIST);
+            self.line(Status::Skip, "downstream", 0.0, &why);
+            return;
+        };
+        match downstream::readers(Path::new(&list), root) {
+            Ok(lines) => {
+                for line in lines {
+                    self.line(Status::Info, "readers", 0.0, &line);
+                }
+            }
+            Err(error) => self.line(Status::Info, "readers", 0.0, &error.to_string()),
+        }
+        let logs = self.logs.clone();
+        downstream::run(Path::new(&list), root, target, &logs, jobs, &mut |report| {
+            self.downstream(&report);
+        });
+    }
+
+    fn verdict(&self, started: Instant) -> u8 {
+        let secs = started.elapsed().as_secs_f64();
+        let (red, green, off) = if self.color {
+            ("\x1b[31m", "\x1b[32m", "\x1b[0m")
+        } else {
+            ("", "", "")
+        };
+        if self.failed.is_empty() {
+            Self::print(&[format!("{green}GREEN{off} {WORKSPACE} {secs:.1}s")]);
+            return 0;
+        }
+        let mut failed = self.failed.clone();
+        failed.sort();
+        Self::print(&[format!(
+            "{red}RED{off}   {WORKSPACE} {secs:.1}s ({})",
+            failed.join(" ")
+        )]);
+        1
     }
 
     fn step(&mut self, step: &Step, detail: &str) {
@@ -442,12 +554,28 @@ fn run_unit(bin: &Path, job: &SimJob, unit: &Unit, timeout: Duration) -> (i32, S
     (exit, output)
 }
 
+fn measured(jobs: &[SimJob], times: &str, unit: &Unit) -> Duration {
+    let name = jobs[unit.job].name.as_str();
+    let ms = times
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let found = fields.next()? == name
+                && fields.next()?.parse::<u64>().ok()? == unit.from
+                && fields.next()?.parse::<u64>().ok()? == unit.upto;
+            found.then(|| fields.next()?.parse::<u64>().ok()).flatten()
+        })
+        .next_back()
+        .unwrap_or(0);
+    Duration::from_millis(ms)
+}
+
 fn run_units(
     bin: &Path,
     jobs: &[SimJob],
     units: &[Unit],
     workers: usize,
-    timeout: Duration,
+    (timeout, times): (Duration, &str),
 ) -> Vec<Finished> {
     let next = AtomicUsize::new(0);
     let caught: Vec<AtomicBool> = jobs.iter().map(|_| AtomicBool::new(false)).collect();
@@ -462,7 +590,11 @@ fn run_units(
                         continue;
                     }
                     let started = Instant::now();
-                    let (exit, output) = run_unit(bin, job, unit, timeout);
+                    let cap = job
+                        .unit_secs
+                        .map_or(timeout, |secs| timeout.max(Duration::from_secs(secs)));
+                    let budget = cap + measured(jobs, times, unit);
+                    let (exit, output) = run_unit(bin, job, unit, budget);
                     let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                     let outcome = gate::classify(job.kind, exit, &output);
                     if outcome == Outcome::Caught {
@@ -516,7 +648,8 @@ fn simulate(target: &Path, logs: &Path, options: &Options, jobs: &[SimJob]) -> S
         return SimBuild::Failed { done };
     }
     let times_path = sim_target.join("sim-times.txt");
-    let units = gate::units(jobs, &fs::read_to_string(&times_path).unwrap_or_default());
+    let times = fs::read_to_string(&times_path).unwrap_or_default();
+    let units = gate::units(jobs, &times);
     let _ = fs::write(
         logs.join("sim-units.txt"),
         units
@@ -551,11 +684,15 @@ fn simulate(target: &Path, logs: &Path, options: &Options, jobs: &[SimJob]) -> S
                 command
                     .args(["--memory", "--memory-gate", "--only"])
                     .arg(combos.join(","));
-                (logged("memory", logs, command), combos.join(" "))
+                let names = combos
+                    .iter()
+                    .filter_map(|combo| combo.split_whitespace().next())
+                    .collect::<Vec<_>>();
+                (logged("memory", logs, command), names.join(" "))
             })
         });
         let started = Instant::now();
-        let finished = run_units(&bin, jobs, &units, options.jobs, timeout);
+        let finished = run_units(&bin, jobs, &units, options.jobs, (timeout, &times));
         let report = gate::report(&SIM, jobs, &finished, units.len());
         let _ = fs::write(&times_path, report.times.join("\n") + "\n");
         let _ = fs::write(logs.join("sim.log"), report.log.join("\n") + "\n");
@@ -604,6 +741,11 @@ fn memory_combos() -> Vec<String> {
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter(|line| {
+            line.split_whitespace()
+                .next()
+                .is_some_and(|combo| !combo.ends_with("=report") && !combo.ends_with("=measure"))
+        })
         .map(str::to_owned)
         .collect()
 }
@@ -694,6 +836,17 @@ pub fn main(args: &[String]) -> u8 {
         logs: logs.clone(),
         failed: Vec::new(),
     };
+    if matches!(options.steps, Steps::Downstream) {
+        match graph(&logs, options.jobs).and_then(|(_, reported)| worktree_target(&root, reported))
+        {
+            Ok(target) => ui.downstreams(&root, &target, options.jobs),
+            Err(error) => {
+                ui.line(Status::Fail, "scope", 0.0, &error);
+                ui.fail("scope");
+            }
+        }
+        return ui.verdict(started);
+    }
     if !options.plan {
         let scrub = Command::new("cargo-shippy")
             .arg("--version")
@@ -899,6 +1052,7 @@ pub fn main(args: &[String]) -> u8 {
                 Ui::print(&["     this clang can't build python-capi's wasm32 libc++: set NANOCODE_CC to the clang docs/RELEASE-CHAIN.md uses".to_owned()]);
             }
         }
+        ui.text_order(&root);
         if options.full {
             let mut test = cargo(options.jobs);
             test.env("CARGO_TARGET_DIR", target)
@@ -910,6 +1064,7 @@ pub fn main(args: &[String]) -> u8 {
                 &step,
                 &format!("cargo test --lib --bins: {}", FULL_TESTS.join(" ")),
             );
+            ui.downstreams(&root, target, options.jobs);
         }
         let checked = Instant::now();
         sim.map(|handle| (checked, handle.join()))
@@ -995,21 +1150,5 @@ pub fn main(args: &[String]) -> u8 {
             "no simulator scenario reaches the changed crates",
         ),
     }
-    let secs = started.elapsed().as_secs_f64();
-    let (red, green, off) = if ui.color {
-        ("\x1b[31m", "\x1b[32m", "\x1b[0m")
-    } else {
-        ("", "", "")
-    };
-    if ui.failed.is_empty() {
-        Ui::print(&[format!("{green}GREEN{off} {WORKSPACE} {secs:.1}s")]);
-        return 0;
-    }
-    let mut failed = ui.failed.clone();
-    failed.sort();
-    Ui::print(&[format!(
-        "{red}RED{off}   {WORKSPACE} {secs:.1}s ({})",
-        failed.join(" ")
-    )]);
-    1
+    ui.verdict(started)
 }

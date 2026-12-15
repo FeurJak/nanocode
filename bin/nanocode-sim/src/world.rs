@@ -32,13 +32,14 @@ struct State {
     effects: BTreeMap<String, u64>,
     sent: BTreeMap<String, BTreeSet<u64>>,
     acked: BTreeMap<String, BTreeMap<u64, String>>,
+    started: BTreeMap<String, BTreeSet<u64>>,
     seen: BTreeMap<String, BTreeSet<(u64, u64)>>,
+    cancel_target: Option<String>,
+    held: BTreeSet<String>,
     cancelled: BTreeMap<String, BTreeSet<u64>>,
     receipts: BTreeSet<String>,
     durable_receipts: BTreeMap<String, u64>,
     epoch: u64,
-    holds_receipts: bool,
-    crash_pending: bool,
     violations: Vec<String>,
     requests: BTreeMap<String, Value>,
     counts: WorldCounts,
@@ -114,10 +115,6 @@ impl World {
         });
     }
 
-    pub fn request_for(&self, response: &str) -> Option<Value> {
-        self.with(|state| state.requests.get(response).cloned())
-    }
-
     pub fn sent(&self, label: &str, message: u64) {
         self.with(|state| {
             state
@@ -153,6 +150,20 @@ impl World {
         self.with(|state| state.acked.get(label).cloned().unwrap_or_default())
     }
 
+    pub fn start_turn(&self, label: &str, turn: u64) {
+        self.with(|state| {
+            state
+                .started
+                .entry(label.to_owned())
+                .or_default()
+                .insert(turn);
+        });
+    }
+
+    pub fn started(&self, label: &str) -> BTreeSet<u64> {
+        self.with(|state| state.started.get(label).cloned().unwrap_or_default())
+    }
+
     pub fn see(&self, label: &str, turn: u64) {
         self.with(|state| {
             let epoch = state.epoch;
@@ -171,6 +182,27 @@ impl World {
                 .get(label)
                 .is_some_and(|seen| seen.contains(&(state.epoch, turn)))
         })
+    }
+
+    pub fn target_cancel(&self, prefix: String) {
+        assert!(
+            prefix.ends_with('.'),
+            "a cancel target names a turn's children"
+        );
+        self.with(|state| state.cancel_target = Some(prefix));
+    }
+
+    pub fn cancel_target(&self) -> Option<String> {
+        self.with(|state| state.cancel_target.clone())
+    }
+
+    pub fn hold(&self, label: &str) {
+        self.trace(&format!("child {label} held for the forced cancel"));
+        self.with(|state| state.held.insert(label.to_owned()));
+    }
+
+    pub fn holds(&self, prefix: &str) -> bool {
+        self.with(|state| state.held.iter().any(|label| label.starts_with(prefix)))
     }
 
     pub fn cancelled(&self, label: &str, turn: u64) {
@@ -218,18 +250,6 @@ impl World {
 
     pub fn receipted(&self, label: &str) -> bool {
         self.with(|state| state.receipts.contains(label))
-    }
-
-    pub fn hold_receipts(&self) {
-        self.with(|state| state.holds_receipts = true);
-    }
-
-    pub fn crash_pending(&self, pending: bool) {
-        self.with(|state| state.crash_pending = pending);
-    }
-
-    pub fn holds_receipt(&self) -> bool {
-        self.with(|state| state.holds_receipts && state.crash_pending)
     }
 
     pub fn first_violation(&self) -> Option<String> {

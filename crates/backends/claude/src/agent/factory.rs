@@ -13,16 +13,29 @@ pub(super) fn spawn(
         let state = state?;
         let native_model = state.model();
         let host_context = host_context.or_else(|| state.host_context.clone());
-        let mut recipe = recipe;
         let lineage =
             Lineage::child_of(&state.lineage, state.session_id.as_str(), Origin::Subagent);
         let child_id = options
             .session_id
             .clone()
             .unwrap_or_else(|| nanocode_platform::uuid_v7().to_string());
-        state.durable_child(&mut recipe, &child_id, &lineage, "spawn", journal_backed)?;
+        let mut recipe = match state.facts_child(recipe, &child_id, &lineage).await? {
+            Ok(recipe) => recipe,
+            Err(mut recipe) => {
+                state.durable_child(&mut recipe, &child_id, &lineage, "spawn", journal_backed)?;
+                recipe
+            }
+        };
         recipe.session_id = Some(child_id);
         recipe.lineage = Some(lineage);
+        let (folded_model, folded_effort) = match recipe
+            .folded_route
+            .take()
+            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::FactsModelUnrestored))
+        {
+            Some((model, effort)) => (Some(model), Some(effort)),
+            None => (None, None),
+        };
 
         if options.selected_harness_model().is_none()
             && options
@@ -30,12 +43,16 @@ pub(super) fn spawn(
                 .is_none_or(|family| family == HarnessFamily::Claude)
         {
             let mut recipe = recipe;
-            recipe.claude.model = native_model;
+            recipe.claude.model = folded_model.unwrap_or(native_model);
             recipe.effort = state.effort();
             recipe.thinking_mode = state.thinking_mode.get();
             recipe.fast_mode = state.fast_mode.load(Ordering::SeqCst);
+            let mut recipe = recipe.subagent_defaults();
             if let Some(thinking) = options.selected_thinking() {
                 recipe = recipe.thinking(thinking)?;
+            }
+            if let Some(effort) = folded_effort {
+                recipe.effort = effort;
             }
             state.initialize_child_workspace(&mut recipe)?;
             state.share_system_context(&mut recipe);
@@ -52,23 +69,26 @@ pub(super) fn spawn(
             });
         }
         let mut recipe = recipe;
-        recipe.claude.model = selected.as_str().into();
+        recipe.claude.model = folded_model.unwrap_or_else(|| selected.as_str().into());
         if let Some(system) = recipe
             .model_systems
             .iter()
-            .find(|(model, _)| model == selected.as_str())
+            .find(|(model, _)| *model == recipe.claude.model)
             .map(|(_, instructions)| instructions.to_string())
         {
             recipe = recipe.system(system);
         }
 
         recipe.fast_mode = state.fast_mode.load(Ordering::SeqCst) && selected.supports_fast_mode();
+        let mut recipe = recipe.subagent_defaults();
         state.initialize_child_workspace(&mut recipe)?;
         state.share_system_context(&mut recipe);
-        let child = recipe
-            .thinking(options.selected_thinking().expect("resolved thinking"))?
-            .host_context(host_context)
-            .build();
+        let mut recipe =
+            recipe.thinking(options.selected_thinking().expect("resolved thinking"))?;
+        if let Some(effort) = folded_effort {
+            recipe.effort = effort;
+        }
+        let child = recipe.host_context(host_context).build();
         Agent::persist_created(child).await
     })
 }
@@ -82,6 +102,7 @@ pub(super) fn fork(
     let mut recipe = this.recipe();
     Box::pin(async move {
         let state = state?;
+        let requested = request.requested_session_id().map(str::to_owned);
         let (point, origin) = request.into_parts();
         if !matches!(origin, Origin::Fork | Origin::SideConversation) {
             return Err(NanocodeError::InvalidRequest(
@@ -92,17 +113,22 @@ pub(super) fn fork(
         if !snapshot.has_conversation() {
             return Err(NanocodeError::ForkBeforeCompletedTurn);
         }
-        if let Some(sequence) = snapshot.conversation.compacted_pages.clone() {
-            let parent = state.policy.as_ref().ok_or_else(|| {
-                NanocodeError::InvalidRequest(
-                    "a paged compacted history needs its parent's execution policy".into(),
-                )
-            })?;
-            let persisted = parent.load_sequence(sequence).await?;
-            durable::prepend_compacted(&mut snapshot.conversation, persisted)?;
-        }
-        if let Some(parent) = &state.policy {
-            durable::unpage(&mut snapshot.conversation, parent.as_ref()).await?;
+        #[cfg(not(nanocode_gates_only))]
+        {
+            if let Some(sequence) = snapshot.conversation.compacted_pages.clone() {
+                let parent = state.policy.as_ref().ok_or_else(|| {
+                    NanocodeError::InvalidRequest(
+                        "a paged compacted history needs its parent's execution policy".into(),
+                    )
+                })?;
+                let persisted = parent.load_sequence(sequence).await?;
+                durable::prepend_compacted(&mut snapshot.conversation, persisted)?;
+            }
+            if let Some(parent) = &state.policy {
+                durable::unpage(&mut snapshot.conversation, parent.as_ref()).await?;
+            }
+            durable::materialize_code_calls(state.policy.as_deref(), &mut snapshot.conversation)
+                .await?;
         }
 
         snapshot.tasks = None;
@@ -118,12 +144,23 @@ pub(super) fn fork(
         recipe.effort = state.effort();
         recipe.thinking_mode = state.thinking_mode.get();
         recipe.fast_mode = state.fast_mode.load(Ordering::SeqCst);
-        let child_id = nanocode_platform::uuid_v7().to_string();
+        if crate::sim::mutated(crate::sim::Mutation::ForkDropsOneHourCache) {
+            recipe.cache_one_hour = false;
+            recipe.cache_one_hour_explicit = true;
+        } else {
+            recipe.cache_one_hour = state.cache_one_hour.load(Ordering::SeqCst);
+            recipe.cache_one_hour_explicit = state.cache_one_hour_explicit;
+        }
+        let child_id = requested.unwrap_or_else(|| nanocode_platform::uuid_v7().to_string());
         let lineage = Lineage::child_of(&state.lineage, state.session_id.as_str(), origin);
         snapshot.lineage = Some(lineage.clone());
         snapshot.conversation_id = Some(state.conversation_id.clone());
 
-        if let Some(parent) = &state.policy {
+        let (mut recipe, folded) = match state.facts_fork(recipe, &child_id, &lineage).await? {
+            Ok(folded) => (folded, true),
+            Err(unfolded) => (unfolded, false),
+        };
+        if let Some(parent) = state.policy.as_ref().filter(|_| !folded) {
             let child = nanocode_agent_core::SessionInfo::new(
                 child_id.clone(),
                 HarnessFamily::Claude,
@@ -146,7 +183,7 @@ pub(super) fn fork(
             }
         }
         recipe.session_id = Some(child_id);
-        recipe.restored = Some(snapshot);
+        recipe.restored = Some(Box::new(snapshot));
         recipe.lineage = Some(lineage);
         recipe.conversation_id = Some(state.conversation_id.clone());
         state.initialize_child_workspace(&mut recipe)?;
@@ -167,6 +204,13 @@ pub(super) fn restore(
     Box::pin(async move {
         let state = available?;
         let mut recipe = recipe.resume(checkpoint)?;
+        if recipe
+            .lineage
+            .as_ref()
+            .is_none_or(|lineage| lineage.origin == Origin::Subagent)
+        {
+            recipe = recipe.subagent_defaults();
+        }
         if let Some(kept) = recipe
             .restored
             .as_mut()

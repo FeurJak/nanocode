@@ -1,5 +1,5 @@
 use super::{
-    CACHE_LIFETIME, HOUR_CACHE_LIFETIME, HistoryMessage, MessagesRequest, Result, State, add_usage,
+    CACHE_LIFETIME, HOUR_CACHE_LIFETIME, MessagesRequest, Result, State, WireScratch, add_usage,
     event, images, provider_error, spawn_task,
 };
 use crate::{FrozenWireProfile, KeptCache, Settled};
@@ -17,12 +17,13 @@ use std::{
 };
 
 const REFRESH_SOURCE: &str = "cache_refresh";
+const MAX_HEADLESS_BUSY_REFRESHES: u64 = 3;
 
 pub(super) struct KeptRequest {
     pub(super) at: Instant,
     pub(super) events: WeakAgentEventPublisher,
     pub(super) request: Arc<MessagesRequest>,
-    pub(super) sent: Arc<Vec<HistoryMessage>>,
+    pub(super) sent: Arc<WireScratch>,
     pub(super) wire_profile: Option<FrozenWireProfile>,
     pub(super) origin: Option<Arc<str>>,
     pub(super) reach: Duration,
@@ -42,6 +43,10 @@ impl State {
     }
 
     pub(super) fn keep(&self, kept: KeptRequest) {
+        if self.refresh_due(&kept).is_none() {
+            self.kept.set(None);
+            return;
+        }
         self.kept.set(Some(Arc::new(kept)));
         self.refreshes.store(0, Ordering::SeqCst);
         self.kept_changed.notify_waiters();
@@ -77,14 +82,21 @@ impl State {
         }
     }
 
-    fn refresh_due(&self, kept: &KeptRequest) -> Option<Duration> {
+    pub(super) fn refresh_due(&self, kept: &KeptRequest) -> Option<Duration> {
         let one_hour = kept.request.cache_control.as_ref()?.ttl == Some(crate::CacheTtl::OneHour);
-        let allowed = kept
+        let continues = (!self.headless
+            || crate::sim::mutated(crate::sim::Mutation::HeadlessKeepaliveContinues))
+            && (self.lineage.depth == 0
+                || matches!(self.lineage.origin, Origin::Fork | Origin::SideConversation));
+        let mut allowed = kept
             .request
             .model
             .parse::<ClaudeModel>()
             .ok()?
             .cache_refreshes(one_hour, kept.request.speed == Some(crate::Speed::Fast))?;
+        if !continues {
+            allowed = allowed.min(MAX_HEADLESS_BUSY_REFRESHES);
+        }
         KeptCache {
             lifetime: if one_hour {
                 HOUR_CACHE_LIFETIME
@@ -96,16 +108,14 @@ impl State {
             refreshes: self.refreshes.load(Ordering::SeqCst),
             allowed,
         }
-        .refresh_wait(self.settled(kept), self.refresh_idle)
+        .refresh_wait(self.settled(kept, continues), self.refresh_idle)
     }
 
-    fn settled(&self, kept: &KeptRequest) -> Settled {
+    fn settled(&self, kept: &KeptRequest, continues: bool) -> Settled {
         if self.conversation.busy() {
             return Settled::Working;
         }
-        if self.lineage.depth > 0
-            && !matches!(self.lineage.origin, Origin::Fork | Origin::SideConversation)
-        {
+        if !continues {
             return Settled::ChildDone;
         }
         let since_kept = nanocode_platform::elapsed(kept.at);
@@ -176,6 +186,7 @@ impl State {
                                 cache_write_tokens: usage.cache_creation_input_tokens,
                             },
                             output_tokens: usage.output_tokens,
+                            output_tokens_details: None,
                             total_tokens: input_tokens.saturating_add(usage.output_tokens),
                             estimated_cost_nano_usd: usage
                                 .estimated_cost
@@ -260,6 +271,7 @@ impl State {
 }
 
 async fn keep_cache(state: Weak<State>, changed: Arc<Notify>) {
+    let _counted = crate::sim::KeepTask::started();
     loop {
         let notified = changed.notified();
         let mut notified = std::pin::pin!(notified);
@@ -288,5 +300,14 @@ async fn keep_cache(state: Weak<State>, changed: Arc<Notify>) {
             return;
         }
         state.refresh_kept().await;
+    }
+}
+
+impl Drop for State {
+    /// Wakes a keep task waiting for the cache to come due, so it finds the agent gone and ends.
+    /// Otherwise a dropped agent's task sleeps out the cache lifetime (up to an hour), holding
+    /// its future, its wait on kept_changed and the agent's allocation through its weak handle.
+    fn drop(&mut self) {
+        self.kept_changed.notify_waiters();
     }
 }

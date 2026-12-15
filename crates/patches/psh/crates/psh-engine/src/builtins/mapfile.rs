@@ -161,6 +161,7 @@ pub(super) async fn mapfile(vp: &mut Vp, args: &[Vec<u8>]) -> R {
     let mut chunk = vec![0u8; if count > 0 { 1 } else { 16 * 1024 }];
     let mut stored = 0i64;
     let mut skipped = 0i64;
+    let held = crate::sched::Lease::new(&vp.core.sched);
     loop {
         if count > 0 && stored >= count {
             break;
@@ -190,6 +191,10 @@ pub(super) async fn mapfile(vp: &mut Vp, args: &[Vec<u8>]) -> R {
             if n == 0 {
                 eof = true;
             } else {
+                if !held.grow(n) {
+                    crate::sched::checkpoint(&vp.core.sched).await;
+                    return Ok(1);
+                }
                 buf.extend_from_slice(&chunk[..n]);
             }
         };
@@ -219,6 +224,8 @@ pub(super) async fn mapfile(vp: &mut Vp, args: &[Vec<u8>]) -> R {
             )
             .await?;
         }
+        vp.core.sched.charge(size_of::<(i64, Vec<u8>)>());
+        crate::sched::checkpoint(&vp.core.sched).await;
         if let Value::Indexed(m) = &mut vp.vars.entry(&name).value {
             m.insert(index, line);
         }

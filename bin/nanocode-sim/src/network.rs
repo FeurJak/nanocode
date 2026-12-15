@@ -139,10 +139,6 @@ fn transport(detail: &str, unsent: bool) -> HttpError {
 }
 
 impl Network {
-    pub const fn mutation(&self) -> WireMutation {
-        self.mutation
-    }
-
     pub fn new(
         seed: u64,
         world: Arc<World>,
@@ -298,9 +294,6 @@ impl Network {
                 timeout: false,
                 unsent: false,
             })?;
-        if reply.held {
-            nanocode_platform::sleep(Duration::from_millis(crate::whole::CRASH_HORIZON_MS)).await;
-        }
         nanocode_platform::sleep(Duration::from_millis(headers_ms)).await;
         let bytes = reply.body.into_bytes();
         let mut parts = VecDeque::new();

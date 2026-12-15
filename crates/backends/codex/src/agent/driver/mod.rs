@@ -8,7 +8,7 @@ use super::execution::{
 };
 use super::spawn::{validate_model_reasoning_mode, validate_model_thinking};
 use super::*;
-pub(super) use branch::{AgentOrigin, BranchSpawner};
+pub(super) use branch::{AgentOrigin, BranchSpawner, PromptCacheKeyMode};
 pub(super) use control::DriverShutdown;
 use control::{
     TurnDefaults, begin_shutdown, cancel_queued_turn, handle_idle_command, model_change_locked,
@@ -30,6 +30,7 @@ pub(super) struct AgentDriver {
     pub(super) execution: Execution,
 
     pub(super) initial_persisted: Option<oneshot::Sender<Result<()>>>,
+    pub(super) ending_turn: Arc<nanocode_sync::Atom<Option<u64>>>,
 }
 
 impl AgentDriver {
@@ -92,7 +93,8 @@ impl AgentDriver {
             super::executor::spawn_driver(connect)?;
         }
         let mut turn_index = 0_u64;
-        let mut logical_turn_index = 0_u64;
+        let logical_seed = self.execution.logical_turn();
+        let mut logical_turn_index = logical_seed.as_ref().map_or(0, |(turn, _)| *turn);
         let mut latest_fork_checkpoint = inherited_checkpoint;
         let mut queued_turns = VecDeque::new();
         let mut pending_compact = None;
@@ -103,7 +105,7 @@ impl AgentDriver {
         let mut shutdown_failures = Vec::new();
         let mut initial_notices = Ok(());
         for text in std::mem::take(&mut self.spawner.initial_developer_messages) {
-            match model.append_developer_message(text, self.workspace.as_deref()) {
+            match model.append_developer_message(text, None, self.workspace.as_deref()) {
                 Ok(snapshot) => {
                     latest_fork_checkpoint = Some(Arc::new(CommittedSession::new(
                         Arc::clone(&self.spawner.lineage_id),
@@ -352,7 +354,7 @@ impl AgentDriver {
                                     default_service_tier,
                                     self.spawner.config.reasoning_mode,
                                 ),
-                                text,
+                                (text, message_result.prefix()),
                                 self.workspace.as_deref(),
                             )
                             .await;
@@ -559,37 +561,40 @@ impl AgentDriver {
                             result.skip();
                             return;
                         }
-                        let committed =
-                            match model.append_developer_message(text, self.workspace.as_deref()) {
-                                Ok(snapshot) => {
-                                    let checkpoint = Arc::new(CommittedSession::new(
-                                        Arc::clone(&self.spawner.lineage_id),
-                                        thread_model,
-                                        default_thinking,
-                                        default_service_tier,
-                                        self.spawner.config.reasoning_mode,
-                                        snapshot,
-                                    ));
-                                    match self.execution.commit_checkpoint(&checkpoint).await {
-                                        Ok(()) => {
-                                            latest_fork_checkpoint = Some(checkpoint);
-                                            Ok(())
-                                        }
-                                        Err(error) => {
-                                            *model = model_from_checkpoint(
-                                                &self.events,
-                                                &self.transport_stats,
-                                                &self.tools,
-                                                &self.spawner,
-                                                &prompt_cache,
-                                                latest_fork_checkpoint.as_deref(),
-                                            );
-                                            Err(error)
-                                        }
+                        let committed = match model.append_developer_message(
+                            text,
+                            result.prefix(),
+                            self.workspace.as_deref(),
+                        ) {
+                            Ok(snapshot) => {
+                                let checkpoint = Arc::new(CommittedSession::new(
+                                    Arc::clone(&self.spawner.lineage_id),
+                                    thread_model,
+                                    default_thinking,
+                                    default_service_tier,
+                                    self.spawner.config.reasoning_mode,
+                                    snapshot,
+                                ));
+                                match self.execution.commit_checkpoint(&checkpoint).await {
+                                    Ok(()) => {
+                                        latest_fork_checkpoint = Some(checkpoint);
+                                        Ok(())
+                                    }
+                                    Err(error) => {
+                                        *model = model_from_checkpoint(
+                                            &self.events,
+                                            &self.transport_stats,
+                                            &self.tools,
+                                            &self.spawner,
+                                            &prompt_cache,
+                                            latest_fork_checkpoint.as_deref(),
+                                        );
+                                        Err(error)
                                     }
                                 }
-                                Err(error) => Err(error),
-                            };
+                            }
+                            Err(error) => Err(error),
+                        };
                         let reopen = complete_developer_message(result, committed, || {
                             agent_session_context(
                                 latest_fork_checkpoint.as_deref(),
@@ -768,6 +773,11 @@ impl AgentDriver {
                         let (cancel_compaction, mut cancel_compaction_rx) = oneshot::channel();
                         let mut cancel_compaction = Some(cancel_compaction);
                         model.set_compaction_thinking(self.spawner.config.compaction_thinking);
+                        model.set_defaults(crate::durability::Settings::new(
+                            default_thinking,
+                            default_service_tier,
+                            self.spawner.config.reasoning_mode,
+                        ));
                         let mut execution: ExecutionFuture<'_, Result<ModelCompactOutcome>> =
                             Box::pin(
                                 model
@@ -1282,7 +1292,14 @@ impl AgentDriver {
                     .or_else(|| execution_operation.as_deref().map(Arc::from)),
             );
             turn_index += 1;
-            logical_turn_index = logical_turn_index.saturating_add(1);
+            let continued = recovered_operation
+                && logical_seed
+                    .as_ref()
+                    .and_then(|(_, owner)| owner.as_deref())
+                    .is_some_and(|owner| execution_operation.as_deref() == Some(owner));
+            if !continued {
+                logical_turn_index = logical_turn_index.saturating_add(1);
+            }
             let prompt_content = nanocode_trace::enabled!(
                 target: "nanocode",
                 nanocode_trace::Level::INFO
@@ -1411,6 +1428,11 @@ impl AgentDriver {
             let input_events = events.clone();
             model.set_events(events);
             model.set_compaction_thinking(self.spawner.config.compaction_thinking);
+            model.set_defaults(crate::durability::Settings::new(
+                default_thinking,
+                default_service_tier,
+                self.spawner.config.reasoning_mode,
+            ));
             let mut execution: ExecutionFuture<'_, Result<ModelTurnOutcome>> = Box::pin(
                 model
                     .execute(
@@ -1425,6 +1447,10 @@ impl AgentDriver {
                             receiver: steer_rx,
                             retained: retained_steers,
                             model_call_index: Arc::clone(&model_call_index),
+                            ending: TurnEnding {
+                                requested: Arc::clone(&self.ending_turn),
+                                key: key.0,
+                            },
                         },
                         cancel_rx,
                         fork_snapshots,
@@ -2038,6 +2064,7 @@ impl AgentDriver {
                             let retryable = error
                                 .responses_error()
                                 .is_some_and(|source| source.retry_advice().is_some())
+                                || matches!(error, NanocodeError::TurnStopped)
                                 || matches!(
                                     disposition,
                                     Some(crate::ExecutionPolicyDisposition::Retry)
@@ -2077,9 +2104,7 @@ impl AgentDriver {
                 }
             };
             let outcome = match outcome {
-                Err(NanocodeError::TurnStopped) if !intake.is_open() => {
-                    Err(NanocodeError::TurnStopped)
-                }
+                Err(NanocodeError::TurnStopped) => Err(NanocodeError::TurnStopped),
                 outcome => {
                     self.execution
                         .recover_failure(execution_operation.as_deref(), outcome)
@@ -2316,10 +2341,10 @@ async fn commit_developer_message(
         ServiceTier,
         ReasoningMode,
     ),
-    text: String,
+    (text, prefix): (String, Option<&str>),
     workspace: Option<&str>,
 ) -> Result<Option<Arc<CommittedSession>>> {
-    let snapshot = model.append_developer_message(text, workspace)?;
+    let snapshot = model.append_developer_message(text, prefix, workspace)?;
     let checkpoint = Arc::new(CommittedSession::new(
         lineage_id,
         model_name,
@@ -2666,7 +2691,7 @@ async fn accept_idle_route(
             }
         }
     }
-    if !execution.identifies_prompts() {
+    if !execution.identifies_prompts() && request_id.is_none() {
         if let Err(error) = execution
             .accepted_input(&events, &prompt, "prompt", None)
             .await
@@ -2853,6 +2878,9 @@ pub(super) fn agent_session_context(
         .map(|checkpoint| checkpoint.model().workspace().to_owned())
         .or_else(|| configured_workspace.map(str::to_owned))
         .map_or_else(|| context_source.resolve_workspace(None), Ok)?;
+    let workspace = context_source
+        .working_directory()
+        .map_or(workspace, str::to_owned);
     Ok(AgentSessionContext::from_backend(
         workspace,
         checkpoint.map_or_else(Vec::new, |checkpoint| checkpoint.model().snapshot_history()),

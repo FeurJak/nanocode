@@ -233,7 +233,7 @@ impl SessionRecord {
 }
 
 pub(crate) fn preview_text(text: &str) -> Option<String> {
-    (!text.trim().is_empty()).then(|| text.chars().take(500).collect())
+    nanocode_durability_core::preview_text(text)
 }
 
 pub use store::*;
@@ -464,6 +464,26 @@ mod store {
         pub input: Value,
     }
 
+    #[derive(Debug)]
+    pub enum Unfinished {
+        Seeded {
+            turn: String,
+            settled: Vec<crate::SeedFact>,
+            facts: Vec<crate::SeedFact>,
+        },
+        Unsupported,
+    }
+
+    fn prompt_input(input: &Value) -> Option<&Value> {
+        let input = match input.get("prompt") {
+            Some(prompt) if input.get("kind").and_then(Value::as_str) == Some("prompt") => prompt,
+            _ => input,
+        };
+        serde_json::from_value::<Prompt>(input.clone())
+            .is_ok()
+            .then_some(input)
+    }
+
     #[derive(Clone, Debug)]
     pub struct Resumable {
         pub record: SessionRecord,
@@ -574,6 +594,34 @@ mod store {
         }
     }
 
+    fn checkpoint_service_tier(
+        formats: &Formats,
+        record: &SessionRecord,
+        checkpoint: Option<&crate::Checkpoint>,
+    ) -> Result<Option<nanocode_agent_core::ServiceTier>> {
+        let Some(checkpoint) = checkpoint else {
+            return Ok(None);
+        };
+        match checkpoint {
+            crate::Checkpoint::Value(value) if is_portable(value) => {
+                match value.get("service_tier") {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(tier) => serde_json::from_value(tier.clone())
+                        .map(Some)
+                        .map_err(Error::InvalidPayload),
+                }
+            }
+            crate::Checkpoint::Value(value) => formats.family(record.family())?.service_tier(value),
+            crate::Checkpoint::Typed { head, hydrated } => {
+                let format = formats.family(record.family())?;
+                match format.service_tier_typed(head, hydrated) {
+                    Some(tier) => tier,
+                    None => format.service_tier(&*checkpoint.value()?),
+                }
+            }
+        }
+    }
+
     impl StoredSession {
         /// The session's transcript, read from its checkpoint when it was
         /// not read at load.
@@ -588,6 +636,15 @@ mod store {
 
         pub fn clear_transcript(&mut self) {
             self.transcript = Transcript::Read(Vec::new());
+        }
+
+        pub fn take_transcript(&mut self) -> Result<Vec<TranscriptItem>> {
+            match std::mem::replace(&mut self.transcript, Transcript::Read(Vec::new())) {
+                Transcript::Read(items) => Ok(items),
+                Transcript::Checkpoint { family, steers } => {
+                    self.checkpoint_transcript(&family, &steers)
+                }
+            }
         }
 
         pub fn into_transcript(self) -> Result<Vec<TranscriptItem>> {
@@ -628,11 +685,42 @@ mod store {
             )
         }
 
+        pub fn checkpoint_service_tier(&self) -> Result<Option<nanocode_agent_core::ServiceTier>> {
+            checkpoint_service_tier(
+                &self.formats,
+                &self.summary.record,
+                self.checkpoint.as_ref(),
+            )
+        }
+
         pub fn session_checkpoint(&self) -> Result<Option<nanocode_agent_core::SessionCheckpoint>> {
             let Some(checkpoint) = &self.checkpoint else {
                 return Ok(None);
             };
             session_checkpoint(&self.formats, &self.summary.record, &*checkpoint.value()?).map(Some)
+        }
+
+        pub fn seed_facts(
+            &self,
+            turn: &str,
+            prompted: &[crate::SeedFact],
+        ) -> Result<Option<Vec<crate::SeedFact>>> {
+            let Some(checkpoint) = &self.checkpoint else {
+                return Ok(Some(Vec::new()));
+            };
+            let value = checkpoint.value()?;
+            let payload = if is_portable(&value) {
+                &value["payload"]
+            } else {
+                &*value
+            };
+            self.formats
+                .family(self.summary.record.family())?
+                .seed_facts(turn, payload, prompted)
+        }
+
+        pub fn listed_summary(&self) -> Result<StateSummary> {
+            described(&self.summary.record, self.summary.preview.clone())
         }
     }
 
@@ -736,6 +824,16 @@ mod store {
             self.store.same_store(&other.store)
         }
 
+        #[must_use]
+        pub fn facts_only(&self) -> bool {
+            StateStore::facts_only(&self.store)
+        }
+
+        #[must_use]
+        pub fn shared_store(&self) -> SharedStore {
+            self.store.clone()
+        }
+
         pub fn new<S: StateStore + 'static>(store: S) -> Result<Self> {
             Ok(Self {
                 reader: None,
@@ -746,6 +844,11 @@ mod store {
 
         pub fn register_format(&self, format: Arc<dyn CheckpointFormat>) -> Result<()> {
             self.formats.register(format)
+        }
+
+        #[must_use]
+        pub fn held_bytes(&self) -> usize {
+            self.store.held_bytes()
         }
 
         pub async fn flush(&self) -> Result<()> {
@@ -765,9 +868,26 @@ mod store {
         }
 
         #[must_use]
+        pub fn with_memory_budget(mut self, budget: nanocode_sync::Budget) -> Self {
+            if let Some(memo) = &self.store.payload_memo {
+                let memo: std::sync::Arc<dyn nanocode_sync::Evict> = memo.clone();
+                budget.evicts(&memo);
+            }
+            self.store.set_memory_budget(budget);
+            self
+        }
+
+        #[must_use]
+        pub fn memory_budget(&self) -> nanocode_sync::Budget {
+            self.store.memory_budget.clone()
+        }
+
+        #[must_use]
         pub fn with_payload_memo(mut self) -> Self {
-            self.store.payload_memo =
-                Some(std::sync::Arc::new(crate::payload_memo::PayloadMemo::new()));
+            let memo = std::sync::Arc::new(crate::payload_memo::PayloadMemo::new());
+            let evict: std::sync::Arc<dyn nanocode_sync::Evict> = memo.clone();
+            self.store.memory_budget.evicts(&evict);
+            self.store.payload_memo = Some(memo);
             self
         }
 
@@ -892,17 +1012,6 @@ mod store {
         #[must_use]
         pub const fn terminal_receipt_limit(&self) -> Option<usize> {
             self.store.terminal_receipt_limit
-        }
-
-        pub fn with_state_format(mut self, format: u8) -> Result<Self> {
-            nanocode_durability_core::JournalState::default().write_format(format)?;
-            self.store.state_format = Some(format);
-            Ok(self)
-        }
-
-        #[must_use]
-        pub const fn state_format(&self) -> Option<u8> {
-            self.store.state_format
         }
 
         #[must_use]
@@ -1114,7 +1223,11 @@ mod store {
         }
 
         pub async fn load(&self, id: &str) -> Result<StoredSession> {
-            loading::load(self, id).await
+            let began = self.store.loading(id);
+            let loaded = loading::load(self, id).await;
+            drop(began);
+            self.store.loaded(id).await;
+            loaded
         }
 
         pub async fn advance(
@@ -1126,7 +1239,19 @@ mod store {
         }
 
         pub async fn load_resumable(&self, id: &str) -> Result<ResumableSession> {
-            loading::load_resumable(self, id).await
+            let began = self.store.loading(id);
+            let loaded = loading::load_resumable(self, id, false).await;
+            drop(began);
+            self.store.loaded(id).await;
+            loaded
+        }
+
+        pub async fn load_resumable_deferred(&self, id: &str) -> Result<ResumableSession> {
+            let began = self.store.loading(id);
+            let loaded = loading::load_resumable(self, id, true).await;
+            drop(began);
+            self.store.loaded(id).await;
+            loaded
         }
 
         pub async fn turns(&self, id: &str) -> Result<Vec<StoredTurn>> {
@@ -1145,21 +1270,203 @@ mod store {
             loading::turn(self, id, request_id).await
         }
 
-        pub async fn completed_after(&self, id: &str, request_id: &str) -> Result<Vec<String>> {
+        pub async fn unfinished(&self, stored: &StoredSession) -> Result<Option<Unfinished>> {
+            use crate::facts::{Fact, Input, InputKind, Marker, TurnStatus as Status};
+            let id = &stored.summary.record.session_id;
             let Some(state) = self.peek(id).await? else {
+                return Ok(None);
+            };
+            let Some((turn, operation)) = state.first_pending_operation() else {
+                return Ok(None);
+            };
+            let turn = turn.to_owned();
+            let input: Value = self.load_payload(id, &operation.input).await?.decode()?;
+            let Some(prompt) = prompt_input(&input) else {
+                return Err(Error::InvalidState(format!(
+                    "session `{id}` holds unfinished turn `{turn}` whose input is not a prompt"
+                )));
+            };
+            let raw = |value: &Value| {
+                serde_json::value::to_raw_value(value).map_err(Error::InvalidPayload)
+            };
+            let mut facts = vec![
+                Fact::Marker(Marker::Status {
+                    turn: turn.clone(),
+                    status: Status::Running,
+                }),
+                Fact::Input(Input {
+                    turn: turn.clone(),
+                    kind: InputKind::Prompt,
+                    value: raw(prompt)?,
+                    metadata: raw(&Value::Object(serde_json::Map::new()))?,
+                    hand: None,
+                    first: None,
+                    session_id: None,
+                    item_id: None,
+                }),
+            ];
+            let continuation = match &operation.continuation {
+                Some(continuation) => Some(self.load_payload(id, continuation).await?.decode()?),
+                None => None,
+            };
+            let mut steps = Vec::with_capacity(operation.steps.len());
+            for (key, step) in &operation.steps {
+                let output = match &step.status {
+                    crate::StepStatus::EffectPending => None,
+                    crate::StepStatus::Completed(output) => {
+                        Some(self.load_payload(id, output).await?.decode()?)
+                    }
+                };
+                steps.push(crate::UnfinishedStep {
+                    key: key.clone(),
+                    kind: step.kind.clone(),
+                    input: self.load_payload(id, &step.input).await?.decode()?,
+                    output,
+                });
+            }
+            let mut steers = Vec::with_capacity(operation.steers.len());
+            for (index, steer) in (operation.retired_steers + 1..).zip(operation.steers.iter()) {
+                steers.push(crate::UnfinishedSteer {
+                    index,
+                    message_id: steer.message_id.clone(),
+                    input: self.load_payload(id, &steer.input).await?.decode()?,
+                    accepted_after: steer.accepted_after_model_call_index,
+                    model_call: steer.model_call_index,
+                });
+            }
+            let checkpoint = stored
+                .checkpoint
+                .as_ref()
+                .map(crate::Checkpoint::value)
+                .transpose()?;
+            let unfinished = crate::UnfinishedTurn {
+                turn: turn.clone(),
+                prompt: prompt.clone(),
+                first: facts.len() as u64 + 1,
+                continuation,
+                steps,
+                steers,
+                retired_model_calls: operation.retired_model_calls,
+            };
+            let backend = self
+                .formats
+                .family(stored.summary.record.family())?
+                .unfinished_facts(
+                    PayloadReader::store(&self.store, id),
+                    checkpoint.as_deref(),
+                    &unfinished,
+                )
+                .await?;
+            let Some(backend) = backend else {
+                return Ok(Some(Unfinished::Unsupported));
+            };
+            facts.extend(backend.turn);
+            Ok(Some(Unfinished::Seeded {
+                turn,
+                settled: backend.settled,
+                facts,
+            }))
+        }
+
+        pub async fn seed_turns(&self, id: &str) -> Result<Vec<crate::SeedFact>> {
+            use crate::facts::{Fact, Input, InputKind, Marker, Outcome, TurnStatus as Status};
+            let raw = |value: &Value| {
+                serde_json::value::to_raw_value(value).map_err(Error::InvalidPayload)
+            };
+            fn prompted(turn: &StoredTurn) -> Option<(&Value, (Outcome, &'static str))> {
+                let outcome = match turn.status {
+                    TurnStatus::Pending => return None,
+                    TurnStatus::Completed => (Outcome::Completed, "completed"),
+                    TurnStatus::Failed => (Outcome::Failed, "failed"),
+                    TurnStatus::Cancelled => (Outcome::Cancelled, "cancelled"),
+                };
+                prompt_input(&turn.input).map(|input| (input, outcome))
+            }
+            let turns = self.sealed_turns(id).await?;
+            let carried = turns
+                .iter()
+                .rev()
+                .find_map(|turn| prompted(turn).map(|(input, outcome)| (turn, input, outcome)));
+            let Some((turn, input, (outcome, status))) = carried else {
                 return Ok(Vec::new());
             };
-            let Some(since) = state
+            let result = raw(&serde_json::json!({
+                "type": "result",
+                "request_id": turn.id,
+                "status": status,
+            }))?;
+            let facts = vec![
+                Fact::Marker(Marker::Status {
+                    turn: turn.id.clone(),
+                    status: Status::Running,
+                }),
+                Fact::Input(Input {
+                    turn: turn.id.clone(),
+                    kind: InputKind::Prompt,
+                    value: raw(input)?,
+                    metadata: raw(&Value::Object(serde_json::Map::new()))?,
+                    hand: None,
+                    first: None,
+                    session_id: None,
+                    item_id: None,
+                }),
+                Fact::Marker(Marker::Status {
+                    turn: turn.id.clone(),
+                    status: Status::Finished {
+                        last: 2,
+                        cost_usd: None,
+                        outcome,
+                        result,
+                    },
+                }),
+            ];
+            assert_eq!(facts.len(), 3, "a carried turn opens, prompts and closes");
+            Ok(facts)
+        }
+
+        async fn sealed_turns(&self, id: &str) -> Result<Vec<StoredTurn>> {
+            let Some(mut state) = self.peek_head(id).await? else {
+                return Ok(Vec::new());
+            };
+            let sealed = state.sealed(&mut self.store.clone(), id).await?;
+            let mut operations: Vec<(&str, &OperationState)> = state
                 .operations()
                 .iter()
+                .chain(sealed.iter())
+                .map(|(operation_id, operation)| (operation_id.as_str(), operation))
+                .collect();
+            operations.sort_by_key(|(_, operation)| operation.accepted_order());
+            self.stored_turns(id, operations, true).await
+        }
+
+        pub async fn answers_after(
+            &self,
+            id: &str,
+            request_id: &str,
+        ) -> Result<Option<Vec<(String, String)>>> {
+            loading::facts_answers_after(self, id, request_id).await
+        }
+
+        pub async fn completed_after(&self, id: &str, request_id: &str) -> Result<Vec<String>> {
+            let state = if crate::sim::mutated(crate::sim::Mutation::TurnRereadsSession) {
+                self.peek(id).await?
+            } else {
+                self.peek_head(id).await?
+            };
+            let Some(mut state) = state else {
+                return Ok(Vec::new());
+            };
+            let sealed = state
+                .sealed_since(&mut self.store.clone(), id, request_id)
+                .await?;
+            let every = || state.operations().iter().chain(sealed.iter());
+            let Some(since) = every()
                 .find(|(operation_id, _)| operation_id.as_str() == request_id)
                 .map(|(_, operation)| operation.accepted_order())
             else {
                 return Ok(Vec::new());
             };
-            let mut completed: Vec<(u64, String)> = state
-                .operations()
-                .iter()
+            let mut completed: Vec<(u64, String)> = every()
                 .filter(|(_, operation)| {
                     operation.accepted_order() > since
                         && matches!(operation.status, OperationStatus::Completed { .. })
@@ -1174,6 +1481,14 @@ mod store {
         }
 
         pub async fn steer_read(&self, id: &str, message_id: &str) -> Result<Option<bool>> {
+            if self.store.facts_only()
+                && let Some(facts) = self.store.facts()
+                && let Some(read) = facts
+                    .steer_read(id.to_owned(), message_id.to_owned())
+                    .await?
+            {
+                return Ok(read);
+            }
             let Some(state) = self.peek(id).await? else {
                 return Ok(None);
             };
@@ -1212,7 +1527,8 @@ mod store {
                 Some(request_id) => state.operation(request_id).is_some(),
                 None => state.first_pending_operation().is_some(),
             };
-            if !found(&state) {
+            let excluded = request_id.is_some_and(|request_id| state.receipts_exclude(request_id));
+            if !found(&state) && !excluded {
                 state
                     .hydrate(&mut self.store.clone(), id, &mut HashSet::new(), true)
                     .await?;
@@ -1262,7 +1578,7 @@ mod store {
         }
 
         pub async fn prepare_session(&self, record: SessionRecord) -> Result<DurableSession> {
-            DurableSession::prepare_new(self.store.clone(), record)
+            DurableSession::prepare_new(self.store.clone(), record).await
         }
 
         pub async fn recovery_checkpoint(
@@ -1292,14 +1608,15 @@ mod store {
             id: &str,
             loaded: Option<(&str, &Value)>,
         ) -> Result<DurableSession> {
-            let record = self.resume_record(id, loaded).await?;
-            DurableSession::prepare_shared_described(
+            let (record, stored) = self.resume_record(id, loaded).await?;
+            Ok(DurableSession::prepare_shared_described(
                 self.store.clone(),
                 id.to_owned(),
                 None,
                 record,
             )
-            .await
+            .await?
+            .stored_as(stored))
         }
 
         pub async fn prepare_resume_loaded(
@@ -1334,20 +1651,22 @@ mod store {
             &self,
             id: &str,
             loaded: Option<(&str, &Value)>,
-        ) -> Result<Option<SessionRecord>> {
+        ) -> Result<(Option<SessionRecord>, Option<SessionRecord>)> {
             let state = self.require_head(id).await?;
-            if state.session().is_some() {
-                return Ok(None);
+            if let Some(stored) = state.session() {
+                return Ok((None, Some(stored.clone())));
             }
             if let (Some(payload), Some((key, checkpoint))) = (state.latest_checkpoint(), loaded)
                 && payload.key() == key
             {
-                return self.infer_record(id, checkpoint).map(Some);
+                return Ok((Some(self.infer_record(id, checkpoint)?), None));
             }
-            self.native_checkpoint(id, &state)
+            let inferred = self
+                .native_checkpoint(id, &state)
                 .await?
                 .map(|checkpoint| self.infer_record(id, &checkpoint))
-                .transpose()
+                .transpose()?;
+            Ok((inferred, None))
         }
 
         pub async fn branch(
@@ -1768,6 +2087,7 @@ mod store {
             &self,
             id: &str,
             state: &DurableState,
+            defers: bool,
         ) -> Result<Option<HydratedCheckpoint>> {
             let Some(payload) = state.latest_checkpoint() else {
                 return Ok(None);
@@ -1778,7 +2098,7 @@ mod store {
                 .as_deref()
                 .and_then(|kept| kept.take(id).map(|checkpoint| (kept, checkpoint)))
             else {
-                return self.whole_checkpoint(id, state).await;
+                return self.whole_checkpoint(id, state, defers).await;
             };
             if checkpoint.key == payload.key() {
                 kept.note_exact();
@@ -1802,6 +2122,7 @@ mod store {
             &self,
             id: &str,
             state: &DurableState,
+            defers: bool,
         ) -> Result<Option<HydratedCheckpoint>> {
             let Some(payload) = state.latest_checkpoint() else {
                 return Ok(None);
@@ -1818,9 +2139,15 @@ mod store {
                 Some(family) => self.formats.family(family)?,
                 None => self.formats.owner(&value)?,
             };
-            let (value, hydrated) = format
-                .hydrate_typed(PayloadReader::store(&self.store, id), value, &mut records)
-                .await?;
+            let reader = PayloadReader::store(&self.store, id);
+            if defers
+                && let Some(head) = format
+                    .hydrate_deferred(reader, &value, &mut records)
+                    .await?
+            {
+                return Ok(Some((head, loaded, records, None)));
+            }
+            let (value, hydrated) = format.hydrate_typed(reader, value, &mut records).await?;
             Ok(Some((value, loaded, records, hydrated)))
         }
 
@@ -1834,15 +2161,18 @@ mod store {
                 return Ok(None);
             };
             let Some(previous) = previous else {
-                return Ok(self.whole_checkpoint(id, state).await?.map(|loaded| {
-                    (
-                        loaded,
-                        Advance {
-                            whole: true,
-                            ..Advance::default()
-                        },
-                    )
-                }));
+                return Ok(self
+                    .whole_checkpoint(id, state, false)
+                    .await?
+                    .map(|loaded| {
+                        (
+                            loaded,
+                            Advance {
+                                whole: true,
+                                ..Advance::default()
+                            },
+                        )
+                    }));
             };
             let mut records = HashSet::new();
             let loaded = payload
@@ -1959,7 +2289,10 @@ mod store {
     }
 
     fn is_auxiliary_state(id: &str) -> bool {
-        id.ends_with(":subagents") || id.ends_with(":process-routes") || id.ends_with(":cells")
+        id.ends_with(":subagents")
+            || id.ends_with(":process-routes")
+            || id.ends_with(":cells")
+            || id.ends_with(crate::pool::POOL)
     }
 
     pub(crate) fn is_listed(state: &DurableState) -> bool {
@@ -1980,12 +2313,19 @@ mod store {
         let Some(record) = state.session().filter(|_| is_listed(state)) else {
             return Ok(None);
         };
+        described(record, preview).map(Some)
+    }
+
+    pub(crate) fn described(
+        record: &SessionRecord,
+        preview: Option<String>,
+    ) -> Result<StateSummary> {
         let attributes = BTreeMap::from([
             ("model".to_owned(), record.model.to_string()),
             ("family".to_owned(), record.family().to_string()),
             ("origin".to_owned(), origin_name(record.lineage.origin)?),
         ]);
-        Ok(Some(StateSummary {
+        Ok(StateSummary {
             scope: record
                 .workspace
                 .as_ref()
@@ -1997,7 +2337,7 @@ mod store {
             attributes,
             updated_at_ms: record.updated_at_ms,
             value: serde_json::to_string(record)?,
-        }))
+        })
     }
 
     fn listed_summary(summary: &SessionSummary) -> Result<StateSummary> {
@@ -2043,26 +2383,7 @@ mod store {
     }
 
     pub(crate) fn prompt_text(input: &Value) -> Option<String> {
-        fn find(value: &Value, depth: usize) -> Option<&str> {
-            if depth > 8 {
-                return None;
-            }
-            match value {
-                Value::Object(object) => {
-                    for key in ["instruction", "text", "prompt", "message"] {
-                        if let Some(text) = object.get(key).and_then(Value::as_str)
-                            && !text.trim().is_empty()
-                        {
-                            return Some(text);
-                        }
-                    }
-                    object.values().find_map(|value| find(value, depth + 1))
-                }
-                Value::Array(items) => items.iter().find_map(|value| find(value, depth + 1)),
-                _ => None,
-            }
-        }
-        find(input, 0).and_then(super::preview_text)
+        nanocode_durability_core::prompt_preview(input)
     }
 
     fn instruction_text(instruction: &PromptInput) -> Option<String> {

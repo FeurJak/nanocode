@@ -88,6 +88,11 @@ enum Command {
         state_id: String,
         result: oneshot::Sender<Result<(), StoreError>>,
     },
+    PutRecords {
+        state_id: String,
+        records: Vec<crate::StoreRecord>,
+        result: oneshot::Sender<Result<bool, StoreError>>,
+    },
     ListStates {
         limit: usize,
         result: oneshot::Sender<Result<Vec<String>, StoreError>>,
@@ -115,6 +120,10 @@ enum Command {
     RememberSummaries {
         summaries: Vec<KnownSummary>,
         result: oneshot::Sender<Result<(), StoreError>>,
+    },
+    ReadSummary {
+        state_id: String,
+        result: oneshot::Sender<Result<Option<crate::StateSummary>, StoreError>>,
     },
     Flush {
         result: oneshot::Sender<Result<(), StoreError>>,
@@ -184,19 +193,23 @@ struct StoreRequest {
 pub struct SharedStore {
     commands: mpsc::UnboundedSender<StoreRequest>,
     colocation: Option<std::sync::Arc<dyn crate::Colocation>>,
+    children: Option<std::sync::Arc<dyn crate::ChildScopes>>,
     facts: Option<std::sync::Arc<dyn crate::FactLogs>>,
+    facts_only: bool,
+    owned_by_caller: bool,
     batches_companion_acquisition: bool,
     supports_events: bool,
     supports_summaries: bool,
     pub(crate) terminal_receipt_limit: Option<usize>,
     pub(crate) logged_prompts: bool,
     pub(crate) deferred_start: bool,
-    pub(crate) state_format: Option<u8>,
     pub(crate) payload_memo: Option<std::sync::Arc<crate::payload_memo::PayloadMemo>>,
     pub(crate) kept_checkpoints: Option<std::sync::Arc<crate::kept_checkpoints::KeptCheckpoints>>,
     pools: std::sync::Arc<crate::pool::Pools>,
     pub(crate) sessions: std::sync::Arc<crate::session::Sessions>,
     readers: Option<std::sync::Arc<dyn crate::StoreHandles>>,
+    budgeted: Option<std::sync::Arc<dyn crate::MemoryBudgeted>>,
+    pub(crate) memory_budget: nanocode_sync::Budget,
 }
 
 #[derive(Clone, Debug)]
@@ -211,12 +224,6 @@ impl WeakSharedStore {
 }
 
 impl SharedStore {
-    #[must_use]
-    pub fn holds_back_formats(&self) -> bool {
-        self.state_format
-            .is_some_and(|format| format < nanocode_durability_core::JournalState::NEWEST_FORMAT)
-    }
-
     pub(crate) fn same_store(&self, other: &Self) -> bool {
         self.commands.same_channel(&other.commands)
     }
@@ -225,7 +232,7 @@ impl SharedStore {
         WeakSharedStore(self.commands.downgrade())
     }
 
-    pub(crate) fn new<S>(store: S) -> crate::Result<Self>
+    pub fn new<S>(store: S) -> crate::Result<Self>
     where
         S: StateStore + 'static,
     {
@@ -236,31 +243,103 @@ impl SharedStore {
         let supports_events = store.supports_events();
         let supports_summaries = store.supports_summaries();
         let colocation = store.colocation();
+        let children = store.child_scopes();
         let facts = store.facts();
+        let facts_only = store.facts_only();
+        let owned_by_caller = store.owned_by_caller();
         let readers = store.handles();
+        let budgeted = store.memory_budgeted();
         let (commands, receiver) = mpsc::unbounded_channel();
-        if store.concurrent_handle().is_some() {
+        if facts_only {
+            let payloads = crate::MemoryStore::new_bounded(64, 128)?;
+            spawn_driver(drive_grouped(
+                FactsOnly {
+                    facts: store,
+                    payloads,
+                    checked: std::collections::HashSet::new(),
+                },
+                receiver,
+            ))?;
+        } else if store.concurrent_handle().is_some() {
             spawn_driver(drive_concurrently(store, receiver))?;
+        } else if owned_by_caller {
+            spawn_owned(drive_grouped(store, receiver))?;
         } else {
             spawn_driver(drive_grouped(store, receiver))?;
         }
         Ok(Self {
             commands,
             colocation,
+            children,
             facts,
+            facts_only,
+            owned_by_caller,
             batches_companion_acquisition,
             supports_events,
             supports_summaries,
             terminal_receipt_limit: None,
             logged_prompts: false,
             deferred_start: false,
-            state_format: None,
             payload_memo: None,
             kept_checkpoints: None,
             pools: std::sync::Arc::default(),
             sessions: std::sync::Arc::default(),
             readers,
+            budgeted,
+            memory_budget: nanocode_sync::Budget::unbounded(),
         })
+    }
+
+    pub(crate) fn loading(&self, state_id: &str) -> crate::Loading {
+        self.budgeted
+            .as_ref()
+            .map_or_else(crate::Loading::default, |budgeted| {
+                budgeted.loading(state_id)
+            })
+    }
+
+    pub(crate) async fn loaded(&self, state_id: &str) {
+        if let Some(budgeted) = &self.budgeted {
+            budgeted.loaded(state_id).await;
+        }
+    }
+
+    pub(crate) fn set_memory_budget(&mut self, budget: nanocode_sync::Budget) {
+        if let Some(budgeted) = &self.budgeted {
+            budgeted.set_memory_budget(budget.clone());
+        }
+        self.memory_budget = budget;
+    }
+
+    pub(crate) async fn spawned(&self, state_id: &str) -> Result<(), StoreError> {
+        let Some(children) = &self.children else {
+            return Ok(());
+        };
+        let place = children.spawn(state_id).await?;
+        nanocode_trace::event!(target: "nc_metrics", nanocode_trace::Level::INFO, {
+            monotonic_counter.nc.durability.children_spawned = 1_u64,
+            own = place == crate::ChildPlace::Own
+        });
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn held_bytes(&self) -> usize {
+        let sessions = self.sessions.update(|sessions| {
+            sessions
+                .iter()
+                .map(|(state_id, live)| state_id.len() + live.held_bytes())
+                .sum::<usize>()
+        });
+        let memo = self
+            .payload_memo
+            .as_deref()
+            .map_or(0, crate::payload_memo::PayloadMemo::held_bytes);
+        let kept = self
+            .kept_checkpoints
+            .as_deref()
+            .map_or(0, crate::kept_checkpoints::KeptCheckpoints::held_bytes);
+        sessions + memo + kept
     }
 
     pub fn adopt(&self, state_id: &str, root: &str) {
@@ -449,6 +528,12 @@ async fn drive_grouped<S: StateStore>(
             && held.is_empty()
         {
             break;
+        }
+        if queued.is_empty() {
+            queued.shrink_to_fit();
+        }
+        if forming.is_empty() {
+            forming.shrink_to_fit();
         }
         nanocode_sync::select! {
             Some(completed) = completions.recv(), if operations + groups > 0 => {
@@ -1327,6 +1412,13 @@ fn run<'a>(
                 Command::CollectUnreachable { state_id, result } => {
                     drop(result.send(store.collect_unreachable(&state_id).await));
                 }
+                Command::PutRecords {
+                    state_id,
+                    records,
+                    result,
+                } => {
+                    drop(result.send(store.put_records(&state_id, &records).await));
+                }
                 Command::ListStates { limit, result } => {
                     drop(result.send(store.list_states(limit).await));
                 }
@@ -1354,6 +1446,9 @@ fn run<'a>(
                 }
                 Command::RememberSummaries { summaries, result } => {
                     drop(result.send(store.remember_summaries(summaries).await));
+                }
+                Command::ReadSummary { state_id, result } => {
+                    drop(result.send(store.read_summary(&state_id).await));
                 }
                 Command::Flush { result } => {
                     drop(result.send(store.flush().await));
@@ -1459,8 +1554,20 @@ impl StateStore for SharedStore {
         self.colocation.clone()
     }
 
+    fn child_scopes(&self) -> Option<std::sync::Arc<dyn crate::ChildScopes>> {
+        self.children.clone()
+    }
+
     fn facts(&self) -> Option<std::sync::Arc<dyn crate::FactLogs>> {
         self.facts.clone()
+    }
+
+    fn facts_only(&self) -> bool {
+        self.facts_only && !crate::sim::mutated(crate::sim::Mutation::FactsOnlyHidden)
+    }
+
+    fn owned_by_caller(&self) -> bool {
+        self.owned_by_caller
     }
 
     fn batches_companion_acquisition(&self) -> bool {
@@ -1737,6 +1844,34 @@ impl StateStore for SharedStore {
         })
     }
 
+    fn put_records<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        records: &'a [crate::StoreRecord],
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        let span = nanocode_trace::info_span!(
+            "durability.store",
+            operation = "put_records",
+            state.id = state_id,
+            queue.duration_ms = nanocode_trace::field::Empty
+        );
+        Box::pin(async move {
+            let (result, receiver) = oneshot::channel();
+            self.commands
+                .send(StoreRequest {
+                    command: Command::PutRecords {
+                        state_id: state_id.to_owned(),
+                        records: records.to_vec(),
+                        result,
+                    },
+                    span,
+                    queued: nanocode_platform::now(),
+                })
+                .map_err(|_| stopped())?;
+            receiver.await.map_err(|_| stopped())?
+        })
+    }
+
     fn collect_unreachable<'a>(
         &'a mut self,
         state_id: &'a str,
@@ -1943,6 +2078,31 @@ impl StateStore for SharedStore {
             receiver.await.map_err(|_| stopped())?
         })
     }
+
+    fn read_summary<'a>(
+        &'a mut self,
+        state_id: &'a str,
+    ) -> StoreFuture<'a, Result<Option<crate::StateSummary>, StoreError>> {
+        let span = nanocode_trace::info_span!(
+            "durability.store",
+            operation = "read_summary",
+            queue.duration_ms = nanocode_trace::field::Empty
+        );
+        Box::pin(async move {
+            let (result, receiver) = oneshot::channel();
+            self.commands
+                .send(StoreRequest {
+                    command: Command::ReadSummary {
+                        state_id: state_id.to_owned(),
+                        result,
+                    },
+                    span,
+                    queued: nanocode_platform::now(),
+                })
+                .map_err(|_| stopped())?;
+            receiver.await.map_err(|_| stopped())?
+        })
+    }
 }
 
 enum ReadCommand {
@@ -2117,6 +2277,14 @@ pub(crate) fn spawn_driver(driver: impl Future<Output = ()> + Send + 'static) ->
         host.spawn(Box::pin(driver));
         return Ok(());
     }
+    if let Some(Some(runtime)) = RUNTIME.get() {
+        drop(nanocode_platform::spawn_on(runtime, driver));
+        return Ok(());
+    }
+    if let Ok(current) = nanocode_executor::Handle::try_current() {
+        drop(nanocode_platform::spawn_on(&current, driver));
+        return Ok(());
+    }
     let runtime = RUNTIME
         .get_or_init(|| {
             let runtime = nanocode_executor::Builder::new_current_thread()
@@ -2125,23 +2293,33 @@ pub(crate) fn spawn_driver(driver: impl Future<Output = ()> + Send + 'static) ->
                 .build()
                 .ok()?;
             let handle = runtime.handle().clone();
-            let start = move || {
-                drop(
-                    std::thread::Builder::new()
-                        .name("nanocode-durability-store".into())
-                        .spawn(move || runtime.block_on(std::future::pending::<()>())),
-                );
-            };
-            match nanocode_executor::Handle::try_current() {
-                Ok(current) => drop(current.spawn(async move { start() })),
-                Err(_) => start(),
-            }
+            drop(
+                std::thread::Builder::new()
+                    .name("nanocode-durability-store".into())
+                    .spawn(move || runtime.block_on(std::future::pending::<()>())),
+            );
             Some(handle)
         })
         .as_ref()
         .ok_or(Error::RuntimeUnavailable)?;
     drop(nanocode_platform::spawn_on(runtime, driver));
     Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn spawn_owned(driver: impl Future<Output = ()> + Send + 'static) -> crate::Result<()> {
+    match nanocode_platform::Handle::try_current() {
+        Ok(runtime) => {
+            runtime.spawn(driver);
+            Ok(())
+        }
+        Err(_) => spawn_driver(driver),
+    }
+}
+
+#[cfg(target_family = "wasm")]
+pub(crate) fn spawn_owned(driver: impl Future<Output = ()> + 'static) -> crate::Result<()> {
+    spawn_driver(driver)
 }
 
 #[cfg(target_family = "wasm")]
@@ -2158,4 +2336,298 @@ pub(crate) fn spawn_operation(operation: impl Future<Output = ()> + Send + 'stat
 #[cfg(target_family = "wasm")]
 pub(crate) fn spawn_operation(operation: impl Future<Output = ()> + 'static) {
     nanocode_platform::spawn_local(operation);
+}
+
+struct FactsOnly<S> {
+    facts: S,
+    payloads: crate::MemoryStore,
+    checked: std::collections::HashSet<String>,
+}
+
+fn restore_error(error: crate::Error) -> StoreError {
+    match error {
+        crate::Error::Store(error) => error,
+        other => StoreError::Backend(format!("restore a session head: {other}")),
+    }
+}
+
+impl<S: StateStore> FactsOnly<S> {
+    async fn restored(&mut self, state_id: &str) -> Result<(), StoreError> {
+        if self.checked.contains(state_id) {
+            return Ok(());
+        }
+        if self.payloads.peek(state_id).await?.payload.is_some() {
+            self.checked.insert(state_id.to_owned());
+            return Ok(());
+        }
+        if let Some(summary) = self.facts.read_summary(state_id).await? {
+            let record: crate::SessionRecord = serde_json::from_str(&summary.value)
+                .map_err(|error| StoreError::Backend(format!("a session record is invalid: {error}")))?;
+            let mut state = crate::DurableState::default();
+            state.advance_revision(1).map_err(restore_error)?;
+            state.set_session(Some(record));
+            let payload = state.checkpoint_payload().map_err(restore_error)?;
+            let records = state.stage_records();
+            let owned = self.payloads.acquire(state_id, OwnerId::new()).await?;
+            self.payloads
+                .commit(
+                    state_id,
+                    &owned.owner,
+                    0,
+                    StateCommit {
+                        payload: &payload,
+                        records: &records,
+                        events: &[],
+                        summary: &SummaryUpdate::Set(summary),
+                        settle: Settle::Durable,
+                    },
+                )
+                .await?;
+            self.payloads.release(state_id, &owned.owner).await?;
+            self.checked.insert(state_id.to_owned());
+        }
+        Ok(())
+    }
+
+    async fn remembered(&mut self, state_id: &str, summary: &SummaryUpdate) -> Result<(), StoreError> {
+        let summary = match summary {
+            SummaryUpdate::Unchanged => return Ok(()),
+            SummaryUpdate::Set(summary) => Some(summary.clone()),
+            SummaryUpdate::Remove => None,
+        };
+        self.facts
+            .remember_summaries(vec![KnownSummary {
+                state_id: state_id.to_owned(),
+                revision: 0,
+                summary,
+            }])
+            .await
+    }
+}
+
+impl<S: StateStore> StateStore for FactsOnly<S> {
+    fn facts(&self) -> Option<std::sync::Arc<dyn crate::FactLogs>> {
+        self.facts.facts()
+    }
+
+    fn facts_only(&self) -> bool {
+        true
+    }
+
+    fn supports_summaries(&self) -> bool {
+        self.facts.supports_summaries()
+    }
+
+    fn list_summaries<'a>(
+        &'a mut self,
+        limit: usize,
+    ) -> StoreFuture<'a, Result<Option<Vec<ListedState>>, StoreError>> {
+        self.facts.list_summaries(limit)
+    }
+
+    fn newest_summaries<'a>(
+        &'a mut self,
+        scope: String,
+        limit: usize,
+        keep: SummaryFilter,
+    ) -> StoreFuture<'a, Result<Option<Vec<ListedState>>, StoreError>> {
+        self.facts.newest_summaries(scope, limit, keep)
+    }
+
+    fn list_briefs<'a>(
+        &'a mut self,
+        scope: Option<String>,
+        limit: usize,
+        keep: BriefFilter,
+    ) -> StoreFuture<'a, Result<Option<Vec<BriefState>>, StoreError>> {
+        self.facts.list_briefs(scope, limit, keep)
+    }
+
+    fn remember_summaries<'a>(
+        &'a mut self,
+        summaries: Vec<KnownSummary>,
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        self.facts.remember_summaries(summaries)
+    }
+
+    fn read_summary<'a>(
+        &'a mut self,
+        state_id: &'a str,
+    ) -> StoreFuture<'a, Result<Option<crate::StateSummary>, StoreError>> {
+        self.facts.read_summary(state_id)
+    }
+
+    fn read_record<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        key: &'a str,
+    ) -> StoreFuture<'a, Result<Option<String>, StoreError>> {
+        Box::pin(async move {
+            self.restored(state_id).await?;
+            self.payloads.read_record(state_id, key).await
+        })
+    }
+
+    fn peek<'a>(
+        &'a mut self,
+        state_id: &'a str,
+    ) -> StoreFuture<'a, Result<StoredState, StoreError>> {
+        Box::pin(async move {
+            self.restored(state_id).await?;
+            self.payloads.peek(state_id).await
+        })
+    }
+
+    fn owner<'a>(
+        &'a mut self,
+        state_id: &'a str,
+    ) -> StoreFuture<'a, Result<Option<OwnerToken>, StoreError>> {
+        Box::pin(async move {
+            self.restored(state_id).await?;
+            self.payloads.owner(state_id).await
+        })
+    }
+
+    fn acquire<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        owner_id: OwnerId,
+    ) -> StoreFuture<'a, Result<OwnedState, StoreError>> {
+        Box::pin(async move {
+            self.facts.flush().await?;
+            self.restored(state_id).await?;
+            self.payloads.acquire(state_id, owner_id).await
+        })
+    }
+
+    fn release<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        owner: &'a OwnerToken,
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        self.payloads.release(state_id, owner)
+    }
+
+    fn flush(&mut self) -> StoreFuture<'_, Result<(), StoreError>> {
+        self.facts.flush()
+    }
+
+    fn acquire_with<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        owner_id: OwnerId,
+        update: crate::StoreUpdate,
+    ) -> StoreFuture<'a, Result<OwnedState, StoreError>> {
+        Box::pin(async move {
+            self.facts.flush().await?;
+            self.restored(state_id).await?;
+            self.payloads.acquire_with(state_id, owner_id, update).await
+        })
+    }
+
+    fn acquire_with_settle<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        owner_id: OwnerId,
+        update: crate::StoreUpdate,
+        settle: Settle,
+    ) -> StoreFuture<'a, Result<OwnedState, StoreError>> {
+        Box::pin(async move {
+            self.facts.flush().await?;
+            self.restored(state_id).await?;
+            self.payloads
+                .acquire_with_settle(state_id, owner_id, update, settle)
+                .await
+        })
+    }
+
+    fn acquire_with_companion<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        owner_id: OwnerId,
+        update: crate::StoreUpdate,
+        companion_id: &'a str,
+        companion_owner: OwnerId,
+    ) -> StoreFuture<'a, Result<(OwnedState, OwnedState), StoreError>> {
+        Box::pin(async move {
+            self.facts.flush().await?;
+            self.restored(state_id).await?;
+            self.restored(companion_id).await?;
+            self.payloads
+                .acquire_with_companion(state_id, owner_id, update, companion_id, companion_owner)
+                .await
+        })
+    }
+
+    fn replace<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        owner: &'a OwnerToken,
+        expected_revision: u64,
+        payload: &'a str,
+        records: &'a [crate::StoreRecord],
+    ) -> StoreFuture<'a, Result<u64, StoreError>> {
+        self.facts.payload_kept(state_id);
+        self.payloads
+            .replace(state_id, owner, expected_revision, payload, records)
+    }
+
+    fn put_records<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        records: &'a [crate::StoreRecord],
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        self.facts.payload_kept(state_id);
+        self.payloads.put_records(state_id, records)
+    }
+
+    fn commit<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        owner: &'a OwnerToken,
+        expected_revision: u64,
+        commit: StateCommit<'a>,
+    ) -> StoreFuture<'a, Result<Committed, StoreError>> {
+        self.facts.payload_kept(state_id);
+        Box::pin(async move {
+            self.remembered(state_id, commit.summary).await?;
+            self.payloads
+                .commit(state_id, owner, expected_revision, commit)
+                .await
+        })
+    }
+
+    fn commit_many(
+        &mut self,
+        commits: Vec<OwnedCommit>,
+    ) -> StoreFuture<'_, Vec<Result<Committed, StoreError>>> {
+        for commit in &commits {
+            self.facts.payload_kept(&commit.state_id);
+        }
+        Box::pin(async move {
+            let mut failed = Vec::with_capacity(commits.len());
+            let mut kept = Vec::with_capacity(commits.len());
+            for commit in commits {
+                match self.remembered(&commit.state_id, &commit.summary).await {
+                    Ok(()) => {
+                        failed.push(None);
+                        kept.push(commit);
+                    }
+                    Err(error) => failed.push(Some(error)),
+                }
+            }
+            let mut committed = self.payloads.commit_many(kept).await.into_iter();
+            failed
+                .into_iter()
+                .map(|failed| match failed {
+                    Some(error) => Err(error),
+                    None => committed.next().unwrap_or_else(|| {
+                        Err(StoreError::Backend(
+                            "the payload store answered fewer commits than it was sent".to_owned(),
+                        ))
+                    }),
+                })
+                .collect()
+        })
+    }
 }

@@ -176,7 +176,13 @@ pub fn sign_request(
         path.push('/');
     }
     let time = utc(unix_seconds);
-    let payload_sha256 = hex(&Sha256::digest(&request.body));
+    let body = request.body.as_bytes().ok_or_else(|| {
+        Error::new(format!(
+            "cannot sign {}: its body streams; collect it first",
+            request.url
+        ))
+    })?;
+    let payload_sha256 = hex(&Sha256::digest(body));
     let mut headers = vec![
         ("host", host),
         (CONTENT_SHA256, payload_sha256.clone()),

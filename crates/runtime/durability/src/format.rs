@@ -2,7 +2,9 @@ use std::{any::Any, collections::HashSet, fmt, future::Future, pin::Pin, sync::A
 
 use nanocode_sync::Swap;
 
-use nanocode_agent_core::{HarnessFamily, SessionCheckpoint, Thinking, session::TranscriptItem};
+use nanocode_agent_core::{
+    HarnessFamily, ServiceTier, SessionCheckpoint, Thinking, session::TranscriptItem,
+};
 use serde_json::Value;
 
 use crate::{EncodedPayload, Error, PayloadReader, Result, SessionRecord};
@@ -13,6 +15,8 @@ pub type FormatFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type FormatFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
 type Render = fn(&(dyn Any + Send + Sync)) -> Result<Value>;
+
+pub type SeedFact = crate::facts::OwnedFact<Box<serde_json::value::RawValue>>;
 
 /// A format's own typed form of a hydrated checkpoint, which can render
 /// the checkpoint's JSON form on demand.
@@ -195,6 +199,36 @@ impl Advanced {
     }
 }
 
+pub struct UnfinishedStep {
+    pub key: String,
+    pub kind: String,
+    pub input: Value,
+    pub output: Option<Value>,
+}
+
+pub struct UnfinishedSteer {
+    pub index: u32,
+    pub message_id: Option<String>,
+    pub input: Value,
+    pub accepted_after: u32,
+    pub model_call: Option<u32>,
+}
+
+pub struct UnfinishedTurn {
+    pub turn: String,
+    pub prompt: Value,
+    pub first: u64,
+    pub continuation: Option<Value>,
+    pub steps: Vec<UnfinishedStep>,
+    pub steers: Vec<UnfinishedSteer>,
+    pub retired_model_calls: u32,
+}
+
+pub struct UnfinishedFacts {
+    pub settled: Vec<SeedFact>,
+    pub turn: Vec<SeedFact>,
+}
+
 pub struct AdmittedTurn<'a> {
     pub input: &'a Value,
     pub steers: usize,
@@ -220,6 +254,15 @@ pub trait CheckpointFormat: Send + Sync {
         _read: &'a mut HashSet<String>,
     ) -> FormatFuture<'a, Result<Value>> {
         self.hydrate(reader, stored)
+    }
+
+    fn hydrate_deferred<'a>(
+        &'a self,
+        _reader: PayloadReader<'a>,
+        _stored: &'a Value,
+        _read: &'a mut HashSet<String>,
+    ) -> FormatFuture<'a, Result<Option<Checkpoint>>> {
+        Box::pin(async { Ok(None) })
     }
 
     fn hydrate_typed<'a>(
@@ -285,16 +328,46 @@ pub trait CheckpointFormat: Send + Sync {
             .thinking())
     }
 
+    fn service_tier(&self, _checkpoint: &Value) -> Result<Option<ServiceTier>> {
+        Ok(None)
+    }
+
     fn transcript(&self, checkpoint: &Value, turns: &[AdmittedTurn<'_>]) -> Vec<TranscriptItem>;
+
+    fn seed_facts(
+        &self,
+        _turn: &str,
+        _checkpoint: &Value,
+        _prompted: &[SeedFact],
+    ) -> Result<Option<Vec<SeedFact>>> {
+        Ok(None)
+    }
 
     /// `thinking` read from a typed checkpoint without rendering its JSON
     /// form; `None` when the format reads only the JSON form.
+    fn unfinished_facts<'a>(
+        &'a self,
+        _reader: PayloadReader<'a>,
+        _checkpoint: Option<&'a Value>,
+        _unfinished: &'a UnfinishedTurn,
+    ) -> FormatFuture<'a, Result<Option<UnfinishedFacts>>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn thinking_typed(
         &self,
         _record: &SessionRecord,
         _head: &Value,
         _hydrated: &Hydrated,
     ) -> Option<Result<Thinking>> {
+        None
+    }
+
+    fn service_tier_typed(
+        &self,
+        _head: &Value,
+        _hydrated: &Hydrated,
+    ) -> Option<Result<Option<ServiceTier>>> {
         None
     }
 

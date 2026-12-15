@@ -6,8 +6,8 @@ use super::RetryAfter;
 
 use super::api_error::{
     api_error_has_code, api_error_is_checkpoint_missing, api_error_is_connection_expired,
-    api_error_is_terminal, invalid_tool_schema_path, retryable_api_error,
-    retryable_api_error_received,
+    api_error_is_content_filter, api_error_is_terminal, api_error_throttle,
+    invalid_tool_schema_path, retryable_api_error, retryable_api_error_received,
 };
 
 #[derive(Debug)]
@@ -127,6 +127,10 @@ pub enum ResponsesError {
         should_retry: Option<bool>,
     },
 
+    Interrupted {
+        detail: String,
+    },
+
     InvalidSseUtf8 {
         detail: String,
     },
@@ -135,6 +139,14 @@ pub enum ResponsesError {
         gateway: &'static str,
 
         operation: &'static str,
+    },
+
+    CrossVendorModel {
+        model: String,
+
+        host: String,
+
+        auth: crate::client::OpenAiAuthMode,
     },
 }
 
@@ -223,6 +235,12 @@ impl std::fmt::Display for ResponsesError {
                 formatter,
                 "Responses HTTPS request was rejected with HTTP {status}: {body}"
             ),
+            Self::Interrupted { detail } => {
+                write!(
+                    formatter,
+                    "the host stopped the Responses request: {detail}"
+                )
+            }
             Self::InvalidSseUtf8 { detail } => write!(
                 formatter,
                 "Responses HTTPS stream contained invalid UTF-8: {detail}"
@@ -230,6 +248,14 @@ impl std::fmt::Display for ResponsesError {
             Self::GatewayUnsupported { gateway, operation } => write!(
                 formatter,
                 "the {gateway} Responses gateway does not document {operation}"
+            ),
+            Self::CrossVendorModel { model, host, auth } => write!(
+                formatter,
+                "{model} is an Anthropic model, and this OpenAI client for {host} holds {}, so the request was not sent: set ANTHROPIC_API_KEY (or ANTHROPIC_BASE_URL) or switch to the Claude harness",
+                match auth {
+                    crate::client::OpenAiAuthMode::ApiKey => "an OpenAI API key",
+                    crate::client::OpenAiAuthMode::ChatGpt => "ChatGPT credentials",
+                }
             ),
         }
     }
@@ -281,11 +307,17 @@ impl ResponsesError {
                 reconnectable: true,
                 ..
             } => ("send_transport", None),
+            Self::Send { detail, .. } if is_transient_transport_detail(detail) => {
+                ("send_transport", None)
+            }
             Self::UnexpectedEnd | Self::Closed { .. } => ("premature_close", None),
             Self::Receive {
                 reconnectable: true,
                 ..
             } => ("receive_transport", None),
+            Self::Receive { detail, .. } if is_transient_transport_detail(detail) => {
+                ("receive_transport", None)
+            }
             Self::ReceiveTimeout { .. } => ("receive_timeout", None),
             Self::Api { event, retry_after } => (retryable_api_error(event)?.0, *retry_after),
 
@@ -294,13 +326,16 @@ impl ResponsesError {
             Self::HttpRequest {
                 retryable: true, ..
             } => ("https_transport", None),
+            Self::HttpRequest { detail, .. } if is_transient_transport_detail(detail) => {
+                ("https_transport", None)
+            }
             Self::HttpRejected {
                 status,
                 body,
                 retry_after,
                 should_retry,
             } if should_retry.unwrap_or_else(|| {
-                retry::retryable_status(*status) && !api_error_is_terminal(body)
+                retry::retryable_status_with_body(*status, body) && !api_error_is_terminal(body)
             }) =>
             {
                 let class = match status {
@@ -349,6 +384,20 @@ impl ResponsesError {
             },
             error => error,
         };
+    }
+
+    pub(crate) fn throttled_for(&self) -> Option<Option<std::time::Duration>> {
+        let hinted = self.retry_after().map(RetryAfter::remaining_delay);
+        match self {
+            Self::HttpRejected {
+                status: 429, body, ..
+            }
+            | Self::HandshakeRejected {
+                status: 429, body, ..
+            } => Some(api_error_throttle(body).flatten().max(hinted)),
+            Self::Api { event, .. } => api_error_throttle(event).map(|reset| reset.max(hinted)),
+            _ => None,
+        }
     }
 
     #[must_use]
@@ -415,6 +464,7 @@ impl ResponsesError {
             {
                 "misalignment_policy_violation"
             }
+            Self::Api { event, .. } if api_error_is_content_filter(event) => "content_filter",
             Self::Api { .. } => "api",
             Self::ContextWindowExceeded { .. } => "context_window_exceeded",
             Self::InvalidImageRequest { .. } => "invalid_image_request",
@@ -435,9 +485,16 @@ impl ResponsesError {
             Self::HttpRejected { status: 429, .. } => "https_rate_limit",
             Self::HttpRejected { status, .. } if (500..=599).contains(status) => "https_server",
             Self::HttpRejected { .. } => "https_rejected",
+            Self::Interrupted { .. } => "interrupted",
             Self::InvalidSseUtf8 { .. } => "invalid_sse_utf8",
             Self::GatewayUnsupported { .. } => "gateway_unsupported",
+            Self::CrossVendorModel { .. } => "cross_vendor_model",
         }
+    }
+
+    #[must_use]
+    pub const fn is_interrupted(&self) -> bool {
+        matches!(self, Self::Interrupted { .. })
     }
 
     #[must_use]
@@ -447,6 +504,11 @@ impl ResponsesError {
             Self::HttpRejected { body, .. } => api_error_is_checkpoint_missing(body),
             _ => false,
         }
+    }
+
+    #[must_use]
+    pub fn is_content_filter(&self) -> bool {
+        matches!(self, Self::Api { event, .. } if api_error_is_content_filter(event))
     }
 
     pub(crate) fn is_connection_expired(&self) -> bool {
@@ -463,18 +525,7 @@ impl ResponsesError {
         let Self::Api { event, .. } = self else {
             return false;
         };
-        serde_json::from_str::<serde_json::Value>(event).is_ok_and(|event| {
-            let response = &event["response"];
-            event["type"] == "response.incomplete"
-                && response["incomplete_details"]["reason"] == "max_output_tokens"
-                && match response["usage"]["output_tokens"].as_u64() {
-                    Some(1) => true,
-                    Some(0) | None => !response["output"]
-                        .as_array()
-                        .is_some_and(|items| items.iter().any(produced_output)),
-                    Some(_) => false,
-                }
-        })
+        is_empty_incomplete_event(event)
     }
 
     #[must_use]
@@ -482,29 +533,7 @@ impl ResponsesError {
         let Self::Api { event, .. } = self else {
             return None;
         };
-        if self.is_empty_incomplete() {
-            return None;
-        }
-        let event = serde_json::from_str::<serde_json::Value>(event).ok()?;
-        let response = &event["response"];
-        if event["type"] != "response.incomplete"
-            || response["incomplete_details"]["reason"] != "max_output_tokens"
-        {
-            return None;
-        }
-        let items = response["output"].as_array()?;
-        if items
-            .iter()
-            .any(|item| !matches!(item["type"].as_str(), Some("reasoning" | "message")))
-        {
-            return None;
-        }
-        items
-            .iter()
-            .filter(|item| produced_output(item))
-            .map(|item| serde_json::from_value(item.clone()).ok())
-            .collect::<Option<Vec<_>>>()
-            .filter(|items| !items.is_empty())
+        cut_output_event(event)
     }
 
     #[must_use]
@@ -701,6 +730,7 @@ impl ResponsesError {
             | Self::Closed { detail }
             | Self::MessageTooLarge { detail }
             | Self::HttpRequest { detail, .. }
+            | Self::Interrupted { detail }
             | Self::InvalidSseUtf8 { detail } => credentials.redact_in_place(detail),
             Self::HandshakeRejected { body, .. } | Self::HttpRejected { body, .. } => {
                 credentials.redact_in_place(body);
@@ -718,22 +748,77 @@ impl ResponsesError {
             | Self::InvalidJson(_)
             | Self::UnexpectedBinary
             | Self::EncodeRequest(_)
-            | Self::GatewayUnsupported { .. } => {}
+            | Self::GatewayUnsupported { .. }
+            | Self::CrossVendorModel { .. } => {}
         }
     }
 }
 
-fn produced_output(item: &serde_json::Value) -> bool {
-    match item["type"].as_str() {
-        Some("reasoning" | "message") => ["content", "summary"].iter().any(|key| {
-            item[*key].as_array().is_some_and(|parts| {
-                parts.iter().any(|part| {
-                    part["text"]
+pub(super) fn is_empty_incomplete_event(event: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(event).is_ok_and(|event| {
+        let response = &event["response"];
+        event["type"] == "response.incomplete"
+            && response["incomplete_details"]["reason"] == "max_output_tokens"
+            && match response["usage"]["output_tokens"].as_u64() {
+                Some(1) => true,
+                Some(0) | None => !response["output"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(produced_output)),
+                Some(_) => false,
+            }
+    })
+}
+
+pub(super) fn cut_output_event(event: &str) -> Option<Vec<crate::client::ResponseItem>> {
+    if is_empty_incomplete_event(event) {
+        return None;
+    }
+    let event = serde_json::from_str::<serde_json::Value>(event).ok()?;
+    let response = &event["response"];
+    if event["type"] != "response.incomplete"
+        || response["incomplete_details"]["reason"] != "max_output_tokens"
+    {
+        return None;
+    }
+    let items = response["output"].as_array()?;
+    if items
+        .iter()
+        .any(|item| !matches!(item["type"].as_str(), Some("reasoning" | "message")))
+    {
+        return None;
+    }
+    items
+        .iter()
+        .filter(|item| produced_output(item))
+        .map(|item| serde_json::from_value(item.clone()).ok())
+        .collect::<Option<Vec<_>>>()
+        .filter(|items| !items.is_empty())
+}
+
+fn has_non_empty_parts(item: &serde_json::Value) -> bool {
+    ["content", "summary"].iter().any(|key| {
+        item[*key].as_array().is_some_and(|parts| {
+            parts.iter().any(|part| {
+                part["text"]
+                    .as_str()
+                    .is_some_and(|text| !text.trim().is_empty())
+                    || part["refusal"]
                         .as_str()
                         .is_some_and(|text| !text.trim().is_empty())
-                })
             })
-        }),
+        })
+    })
+}
+
+fn produced_output(item: &serde_json::Value) -> bool {
+    match item["type"].as_str() {
+        Some("reasoning") => {
+            item["encrypted_content"]
+                .as_str()
+                .is_some_and(|text| !text.trim().is_empty())
+                || has_non_empty_parts(item)
+        }
+        Some("message") => has_non_empty_parts(item),
         _ => true,
     }
 }
@@ -747,9 +832,94 @@ fn invalid_provider_stream(detail: &str) -> bool {
     })
 }
 
+fn is_transient_transport_detail(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("network connection lost")
+        || lower.contains("connection closed: this durable object instance is no longer active")
+        || lower.contains("container port connection closed unexpectedly")
+        || lower.contains("connection reset by peer")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct RetryAdvice {
     pub class: &'static str,
 
     pub server_delay: Option<RetryAfter>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_filter_incomplete_is_classified_and_non_retryable() {
+        let event = r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"},"output":[]}}"#;
+        let error = ResponsesError::api_event(event.to_owned());
+        assert!(error.is_content_filter());
+        assert_eq!(error.class(), "content_filter");
+        assert!(error.retry_advice().is_none());
+        assert!(error.is_terminal_provider_error());
+        assert!(!error.is_empty_incomplete());
+        assert!(error.cut_output().is_none());
+    }
+
+    #[test]
+    fn truncated_tool_call_max_output_tokens_is_retryable() {
+        let function_event = r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"output_tokens":42},"output":[{"type":"function_call","call_id":"call_1","name":"exec_command","arguments":"{\"cmd\":\"echo"}]}}"#;
+        let function_error = ResponsesError::api_event(function_event.to_owned());
+        assert!(!function_error.is_content_filter());
+        assert!(!function_error.is_empty_incomplete());
+        assert!(function_error.cut_output().is_none());
+        let advice = function_error
+            .retry_advice()
+            .expect("truncated function_call should be retryable");
+        assert_eq!(advice.class, "incomplete_max_output_tokens");
+        assert!(advice.server_delay.is_none());
+
+        let custom_event = r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"output_tokens":64},"output":[{"type":"custom_tool_call","call_id":"call_2","name":"exec","input":"const x ="}]}}"#;
+        let custom_error = ResponsesError::api_event(custom_event.to_owned());
+        assert!(!custom_error.is_empty_incomplete());
+        assert!(custom_error.cut_output().is_none());
+        let advice = custom_error
+            .retry_advice()
+            .expect("truncated custom_tool_call should be retryable");
+        assert_eq!(advice.class, "incomplete_max_output_tokens");
+        assert!(advice.server_delay.is_none());
+    }
+
+    #[test]
+    fn resumable_and_empty_max_output_tokens_are_not_retried_by_middleware() {
+        let resumable_event = r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"partial"}]}]}}"#;
+        let resumable = ResponsesError::api_event(resumable_event.to_owned());
+        assert!(resumable.cut_output().is_some());
+        assert!(!resumable.is_empty_incomplete());
+        assert!(resumable.retry_advice().is_none());
+
+        let empty_event = r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"output_tokens":0},"output":[]}}"#;
+        let empty = ResponsesError::api_event(empty_event.to_owned());
+        assert!(empty.is_empty_incomplete());
+        assert!(empty.cut_output().is_none());
+        assert!(empty.retry_advice().is_none());
+    }
+
+    #[test]
+    fn encrypted_only_reasoning_incomplete_is_resumable_cut_output() {
+        let event = r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"output_tokens":128000},"output":[{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"gAAAA_encrypted_reasoning_blob"}]}}"#;
+        let error = ResponsesError::api_event(event.to_owned());
+        assert!(!error.is_empty_incomplete());
+        assert!(error.retry_advice().is_none());
+        let items = error
+            .cut_output()
+            .expect("encrypted-only reasoning item must be preserved as cut output");
+        assert_eq!(items.len(), 1);
+        assert!(matches!(
+            &items[0],
+            crate::client::ResponseItem::Reasoning {
+                encrypted_content: Some(blob),
+                ..
+            } if blob.as_ref() == "gAAAA_encrypted_reasoning_blob"
+        ));
+    }
 }

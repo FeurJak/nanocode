@@ -1,3 +1,4 @@
+mod plan;
 mod subscription;
 
 use std::io::{IsTerminal, Write};
@@ -20,7 +21,6 @@ use crate::{
 };
 
 const GCLOUD: &str = "gcloud";
-const ADC_LOGIN: [&str; 3] = ["auth", "application-default", "login"];
 const SETTLED_SUCCESSES: usize = 3;
 const SETTLE_ATTEMPTS: usize = 60;
 const SETTLE_GAP: Duration = Duration::from_secs(5);
@@ -98,6 +98,17 @@ pub(crate) fn login_config(mut config: GoogleConfig) -> GoogleConfig {
 
 pub(crate) async fn login(args: LoginArgs) -> Result<()> {
     let config = login_config(args.google.config());
+    if config.method == Some(AuthMethod::GoogleAiPlan) {
+        plan::login(
+            &mut Report::Terminal,
+            crate::login::opens_browser(args.no_browser),
+        )
+        .await?;
+        eprintln!(
+            "Signed in to the Google AI plan. Run: nanocode -m {DEFAULT_MODEL} --google-auth google-ai-plan"
+        );
+        return Ok(());
+    }
     if args.no_browser && config.method != Some(AuthMethod::Antigravity) {
         return Err(
             "--no-browser requires subscription login; use nanocode login antigravity --no-browser"
@@ -105,7 +116,11 @@ pub(crate) async fn login(args: LoginArgs) -> Result<()> {
         );
     }
     if config.method == Some(AuthMethod::Antigravity) {
-        subscription::login(&mut Report::Terminal, !args.no_browser).await?;
+        subscription::login(
+            &mut Report::Terminal,
+            crate::login::opens_browser(args.no_browser),
+        )
+        .await?;
         eprintln!(
             "Signed in to Antigravity. Run: nanocode -m {DEFAULT_MODEL}\nUse --google-auth antigravity to override configured Google API keys, gateways or Vertex settings."
         );
@@ -126,8 +141,26 @@ pub async fn setup(args: SetupArgs) -> Result<()> {
         } => {
             let config = google.config();
             let model = model.unwrap_or_else(|| DEFAULT_MODEL.to_owned());
-            if no_browser && config.method != Some(AuthMethod::Antigravity) {
-                return Err("--no-browser requires --google-auth antigravity".into());
+            if no_browser
+                && !matches!(
+                    config.method,
+                    Some(AuthMethod::Antigravity | AuthMethod::GoogleAiPlan)
+                )
+            {
+                return Err(
+                    "--no-browser requires --google-auth antigravity or google-ai-plan".into(),
+                );
+            }
+            if !check && config.method == Some(AuthMethod::GoogleAiPlan) {
+                plan::login(
+                    &mut Report::Terminal,
+                    crate::login::opens_browser(no_browser),
+                )
+                .await?;
+                eprintln!(
+                    "Done. Run: nanocode -m {model} --google-auth google-ai-plan\nCheck with nanocode setup google --google-auth google-ai-plan --check."
+                );
+                return Ok(());
             }
             match check {
                 true => self::check(&config, &model).await,
@@ -182,43 +215,55 @@ async fn confirm(question: String) -> bool {
         .is_some_and(|answer| matches!(answer.to_ascii_lowercase().as_str(), "y" | "yes"))
 }
 
+fn adc_login_args() -> [&'static str; 4] {
+    let browser = if crate::login::opens_browser(false) {
+        "--launch-browser"
+    } else {
+        "--no-launch-browser"
+    };
+    ["auth", "application-default", "login", browser]
+}
+
 async fn adc_login(gcloud: Option<&std::path::Path>, report: &mut Report) -> Result<()> {
+    let args = adc_login_args();
+    let command = format!("{GCLOUD} {}", args.join(" "));
     let Some(gcloud) = gcloud.map(std::path::Path::to_path_buf) else {
         return Err(format!(
-            "gcloud is not installed: install the Google Cloud CLI (https://cloud.google.com/sdk/docs/install), then run {GCLOUD} {}, or use a Gemini API key. {API_KEY_HELP}",
-            ADC_LOGIN.join(" ")
+            "gcloud is not installed: install the Google Cloud CLI (https://cloud.google.com/sdk/docs/install), then run {command}, or use a Gemini API key. {API_KEY_HELP}"
         )
         .into());
     };
-    report.say(format!("Running {GCLOUD} {} ...", ADC_LOGIN.join(" ")));
+    report.say(format!("Running {command} ..."));
     if let Report::Notices { events, codes } = report {
         let Some(codes) = codes.take() else {
             return Err("the Google sign-in has no way to take a verification code".into());
         };
         let events = events.clone();
-        return nanocode_platform::spawn_blocking(move || piped_adc_login(&gcloud, &events, codes))
-            .await?;
+        return nanocode_platform::spawn_blocking(move || {
+            piped_adc_login(&gcloud, args, &events, codes)
+        })
+        .await?;
     }
     let status = nanocode_platform::spawn_blocking(move || {
-        std::process::Command::new(gcloud).args(ADC_LOGIN).status()
+        std::process::Command::new(gcloud).args(args).status()
     })
     .await??;
     match status.success() {
         true => Ok(()),
-        false => Err(format!("{GCLOUD} {} failed ({status})", ADC_LOGIN.join(" ")).into()),
+        false => Err(format!("{command} failed ({status})").into()),
     }
 }
 
 fn piped_adc_login(
     gcloud: &std::path::Path,
+    args: [&str; 4],
     events: &UnboundedSender<AppEvent>,
     (code_holder, mut codes): (UnboundedSender<String>, UnboundedReceiver<String>),
 ) -> Result<()> {
     use std::io::BufRead;
     use std::process::Stdio;
     let mut child = std::process::Command::new(gcloud)
-        .args(ADC_LOGIN)
-        .arg("--launch-browser")
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -241,12 +286,10 @@ fn piped_adc_login(
             } else if line.starts_with("https://") {
                 let text = match console {
                     true => format!(
-                        "{}, then paste the verification code it shows with /login vertex CODE",
+                        "{}\nThen paste the verification code it shows with /login vertex CODE",
                         crate::login::browse(SIGN_IN_PAGE, line)
                     ),
-                    false => format!(
-                        "opened {SIGN_IN_PAGE} in your browser; if it did not appear, visit {line}"
-                    ),
+                    false => crate::login::browser_notice(SIGN_IN_PAGE, line, true),
                 };
                 drop(events.send(AppEvent::Notice(NoticeLevel::Info, text)));
             } else if line.starts_with("ERROR") {
@@ -279,7 +322,7 @@ fn piped_adc_login(
         true => Ok(()),
         false => Err(format!(
             "{GCLOUD} {} failed ({status}){}{}; to sign in outside nanocode, run it in a terminal, then /login vertex again",
-            ADC_LOGIN.join(" "),
+            args.join(" "),
             match errors.is_empty() {
                 true => "",
                 false => ": ",
@@ -374,7 +417,10 @@ pub(crate) async fn google(
     report: &mut Report,
 ) -> Result<String> {
     if config.method == Some(AuthMethod::Antigravity) {
-        return subscription::login(report, true).await;
+        return subscription::login(report, crate::login::opens_browser(false)).await;
+    }
+    if config.method == Some(AuthMethod::GoogleAiPlan) {
+        return plan::login(report, crate::login::opens_browser(false)).await;
     }
     if let Some(method @ (AuthMethod::ApiKey | AuthMethod::VertexExpress | AuthMethod::Gateway)) =
         config.method
@@ -515,6 +561,9 @@ async fn check(config: &GoogleConfig, model: &str) -> Result<()> {
         Route::Antigravity { project } => {
             println!("project:  {project} (subscription-managed, not a Vertex billing project)");
         }
+        Route::GoogleAiPlan => {
+            println!("plan:     Google AI plan per-user quota (Interactions API)");
+        }
         Route::GeminiApi | Route::Gateway | Route::VertexExpress => {}
     }
     println!("base:     {}", endpoint.base_url);
@@ -524,21 +573,22 @@ async fn check(config: &GoogleConfig, model: &str) -> Result<()> {
     }
     let client = Client::new(endpoint, sender).with_retry(RetryPolicy::NONE);
     let started = nanocode_platform::now();
-    let (operation, result) = if method == AuthMethod::Antigravity {
-        (
-            "generateContent",
-            client.generate(model, GENERATE_BODY).await.map(|_| ()),
-        )
-    } else {
-        let path = client.endpoint().model_path(model, "countTokens");
-        (
-            "countTokens",
-            client
-                .json(Method::POST, &path, COUNT_TOKENS_BODY)
-                .await
-                .map(|_| ()),
-        )
-    };
+    let (operation, result) =
+        if matches!(method, AuthMethod::Antigravity | AuthMethod::GoogleAiPlan) {
+            (
+                "generateContent",
+                client.generate(model, GENERATE_BODY).await.map(|_| ()),
+            )
+        } else {
+            let path = client.endpoint().model_path(model, "countTokens");
+            (
+                "countTokens",
+                client
+                    .json(Method::POST, &path, COUNT_TOKENS_BODY)
+                    .await
+                    .map(|_| ()),
+            )
+        };
     match result {
         Ok(_) => {
             println!("probe:    ok ({operation} in {:?})", started.elapsed());

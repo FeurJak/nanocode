@@ -99,6 +99,8 @@ pub(crate) struct Call {
     pub(crate) entry: Option<Handle>,
     /// The settled value
     pub(crate) result: Option<Handle>,
+    /// First unhandled promise rejection captured when the call settles
+    pub(crate) unhandled: Option<String>,
     /// Over (settled or failed): nothing more runs
     pub(crate) over: bool,
 }
@@ -140,7 +142,7 @@ pub(crate) fn exception(vm: &mut Vm, e: Raw) -> Error {
 impl Instance {
     pub(crate) fn new(snapshot: Snapshot, limits: Limits) -> Result<Instance, Error> {
         let opts = vm_options(limits.memory, snapshot.frozen_builtins());
-        let bytes = snapshot.image_buffer(limits.memory);
+        let bytes = snapshot.image_buffer(limits.memory)?;
         let mut vm = guard_vm(|| Vm::from_bytes_trusted(bytes, opts))?.map_err(|e| match e {
             djs_core::heap::LoadError::TooLarge => Error::OutOfMemory,
             e => Error::Usage(format!("cannot load the snapshot: {e:?}")),
@@ -202,10 +204,11 @@ impl Instance {
             return Ok(());
         }
         self.call = None;
-        let image = self.snapshot.clone();
+        let snapshot = self.snapshot.clone();
+        let image = snapshot.image()?;
         let reset = self.guard(|vm| {
-            vm.reset_to(image.image())?;
-            vm.track_image(image.image_len(), std::iter::empty());
+            vm.reset_to(&image)?;
+            vm.track_image(image.len(), std::iter::empty());
             Ok::<(), djs_core::heap::LoadError>(())
         })?;
         match reset {
@@ -225,9 +228,10 @@ impl Instance {
     /// [`Instance::reset`] can, by copying the image. For a pool that keeps the instances
     /// short calls leave and drops the others.
     pub fn reset_written(&mut self) -> Result<bool, Error> {
-        let image = self.snapshot.clone();
+        let snapshot = self.snapshot.clone();
+        let image = snapshot.image()?;
         let restored = self.guard(|vm| {
-            let restored = vm.restore_image(image.image());
+            let restored = vm.restore_image(&image);
             if restored {
                 vm.set_interrupt(None);
             }
@@ -352,6 +356,173 @@ impl Instance {
         })
     }
 
+    /// Compiles body directly as a strict async function and passes the resulting function
+    /// (or a SyntaxError object if compilation failed with a syntax error) as the sole
+    /// argument to module export name.
+    pub fn start_export_with_async_body(
+        &mut self,
+        module: &str,
+        name: &str,
+        body: &str,
+    ) -> Result<(), Error> {
+        self.start_export_with_checked_async_body(module, name, body, false)
+    }
+
+    pub fn start_export_with_checked_async_body(
+        &mut self,
+        module: &str,
+        name: &str,
+        body: &str,
+        check_unbound_globals: bool,
+    ) -> Result<(), Error> {
+        if self.call.as_ref().is_some_and(|c| !c.over) {
+            return Err(Error::Usage("a call is in progress".into()));
+        }
+        self.clear_call()?;
+        let deadline = self.limits.deadline.map(|d| Instant::now() + d);
+        let r = self.guard(|vm| -> Result<(), Error> {
+            let f = match vm.module_export(module, name) {
+                Ok(Some(f)) => f,
+                Ok(None) if vm.has_module(module) => {
+                    return Err(Error::Usage(format!(
+                        "module {module} has no export {name}"
+                    )));
+                }
+                Ok(None) => return Err(Error::Usage(format!("no module {module}"))),
+                Err(_) => return Err(Error::OutOfMemory),
+            };
+            match f.as_object() {
+                Some(o) if vm.heap().is_callable(o) => {}
+                _ => {
+                    return Err(Error::Usage(format!(
+                        "{module} export {name} is not a function"
+                    )));
+                }
+            }
+            const PREFIX: &str = "async function anonymous(\n) {\n\"use strict\";";
+            const SUFFIX: &str = "\n}";
+            const PARAMS_CLOSE: u32 = 26;
+            let total = PREFIX.len() + body.len() + SUFFIX.len();
+            let mut stack_buf = [0u8; 512];
+            let mut heap_buf;
+            let src: &[u8] = if total <= stack_buf.len() {
+                let p = PREFIX.len();
+                let b = body.len();
+                stack_buf[..p].copy_from_slice(PREFIX.as_bytes());
+                stack_buf[p..p + b].copy_from_slice(body.as_bytes());
+                stack_buf[p + b..total].copy_from_slice(SUFFIX.as_bytes());
+                &stack_buf[..total]
+            } else {
+                heap_buf = Vec::with_capacity(total);
+                heap_buf.extend_from_slice(PREFIX.as_bytes());
+                heap_buf.extend_from_slice(body.as_bytes());
+                heap_buf.extend_from_slice(SUFFIX.as_bytes());
+                &heap_buf
+            };
+            let mut opts = djs_core::compiler::CompileOptions::script("<input>");
+            opts.typescript = true;
+            let arg = match djs_core::compiler::compile_dynamic_function(
+                vm.heap_mut(),
+                src,
+                &opts,
+                djs_core::compiler::DynamicKind::Async,
+                PARAMS_CLOSE,
+            ) {
+                Ok(outer) => {
+                    let child = djs_core::bytecode::template::child(vm.heap(), outer.0, 0)
+                        .ok_or_else(|| {
+                            Error::Usage("compiled async function missing child template".into())
+                        })?;
+                    if check_unbound_globals
+                        && let Some(unbound) =
+                            crate::unbound::first_unbound_global(vm.heap_mut(), child.0)
+                    {
+                        vm.new_error(
+                            djs_core::vm::ErrorKind::ReferenceError,
+                            &format!("'{unbound}' is not defined"),
+                        )
+                        .map_err(|_| Error::OutOfMemory)?
+                    } else {
+                        let proto = realm::intrinsic_obj(vm.heap(), Intrinsic::AsyncFunctionProto);
+                        let closure = vm
+                            .heap_mut()
+                            .alloc_closure(Some(proto), child.0, 0)
+                            .map_err(|_| Error::OutOfMemory)?;
+                        Raw::object(closure)
+                    }
+                }
+                Err(e) => match e.kind {
+                    djs_core::compiler::CompileErrorKind::Syntax => vm
+                        .new_error(djs_core::vm::ErrorKind::SyntaxError, &e.message)
+                        .map_err(|_| Error::OutOfMemory)?,
+                    djs_core::compiler::CompileErrorKind::OutOfMemory
+                    | djs_core::compiler::CompileErrorKind::HostOutOfMemory => {
+                        return Err(Error::OutOfMemory);
+                    }
+                },
+            };
+            vm.call(f, Raw::UNDEFINED, &[arg]).map_err(|e| match e {
+                VmError::Heap(_) => Error::OutOfMemory,
+                e => Error::Usage(format!("{e:?}")),
+            })
+        })?;
+        self.call = Some(Call {
+            deadline,
+            fuel_used: 0,
+            entry: None,
+            result: None,
+            unhandled: None,
+            over: false,
+        });
+        match r {
+            Ok(()) => Ok(()),
+            Err(e) => self.fail(e),
+        }
+    }
+
+    pub fn check_async_body_syntax(&mut self, body: &str) -> Result<(), String> {
+        const PREFIX: &str = "async function anonymous(\n) {\n\"use strict\";";
+        const SUFFIX: &str = "\n}";
+        const PARAMS_CLOSE: u32 = 26;
+        let total = PREFIX.len() + body.len() + SUFFIX.len();
+        let mut stack_buf = [0u8; 512];
+        let mut heap_buf;
+        let src: &[u8] = if total <= stack_buf.len() {
+            let p = PREFIX.len();
+            let b = body.len();
+            stack_buf[..p].copy_from_slice(PREFIX.as_bytes());
+            stack_buf[p..p + b].copy_from_slice(body.as_bytes());
+            stack_buf[p + b..total].copy_from_slice(SUFFIX.as_bytes());
+            &stack_buf[..total]
+        } else {
+            heap_buf = Vec::with_capacity(total);
+            heap_buf.extend_from_slice(PREFIX.as_bytes());
+            heap_buf.extend_from_slice(body.as_bytes());
+            heap_buf.extend_from_slice(SUFFIX.as_bytes());
+            &heap_buf
+        };
+        let mut opts = djs_core::compiler::CompileOptions::script("<input>");
+        opts.typescript = true;
+        let mut syntax_err: Option<String> = None;
+        let _ = self.guard(|vm| -> Result<(), Error> {
+            if let Err(e) = djs_core::compiler::compile_dynamic_function(
+                vm.heap_mut(),
+                src,
+                &opts,
+                djs_core::compiler::DynamicKind::Async,
+                PARAMS_CLOSE,
+            ) && matches!(e.kind, djs_core::compiler::CompileErrorKind::Syntax)
+            {
+                syntax_err = Some(format!("SyntaxError: {}", e.message));
+            }
+            Ok(())
+        });
+        match syntax_err {
+            Some(msg) => Err(msg),
+            None => Ok(()),
+        }
+    }
+
     fn start_with(
         &mut self,
         what: impl Fn() -> String,
@@ -383,6 +554,7 @@ impl Instance {
             fuel_used: 0,
             entry: None,
             result: None,
+            unhandled: None,
             over: false,
         });
         match r {
@@ -401,6 +573,9 @@ impl Instance {
             let Step::Wait(ids) = step else {
                 return Ok(step);
             };
+            if ids.is_empty() {
+                return Ok(Step::Wait(ids));
+            }
             let n = ids.len();
             let snapshot = self.snapshot.clone();
             let raw = ids.into_iter().map(CallId::get).collect();
@@ -519,6 +694,28 @@ impl Instance {
         self.settle_with(id, |vm| vm.resolve_host_call_json(id.0, text))
     }
 
+    /// Answers a pending host call by building a JS value directly in the VM heap via
+    /// HeapBuilder, avoiding intermediate JSON serialization and re-parsing.
+    pub fn resolve_with_builder(
+        &mut self,
+        id: CallId,
+        build: impl FnOnce(
+            &mut djs_core::json::HeapBuilder<'_>,
+        ) -> Result<(), djs_core::heap::HeapError>,
+    ) -> Result<(), Error> {
+        self.settle_with(id, |vm| {
+            let opts = djs_core::json::ParseOptions {
+                object_proto: Some(realm::intrinsic_obj(vm.heap(), Intrinsic::ObjectProto)),
+                array_proto: Some(realm::intrinsic_obj(vm.heap(), Intrinsic::ArrayProto)),
+                ..djs_core::json::ParseOptions::default()
+            };
+            let mut b = djs_core::json::HeapBuilder::new(vm.heap_mut(), opts);
+            build(&mut b)?;
+            let val = b.finish();
+            vm.resolve_host_call(id.0, Ok(val))
+        })
+    }
+
     fn settle_with<R>(
         &mut self,
         id: CallId,
@@ -574,6 +771,10 @@ impl Instance {
     }
 
     /// The settled value of the last call, after [`Step::Done`].
+    pub fn take_unhandled_rejection(&mut self) -> Result<Option<String>, Error> {
+        Ok(self.call.as_mut().and_then(|c| c.unhandled.take()))
+    }
+
     pub fn result(&self) -> Result<ValueRef<'_>, Error> {
         if self.poisoned {
             return Err(Error::Poisoned);
@@ -730,6 +931,24 @@ fn settle(vm: &mut Vm, c: &mut Call, idle: bool) -> Result<Step, Error> {
         Some(None) => return Err(Error::NeverSettles),
     };
     c.result = Some(vm.heap_mut().new_handle(r).map_err(heap_err)?);
+    c.unhandled = vm
+        .take_unhandled_rejections()
+        .into_iter()
+        .next()
+        .map(|reason| match exception(vm, reason) {
+            Error::Exception(e) => {
+                if let Some(stack) = e.stack.filter(|s| !s.is_empty()) {
+                    format!(
+                        "Unhandled promise rejection: {}
+{stack}",
+                        e.message
+                    )
+                } else {
+                    format!("Unhandled promise rejection: {}", e.message)
+                }
+            }
+            other => format!("Unhandled promise rejection: {other}"),
+        });
     c.over = true;
     // Whatever the call left (async host calls nobody waits for, queued jobs, tracked
     // rejections) is dropped.
@@ -798,10 +1017,11 @@ impl HostCall<'_> {
         handled: bool,
     ) -> Result<(), Error> {
         let v = self.args.get(i).copied().unwrap_or(Raw::UNDEFINED);
-        self.instance.settle_with(target, |vm| match (fulfilled, handled) {
-            (true, _) => vm.resolve_host_call(target.0, Ok(v)),
-            (false, true) => vm.reject_host_call_handled(target.0, v),
-            (false, false) => vm.resolve_host_call(target.0, Err(v)),
-        })
+        self.instance
+            .settle_with(target, |vm| match (fulfilled, handled) {
+                (true, _) => vm.resolve_host_call(target.0, Ok(v)),
+                (false, true) => vm.reject_host_call_handled(target.0, v),
+                (false, false) => vm.resolve_host_call(target.0, Err(v)),
+            })
     }
 }

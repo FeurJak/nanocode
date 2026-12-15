@@ -17,20 +17,29 @@ mod events;
 mod exec;
 mod extras;
 mod focus;
+mod help;
 mod history;
 mod hook;
 mod host;
 mod interactive;
 mod login;
+mod mcp_config;
 mod models;
+mod naming;
+mod opencode_console;
+mod opencode_go;
 mod patch;
 mod prepare;
 mod python;
 mod question;
+mod rewind;
+mod rex;
+mod rex_mentions;
 mod sessions;
 mod skills;
 mod setup;
 mod side;
+mod slash;
 mod split;
 mod stream;
 mod telemetry;
@@ -53,7 +62,10 @@ use nanocode::{
 use nanocode_sync::{FutureExt, StreamExt};
 
 use crate::{
-    cli::{Cli, Command, GatewayArgs, HandArgs, HarnessArg, SessionArgs, SessionsArgs},
+    cli::{
+        Cli, Command, GatewayArgs, HandArgs, HarnessArg, LogArgs, LogCommand, SessionArgs,
+        SessionsArgs,
+    },
     host::{Host, HostConfig, Result},
 };
 
@@ -93,6 +105,9 @@ fn cli_home(cli: &Cli) -> Result<PathBuf> {
     let explicit_home = match &cli.command {
         Some(Command::Exec(args)) => args.home.as_deref(),
         Some(Command::Sessions(args)) => args.home.as_deref(),
+        Some(Command::Log(LogArgs {
+            command: LogCommand::Dump(args),
+        })) => args.home.as_deref(),
         _ => None,
     }
     .or(cli.session.home.as_deref());
@@ -129,6 +144,7 @@ fn telemetry(
             Command::Exec(_)
                 | Command::Hand(_)
                 | Command::Sessions(_)
+                | Command::Log(_)
                 | Command::Models
                 | Command::Default { .. }
         )
@@ -145,7 +161,10 @@ fn telemetry(
             "nanocode",
             env!("CARGO_PKG_VERSION"),
             output,
-            if matches!(cli.command, Some(Command::Hand(_) | Command::Sessions(_))) {
+            if matches!(
+                cli.command,
+                Some(Command::Hand(_) | Command::Sessions(_) | Command::Log(_))
+            ) {
                 nanocode_observability::Telemetry::Off
             } else {
                 nanocode_observability::Telemetry::Agent
@@ -182,13 +201,24 @@ const fn is_cua(_: &Cli) -> bool {
     false
 }
 
+pub const RESUME_TOKEN: &str = "OSC7577_TOKEN";
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn split_read_only_segments() {
+    if nanocode_sys::entry::first_argument_is(c"exec") {
+        nanocode_sys::entry::split_read_only_segments();
+    } else {
+        nanocode_sys::entry::split_read_only_segments_in_background();
+    }
+}
+
 pub fn run() -> ExitCode {
     run_with(ModelClients::default())
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn version_requested() -> Option<ExitCode> {
-    nanocode_sys::entry::only_argument_in(&[c"--version", c"-V"]).then(|| {
+    nanocode_sys::entry::only_argument_in(nanocode_sys::entry::VERSION_ARGUMENTS).then(|| {
         let _ = nanocode_sys::entry::print(
             concat!("nanocode ", env!("CARGO_PKG_VERSION"), "\n").as_bytes(),
         );
@@ -202,6 +232,56 @@ pub fn run_with(clients: ModelClients) -> ExitCode {
 
 pub fn run_exec() -> ExitCode {
     start::<true>(ModelClients::default())
+}
+
+fn fast_command(cli: &Cli, clients: &ModelClients) -> Option<ExitCode> {
+    match &cli.command {
+        Some(Command::Default { words })
+            if words.is_empty()
+                && session_gateway(cli).is_none_or(|args| args.gateway.is_none()) =>
+        {
+            let home = match host::home_dir(cli.session.home.as_deref()) {
+                Ok(home) => home,
+                Err(error) => {
+                    eprintln!("nanocode: failed to resolve the home directory: {error}");
+                    return Some(ExitCode::FAILURE);
+                }
+            };
+            match defaults::show_local(&home, clients) {
+                Ok(Some(report)) => {
+                    print!("{report}");
+                    Some(ExitCode::SUCCESS)
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    eprintln!("nanocode: {error}");
+                    Some(ExitCode::FAILURE)
+                }
+            }
+        }
+        Some(Command::Sessions(args)) => {
+            let mut args = args.clone();
+            args.home = args.home.or_else(|| cli.session.home.clone());
+            let runtime = match nanocode_executor::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    eprintln!("nanocode: failed to start runtime: {error}");
+                    return Some(ExitCode::FAILURE);
+                }
+            };
+            Some(match runtime.block_on(interactive::list_sessions(args)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("nanocode: {error}");
+                    ExitCode::FAILURE
+                }
+            })
+        }
+        _ => None,
+    }
 }
 
 fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
@@ -220,6 +300,9 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     }
     let entered = std::time::Instant::now();
     let cli = Cli::parse();
+    if let Some(code) = fast_command(&cli, &clients) {
+        return code;
+    }
     let shell = nanocode_psh::shell();
     #[cfg(target_os = "linux")]
     if (cli.session.prompt.is_some()
@@ -238,14 +321,16 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
         eprintln!("nanocode: {error}");
         return ExitCode::FAILURE;
     }
-    let clients = match custom_endpoint::apply(clients) {
+    let gateway = session_gateway(&cli);
+    let requested = gateway.as_ref().is_some_and(|args| args.gateway.is_some());
+    let clients = match custom_endpoint::apply(clients, requested).and_then(opencode_go::apply) {
         Ok(clients) => clients,
         Err(error) => {
             eprintln!("nanocode: {error}");
             return ExitCode::FAILURE;
         }
     };
-    let (clients, mut closing) = match session_gateway(&cli) {
+    let (clients, mut closing) = match gateway {
         Some(gateway) => match tempo::apply(
             clients,
             &gateway,
@@ -263,6 +348,13 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
         Ok(home) => home,
         Err(error) => {
             eprintln!("nanocode: failed to resolve the home directory: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let clients = match mcp_config::apply(clients, &home) {
+        Ok(clients) => clients,
+        Err(error) => {
+            eprintln!("nanocode: {error}");
             return ExitCode::FAILURE;
         }
     };
@@ -351,13 +443,14 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     let outcome = runtime.block_on(async move {
         match cli.command {
             Some(Command::Exec(args)) => {
-                on_worker(exec(Box::new(args.or(cli.session)), clients)).await
+                return on_worker(exec(Box::new(args.or(cli.session)), clients)).await;
             }
             _ if EXEC => Err("this executable runs only nanocode exec".into()),
             Some(Command::Hand(args)) => hand(args).await,
             #[cfg(unix)]
             Some(Command::Cua(args)) => cua::cua(args).await,
             Some(Command::Setup(args)) => setup::setup(args).await,
+            Some(Command::Login(args)) if args.opencode => opencode_login().await,
             Some(Command::Login(mut args)) => {
                 args.google = args.google.or(cli.session.google);
                 setup::login(args).await
@@ -366,6 +459,7 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
                 args.home = args.home.or(cli.session.home);
                 on_worker(list_sessions(args)).await
             }
+            Some(Command::Log(args)) => on_worker(run_log(args, cli.session.home)).await,
             Some(Command::Models) => print_models(&clients).await,
             Some(Command::Default { words }) => match host::home_dir(cli.session.home.as_deref()) {
                 Ok(home) => defaults::command(words, clients, home).await,
@@ -378,6 +472,7 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
             }
             None => interactive(cli.session, clients).await,
         }
+        .map(|()| ExitCode::SUCCESS)
     });
     if let Some(closing) = closing {
         runtime.block_on(tempo::close(closing));
@@ -389,7 +484,7 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     }
     drop(telemetry);
     match outcome {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(status) => status,
         Err(error) => {
             eprintln!("nanocode: {error}");
             ExitCode::FAILURE
@@ -397,7 +492,24 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     }
 }
 
-async fn on_worker(work: impl Future<Output = Result<()>> + Send + 'static) -> Result<()> {
+async fn opencode_login() -> Result<()> {
+    let login = opencode_console::DeviceLogin::start().await?;
+    eprintln!(
+        "{}\nCheck that it shows {}",
+        login::browse("OpenCode sign-in", login.url()),
+        login.user_code()
+    );
+    let path = login.complete().await?;
+    eprintln!(
+        "signed in to OpenCode; saved to {}; opencode-go/<model> now runs on your OpenCode Go subscription ('nanocode models' lists them)",
+        path.display()
+    );
+    Ok(())
+}
+
+async fn on_worker<T: Send + 'static>(
+    work: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
     nanocode_platform::spawn_task(work).await?
 }
 
@@ -409,12 +521,13 @@ struct Prepared {
     tier: ServiceTier,
     home: PathBuf,
     runner_events: nanocode_sync::mpsc::UnboundedReceiver<nanocode::RunnerEvent>,
+    tab_notice: Option<String>,
 }
 
 async fn prepare(
     args: &SessionArgs,
     clients: ModelClients,
-    notify: &mut (dyn FnMut(&str) + Send),
+    notify: &mut (dyn FnMut(&str) -> Result<()> + Send),
     headless: bool,
 ) -> Result<Prepared> {
     prepare::prepare(args, clients, notify, headless).await
@@ -473,6 +586,7 @@ fn family(harness: HarnessArg) -> nanocode::HarnessFamily {
         HarnessArg::Codex => nanocode::HarnessFamily::Codex,
         HarnessArg::Claude => nanocode::HarnessFamily::Claude,
         HarnessArg::Antigravity => nanocode::HarnessFamily::new(nanocode::antigravity::FAMILY),
+        HarnessArg::Pi => nanocode::HarnessFamily::new(nanocode::pi::FAMILY),
     }
 }
 
@@ -499,7 +613,62 @@ async fn latest_session(host: &Host) -> Result<String> {
         .ok_or_else(|| "no saved session for this workspace".into())
 }
 
-async fn exec(args: Box<SessionArgs>, clients: ModelClients) -> Result<()> {
+async fn resumed_session(host: &Host, wanted: &str) -> Result<String> {
+    let store = host
+        .config
+        .store
+        .as_ref()
+        .ok_or("--resume requires durability; remove --ephemeral")?;
+    let held = match &host.config.gates {
+        Some(gates) => gates.holds(wanted).await?,
+        None => store.resumable(wanted).await?.is_some(),
+    };
+    if held {
+        return Ok(wanted.to_owned());
+    }
+    let name = wanted.trim().to_lowercase();
+    let named = store
+        .list_page(
+            Some(host.config.workspace.as_path()),
+            usize::MAX,
+            |record| {
+                sessions::user_facing(record.lineage.origin)
+                    && record
+                        .title
+                        .as_deref()
+                        .is_some_and(|title| title.trim().to_lowercase() == name)
+            },
+        )
+        .await?;
+    match named.as_slice() {
+        [session] => Ok(session.record.session_id.clone()),
+        [] => Err(format!(
+            "no session in this workspace has the id or name {wanted:?}; `nc sessions --all` lists every workspace's sessions"
+        )
+        .into()),
+        named => {
+            let candidates: Vec<String> = named
+                .iter()
+                .map(|session| {
+                    format!(
+                        "{}  {:>8}  {}",
+                        session.record.session_id,
+                        sessions::age(session.record.updated_at_ms),
+                        sessions::title(session)
+                    )
+                })
+                .collect();
+            Err(format!(
+                "{} sessions in this workspace are named {wanted:?}; resume one by id:\n{}",
+                named.len(),
+                candidates.join("\n")
+            )
+            .into())
+        }
+    }
+}
+
+async fn exec(args: Box<SessionArgs>, clients: ModelClients) -> Result<ExitCode> {
     exec::exec(args, clients).await
 }
 
@@ -585,8 +754,9 @@ async fn escalation_model(
         host.config.clients.listed().await?;
     }
     let (escalated, model) = host.config.clients.resolve(name)?;
-    let model = match host::follows_harness(escalated, &model) {
-        true => host::on_harness(&model, &session.family()),
+    let family = session.family();
+    let model = match host::follows_harness(escalated, &model, &family) {
+        true => host::on_harness(&model, &family),
         false => model,
     };
     if escalated != route || model.family() != session.family() {
@@ -676,6 +846,7 @@ async fn stream_turn(
     answers: impl Write,
     terminal: bool,
     stall: Option<u64>,
+    json: bool,
     usage: Option<(&usage::Ledger, &str)>,
 ) -> Result<bool> {
     let mut printer = stream::Printer::new(std::io::BufWriter::new(answers), terminal);
@@ -705,10 +876,14 @@ async fn stream_turn(
         if let Some((ledger, session)) = usage {
             ledger.root_event(session, &event.event);
         }
-        printer.event(
-            &event.event,
-            event.delta.as_ref().map(SharedTextDelta::borrowed),
-        )?;
+        if json {
+            printer.json(&event.event)?;
+        } else {
+            printer.event(
+                &event.event,
+                event.delta.as_ref().map(SharedTextDelta::borrowed),
+            )?;
+        }
         if stall
             .as_mut()
             .is_some_and(|stall| stall.cancels(&event.event))
@@ -718,6 +893,10 @@ async fn stream_turn(
     }
     let stalled = stall.is_some_and(|stall| stall.cancelled);
     match turn.await {
+        Ok(_) if json => {
+            printer.flush()?;
+            Ok(false)
+        }
         Ok(result) => {
             printer.finish(result.final_message())?;
             Ok(false)
@@ -734,6 +913,24 @@ async fn list_sessions(args: SessionsArgs) -> Result<()> {
     interactive::list_sessions(args).await
 }
 
+async fn run_log(args: LogArgs, fallback_home: Option<PathBuf>) -> Result<()> {
+    match args.command {
+        LogCommand::Dump(mut dump) => {
+            let _ = dump.jsonl;
+            dump.home = dump.home.or(fallback_home);
+            let home = host::home_dir(dump.home.as_deref())?;
+            let options = nanocode_store_sqlite::resolve_db_and_session(
+                &home,
+                dump.target.as_deref(),
+                dump.session,
+            );
+            let mut out = std::io::BufWriter::new(std::io::stdout());
+            nanocode_store_sqlite::dump_jsonl(&options, &mut out).await?;
+            Ok(())
+        }
+    }
+}
+
 fn print_transcript(transcript: &[TranscriptItem]) -> std::io::Result<()> {
     let mut out = std::io::stdout().lock();
     for item in transcript {
@@ -746,11 +943,14 @@ fn print_transcript(transcript: &[TranscriptItem]) -> std::io::Result<()> {
     out.flush()
 }
 
-fn print_sessions(page: &[nanocode::durability::SessionSummary]) -> std::io::Result<()> {
+fn print_sessions(
+    page: &[nanocode::durability::SessionSummary],
+    live: &rex::LiveSessions,
+) -> std::io::Result<()> {
     let mut out = std::io::stdout().lock();
     for session in page {
         let record = &session.record;
-        writeln!(
+        write!(
             out,
             "{}  {:>8}  {:<20}  {}",
             record.session_id,
@@ -758,6 +958,10 @@ fn print_sessions(page: &[nanocode::durability::SessionSummary]) -> std::io::Res
             sessions::model(record),
             sessions::title(session)
         )?;
+        for window in live.windows(&record.session_id) {
+            write!(out, " · Rex tab {window:?}")?;
+        }
+        writeln!(out)?;
     }
     out.flush()
 }

@@ -1,4 +1,12 @@
-use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+};
 
 use nanocode_platform::MaybeSend;
 
@@ -74,6 +82,17 @@ pub enum StoreError {
 
     Busy,
 
+    Unadmitted {
+        capacity: u32,
+        admit_ms: u64,
+    },
+
+    Queued {
+        ahead: u32,
+        depth: u32,
+        waited_ms: u64,
+    },
+
     Conflict {
         expected: u64,
         actual: u64,
@@ -94,6 +113,17 @@ pub enum StoreError {
     },
 
     Backend(String),
+
+    Compacted {
+        after: u64,
+        floor: u64,
+    },
+
+    Unanswered {
+        call: &'static str,
+        scope: String,
+        within_ms: u64,
+    },
 }
 
 impl std::fmt::Display for StoreError {
@@ -101,6 +131,20 @@ impl std::fmt::Display for StoreError {
         match self {
             Self::Fenced => formatter.write_str("durability state owner was fenced"),
             Self::Busy => formatter.write_str("durability state is held by a live owner"),
+            Self::Unadmitted { capacity, admit_ms } => write!(
+                formatter,
+                "the read waited {admit_ms} ms for one of {capacity} read admissions \
+                 and did not start"
+            ),
+            Self::Queued {
+                ahead,
+                depth,
+                waited_ms,
+            } => write!(
+                formatter,
+                "the job waited {waited_ms} ms behind {ahead} queued jobs of its log's writer \
+                 and did not start ({depth} still queued)"
+            ),
             Self::Conflict { expected, actual } => write!(
                 formatter,
                 "durability state revision conflict: expected {expected}, found {actual}"
@@ -126,6 +170,18 @@ impl std::fmt::Display for StoreError {
                 "{component} storage format {stored} is older than this release's format {known}; run its migrate step before serving"
             ),
             Self::Backend(value) => write!(formatter, "durability store failed: {value}"),
+            Self::Compacted { after, floor } => write!(
+                formatter,
+                "the read starts after {after}, but retention discarded everything through {floor}"
+            ),
+            Self::Unanswered {
+                call,
+                scope,
+                within_ms,
+            } => write!(
+                formatter,
+                "durability store failed: turn log host {call} of {scope} did not answer within {within_ms} ms, so its outcome is unknown"
+            ),
         }
     }
 }
@@ -142,7 +198,7 @@ pub type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 pub struct StoreRecord {
     pub key: String,
 
-    pub value: Arc<str>,
+    pub value: crate::Text,
 }
 
 pub struct StoreReplacement {
@@ -202,6 +258,44 @@ pub struct BriefState {
     pub scope: Option<String>,
     pub state_id: String,
     pub updated_at_ms: u64,
+}
+
+const PREVIEW_CHARS: usize = 500;
+
+const PREVIEW_DEPTH: usize = 8;
+
+#[must_use]
+pub fn preview_text(text: &str) -> Option<String> {
+    (!text.trim().is_empty()).then(|| text.chars().take(PREVIEW_CHARS).collect())
+}
+
+#[must_use]
+pub fn prompt_preview(input: &serde_json::Value) -> Option<String> {
+    prompt_text(input).and_then(|text| preview_text(&text))
+}
+
+#[must_use]
+pub fn prompt_text(input: &serde_json::Value) -> Option<String> {
+    fn find(value: &serde_json::Value, depth: usize) -> Option<&str> {
+        if depth > PREVIEW_DEPTH {
+            return None;
+        }
+        match value {
+            serde_json::Value::Object(object) => {
+                for key in ["instruction", "text", "prompt", "message"] {
+                    if let Some(text) = object.get(key).and_then(serde_json::Value::as_str)
+                        && !text.trim().is_empty()
+                    {
+                        return Some(text);
+                    }
+                }
+                object.values().find_map(|value| find(value, depth + 1))
+            }
+            serde_json::Value::Array(items) => items.iter().find_map(|value| find(value, depth + 1)),
+            _ => None,
+        }
+    }
+    find(input, 0).map(str::to_owned)
 }
 
 pub type BriefFilter = Arc<dyn Fn(&str) -> bool + Send + Sync>;
@@ -504,8 +598,54 @@ pub trait Colocation: Send + Sync {
     fn colocate(&self, state_id: &str, beside: &str);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChildPlace {
+    Own,
+    Parent,
+}
+
+pub trait ChildScopes: Send + Sync {
+    fn spawn<'a>(&'a self, state_id: &'a str) -> StoreFuture<'a, Result<ChildPlace, StoreError>>;
+}
+
 pub trait StoreHandles: Send + Sync {
     fn handle(&self) -> Box<dyn StateStore>;
+}
+
+#[derive(Default)]
+pub struct Loading {
+    loads: Option<Arc<AtomicU32>>,
+}
+
+impl Loading {
+    #[must_use]
+    pub fn counted(loads: &Arc<AtomicU32>) -> Self {
+        loads.fetch_add(1, Ordering::AcqRel);
+        Self {
+            loads: Some(Arc::clone(loads)),
+        }
+    }
+}
+
+impl Drop for Loading {
+    fn drop(&mut self) {
+        if let Some(loads) = &self.loads {
+            let before = loads.fetch_sub(1, Ordering::AcqRel);
+            assert!(before > 0, "a load ends only after it began");
+        }
+    }
+}
+
+pub trait MemoryBudgeted: Send + Sync {
+    fn set_memory_budget(&self, budget: nanocode_sync::Budget);
+
+    fn loading(&self, _state_id: &str) -> Loading {
+        Loading::default()
+    }
+
+    fn loaded<'a>(&'a self, _state_id: &'a str) -> StoreFuture<'a, ()> {
+        Box::pin(std::future::ready(()))
+    }
 }
 
 pub trait StateStore: MaybeSend {
@@ -517,7 +657,25 @@ pub trait StateStore: MaybeSend {
         None
     }
 
+    fn child_scopes(&self) -> Option<Arc<dyn ChildScopes>> {
+        None
+    }
+
     fn facts(&self) -> Option<Arc<dyn crate::FactLogs>> {
+        None
+    }
+
+    fn facts_only(&self) -> bool {
+        false
+    }
+
+    fn owned_by_caller(&self) -> bool {
+        false
+    }
+
+    fn payload_kept(&mut self, _state_id: &str) {}
+
+    fn memory_budgeted(&self) -> Option<Arc<dyn MemoryBudgeted>> {
         None
     }
 
@@ -605,6 +763,13 @@ pub trait StateStore: MaybeSend {
         _summaries: Vec<KnownSummary>,
     ) -> StoreFuture<'a, Result<(), StoreError>> {
         Box::pin(async { Ok(()) })
+    }
+
+    fn read_summary<'a>(
+        &'a mut self,
+        _state_id: &'a str,
+    ) -> StoreFuture<'a, Result<Option<StateSummary>, StoreError>> {
+        Box::pin(async { Ok(None) })
     }
 
     fn owner<'a>(

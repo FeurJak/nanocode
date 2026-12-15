@@ -1,7 +1,15 @@
-use std::{path::Path, sync::Arc};
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::Arc,
+};
 
 use nanocode_agent_core::{AgentHandle, BackendId, ModelSelection, Result, backend::BackendFuture};
-use nanocode_durability::{CheckpointFormat, SessionStore, SharedStore};
+#[cfg(nanocode_gates_only)]
+use crate::gates_durability::{self as durability, CheckpointFormat, SessionStore, SharedStore};
+#[cfg(not(nanocode_gates_only))]
+use nanocode_durability::{self as durability, CheckpointFormat, SessionStore, SharedStore};
 use nanocode_tool_host::{Tools, ToolsBuildError, image::ImageHistory};
 
 pub type AgentResult = Result<(crate::Agent, crate::AgentEvents)>;
@@ -102,6 +110,9 @@ pub trait RuntimeBackend: Send + Sync + 'static {
     }
     fn validate_model(&self, model: &str) -> Result<()>;
     fn checkpoint_format(&self) -> Option<Arc<dyn CheckpointFormat>>;
+    fn gate_extract(&self, _tools: Vec<String>) -> Option<Arc<dyn nanocode_gates::Extract>> {
+        None
+    }
     fn build(&self, request: RuntimeRequest) -> BackendFuture<AgentResult>;
 }
 
@@ -111,6 +122,9 @@ pub trait HostServices: Send + Sync + 'static {
         &self,
         remote: bool,
     ) -> BackendFuture<Result<Vec<Arc<dyn nanocode_tool_contracts::Tool>>>>;
+    fn direct_code_tools(&self) -> Arc<[String]> {
+        Arc::from([])
+    }
     fn prepare_tools(
         &self,
         handle: &AgentHandle,
@@ -153,8 +167,11 @@ pub trait RuntimeDefaults: Clone + Default + Send + Sync + 'static {
     const SUBAGENTS: bool = true;
     fn preferred_backend(existing: &[BackendId]) -> Option<BackendId>;
     fn default_backends(existing: &[BackendId]) -> Vec<Arc<dyn RuntimeBackend>>;
-    fn default_store() -> nanocode_durability::Result<SessionStore>;
-    fn default_store_async() -> Option<BackendFuture<nanocode_durability::Result<SessionStore>>> {
+    fn default_store() -> durability::Result<SessionStore>;
+    fn default_store_async() -> Option<BackendFuture<durability::Result<SessionStore>>> {
+        None
+    }
+    fn default_gates() -> Option<durability::Result<Arc<nanocode_gates::GateFacts>>> {
         None
     }
     fn build(self) -> Result<Arc<Self::Host>>;
@@ -168,6 +185,7 @@ pub trait NativeDefaults: RuntimeDefaults {
     type RunnerServerConfig;
     fn computer(&mut self, computer: Option<Self::Computer>);
     fn tool_environment(&mut self, environment: Vec<(std::ffi::OsString, std::ffi::OsString)>);
+    fn direct_code_tools(&mut self, _names: Vec<String>) {}
     fn runner_management(&mut self, enabled: bool);
     fn without_runners(&mut self) {}
     fn runner(&mut self, runner: Self::Runner);
@@ -211,8 +229,25 @@ pub trait DefaultRuntimeBackend: RuntimeBackend + Clone {
     fn builtin_format() -> Arc<dyn CheckpointFormat>;
 }
 
+pub type HomeGates = Pin<
+    Box<
+        dyn Future<
+            Output = std::result::Result<
+                Arc<dyn nanocode_gatelog::GateStore + Send + Sync>,
+                durability::StoreError,
+            >,
+        >,
+    >,
+>;
+
 pub trait BuiltinFormats {
     fn builtin_formats() -> Vec<Arc<dyn CheckpointFormat>>;
+    fn gate_extracts() -> Vec<(BackendId, Arc<dyn nanocode_gates::Extract>)> {
+        Vec::new()
+    }
+    fn home_gates(_home: PathBuf) -> Option<HomeGates> {
+        None
+    }
 }
 
 impl BuiltinFormats for () {

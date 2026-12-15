@@ -33,4 +33,4 @@ void __wasm_longjmp(void *env, int value)
 	__builtin_wasm_throw(1, &jump->argument);
 }
 
-__asm__(".globl __c_longjmp\n.tagtype __c_longjmp i32\n__c_longjmp:\n");
+__asm__(".weak __c_longjmp\n.tagtype __c_longjmp i32\n__c_longjmp:\n");

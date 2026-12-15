@@ -1,3 +1,5 @@
+use nanocode_tui::ui::widgets::{Paragraph, Widget, Wrap};
+
 use super::*;
 
 #[inline(never)]
@@ -6,6 +8,7 @@ pub(super) fn interactive(
     clients: ModelClients,
 ) -> nanocode_sync::future::LocalBoxFuture<'static, Result<()>> {
     Box::pin(async move {
+        let name = crate::naming::chosen_title(&args)?;
         let reload = match &args.reload_state {
             Some(path) => Some(app::reload::read(path).await?),
             None => None,
@@ -29,37 +32,62 @@ pub(super) fn interactive(
                     .into(),
             );
         }
-        let terminal = nanocode_tui::terminal::TerminalSession::enter(
+        let mut terminal = nanocode_tui::terminal::TerminalSession::enter(
             nanocode_tui::terminal::TerminalOptions {
                 mouse_capture: !args.no_mouse,
                 keyboard_enhancement: true,
                 alternate_screen: !args.no_alt_screen,
+                notifications: match args.notify {
+                    None | Some(cli::NotifyArg::Auto) => {
+                        nanocode_tui::terminal::Notifications::Auto
+                    }
+                    Some(cli::NotifyArg::Osc9) => nanocode_tui::terminal::Notifications::Osc9,
+                    Some(cli::NotifyArg::Osc777) => nanocode_tui::terminal::Notifications::Osc777,
+                    Some(cli::NotifyArg::Bell) => nanocode_tui::terminal::Notifications::Bell,
+                    Some(cli::NotifyArg::Off) => nanocode_tui::terminal::Notifications::Off,
+                },
             },
         )?;
-        let prepared = prepare(&args, clients, &mut |_| {}, false).await;
-        let prepared = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                drop(terminal);
-                return Err(error);
-            }
-        };
-        let (resume, pick_session) = match args.resume.as_deref() {
-            Some("") => (None, true),
-            Some(id) => (Some(id.to_owned()), false),
-            None if args.continue_last => match latest_session(&prepared.host).await {
-                Ok(id) => (Some(id), false),
-                Err(error) => {
-                    drop(terminal);
-                    return Err(error);
-                }
+        let prepared = prepare(
+            &args,
+            clients,
+            &mut |message| {
+                terminal.draw(|frame| {
+                    Paragraph::new(message)
+                        .wrap(Wrap::default())
+                        .render(frame.area(), frame.buffer_mut());
+                })?;
+                Ok(())
             },
-            None => (None, false),
-        };
+            false,
+        )
+        .await?;
+        let (resume, pick_session) = match args.resume.as_deref() {
+            Some("") => Ok((None, true)),
+            Some(wanted) => resumed_session(&prepared.host, wanted)
+                .await
+                .map(|id| (Some(id), false)),
+            None if args.continue_last => latest_session(&prepared.host)
+                .await
+                .map(|id| (Some(id), false)),
+            None => Ok((None, false)),
+        }?;
         if (resume.is_some() || pick_session) && prepared.host.config.store.is_none() {
             drop(terminal);
             return Err("--resume and --continue require durability; remove --ephemeral".into());
         }
+        if reload.is_none()
+            && let (Some(block), Some(session_id)) = (crate::rex::current_block(), &resume)
+            && let Some(window) = crate::rex::focus_live_session(&block, session_id).await?
+        {
+            drop(terminal);
+            writeln!(std::io::stdout().lock(), "focused Rex tab {window:?}")?;
+            return Ok(());
+        }
+        let last_session = match resume.is_none() && !pick_session && reload.is_none() {
+            true => crate::slash::last_session(&prepared.host).await,
+            false => crate::slash::LastSession::NotChecked,
+        };
         app::run(
             app::Launch {
                 host: prepared.host,
@@ -69,6 +97,7 @@ pub(super) fn interactive(
                 tier: prepared.tier,
                 resume,
                 pick_session,
+                name,
                 prompt: args.prompt,
                 history_path: Some(prepared.home.join("history.jsonl")),
                 home: prepared.home.clone(),
@@ -81,6 +110,9 @@ pub(super) fn interactive(
                 reload,
                 reload_path: args.reload_state,
                 runner_events: prepared.runner_events,
+                tab_notice: prepared.tab_notice,
+                last_session,
+                style: crate::slash::style(&prepared.home).await?,
             },
             terminal,
         )
@@ -94,7 +126,21 @@ pub(super) fn list_sessions(
 ) -> nanocode_sync::future::BoxFuture<'static, Result<()>> {
     Box::pin(async move {
         let home = host::home_dir(args.home.as_deref())?;
-        let (store, _) = host::open_store(&home).await?;
+        let listing = host::open_gate_listing(&home, None).await?;
+        let model = match &args.session {
+            Some(id) => listing
+                .summary(id)
+                .await?
+                .map(|summary| summary.record.model),
+            None => None,
+        };
+        let store = match model {
+            Some(model) => {
+                drop(listing);
+                host::open_gate_listing(&home, Some(&model)).await?
+            }
+            None => listing,
+        };
         if let Some(id) = &args.session {
             let transcript = store.load(id).await?.into_transcript()?;
             let printed = print_transcript(&transcript);
@@ -126,7 +172,14 @@ pub(super) fn list_sessions(
                 })
                 .await?
                 .is_empty();
-        let printed = print_sessions(&page);
+        let live = match crate::rex::live_sessions().await {
+            Ok(live) => live,
+            Err(error) => {
+                let _ = writeln!(std::io::stderr().lock(), "nanocode: {error}");
+                crate::rex::LiveSessions::default()
+            }
+        };
+        let printed = print_sessions(&page, &live);
         if more && printed.is_ok() {
             eprintln!("nanocode: more sessions than the {limit} shown; --limit <n> lists more");
         }
@@ -215,8 +268,7 @@ pub(super) fn hand(args: HandArgs) -> nanocode_sync::future::BoxFuture<'static, 
             }
             signal = terminated() => {
                 signal?;
-                eprintln!("hand: stopped; what its commands left running is read until it ends");
-                hand_over()?;
+                leave_reader()?;
             }
         }
         Ok(())

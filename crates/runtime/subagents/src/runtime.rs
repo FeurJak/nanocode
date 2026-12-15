@@ -361,6 +361,7 @@ pub(super) struct ActiveTurn {
     pub(super) stage: TurnStage,
     pub(super) interrupted: bool,
     pub(super) resumed: bool,
+    pub(super) reminded: bool,
 }
 
 pub(super) enum TurnStage {
@@ -711,6 +712,8 @@ enum RestorationState {
 
 type RestorationOutcome = watch::Receiver<RestorationState>;
 
+type PendingFacts = (AgentHandle, Arc<watch::Sender<RestorationState>>);
+
 type Reply = Box<dyn std::any::Any + Send>;
 type Job = Box<dyn FnOnce(&mut RegistryState) -> Reply + Send>;
 
@@ -784,6 +787,12 @@ pub struct Registry {
 
     pending_restores: Atom<HashMap<String, Arc<watch::Sender<RestorationState>>>>,
 
+    gate_facts: Atom<Option<Arc<crate::facts::Host>>>,
+
+    remote_reruns: AtomicBool,
+
+    pending_facts: Atom<HashMap<String, PendingFacts>>,
+
     journal_version: std::sync::atomic::AtomicU32,
 
     deferred_resume: Atom<nanocode_sync::Map<String, nanocode_sync::OrdSet<AgentId>>>,
@@ -805,7 +814,7 @@ pub struct Registry {
     running_roots: Atom<HashSet<String>>,
 
     parent_resolver: Atom<Option<ParentResolver>>,
-    coordination: Atom<Option<Arc<dyn crate::board::Coordination>>>,
+    coordination: Atom<Option<Arc<dyn crate::coordination::Coordination>>>,
 
     session_released: Atom<Option<SessionReleased>>,
     pending_turns: Atom<Option<PendingTurnResolver>>,
@@ -817,6 +826,13 @@ pub struct Registry {
 struct JournalClaims {
     restored: nanocode_sync::Map<String, RestorationOutcome>,
     reserved: nanocode_sync::Map<String, nanocode_agent_core::backend::ChildJournal>,
+    facts: nanocode_sync::Map<String, ()>,
+    remote: nanocode_sync::Map<String, ()>,
+    hosts: nanocode_sync::Map<String, Arc<crate::facts::Host>>,
+    sends: nanocode_sync::Map<(String, MessageId), (String, String)>,
+    open: nanocode_sync::Map<String, (String, serde_json::Value)>,
+    delivered: nanocode_sync::Map<String, Arc<std::collections::BTreeSet<(String, String, String)>>>,
+    spawn_ops: nanocode_sync::Map<String, u64>,
 }
 
 pub type ParentResolver = Arc<dyn Fn(&str) -> Option<Agent> + Send + Sync>;
@@ -1123,9 +1139,9 @@ impl NoticeOutcome {
     async fn of_tool_output(
         mut events: AgentEvents,
         readers: &Readers,
-        watch_carrier: bool,
+        carriage: Carriage<'_>,
     ) -> Self {
-        let mut carried = None;
+        let mut carried: Vec<(String, Option<String>)> = Vec::new();
         let mut carrying_call = None;
         while let Some(event) = events.recv().await {
             match event.kind {
@@ -1133,60 +1149,60 @@ impl NoticeOutcome {
                     let Ok(result) = event.decode_payload::<ToolResultCall>() else {
                         continue;
                     };
-                    if readers.read(|readers| {
-                        readers.iter().any(|reader| {
-                            reader.read(|carrier| {
-                                carrier.as_ref().is_some_and(|carrier| {
-                                    carrier.call_id.as_ref() == result.call_id
-                                        && carrier
-                                            .turn_id
-                                            .as_deref()
-                                            .is_none_or(|id| Some(id) == result.turn_id.as_deref())
-                                })
-                            })
-                        })
+                    let turn = result.turn_id.as_deref();
+                    if !bound(readers, |carrier| {
+                        carrier.call_id.as_ref() == result.call_id
+                            && carrier.turn_id.as_deref().is_none_or(|id| Some(id) == turn)
                     }) {
-                        carried = Some(result.turn_id);
-                        carrying_call = None;
+                        continue;
                     }
+                    if !result.intact()
+                        && !crate::sim::mutated(crate::sim::Mutation::WaitReadsCutCarrier)
+                    {
+                        if !matches!(carriage, Carriage::Watched)
+                            || readers.read(|readers| readers.len() <= 1)
+                        {
+                            return Self::Undelivered;
+                        }
+                        continue;
+                    }
+                    carried.push((result.call_id, result.turn_id));
+                    carrying_call = None;
                 }
                 AgentEventKind::ModelCallStarted => {
                     if let Ok(call) = event.decode_payload::<ModelCall>()
-                        && carried.as_ref() == Some(&call.turn_id)
+                        && carried.iter().any(|(_, tid)| tid == &call.turn_id)
                     {
                         carrying_call = Some((call.call_index, call.turn_id));
                     }
                 }
                 AgentEventKind::ModelCallCompleted if carrying_call.is_some() => {
-                    if event
-                        .decode_payload::<ModelCall>()
-                        .is_ok_and(|call| Some((call.call_index, call.turn_id)) == carrying_call)
+                    if let Ok(call) = event.decode_payload::<ModelCallCompleted>()
+                        && carrying_call
+                            .as_ref()
+                            .is_some_and(|(idx, tid)| *idx == call.call_index && tid == &call.turn_id)
                     {
-                        return Self::Read;
+                        let received = carried.iter().any(|(cid, tid)| {
+                            tid == &call.turn_id && call.tool_results.iter().any(|id| id == cid)
+                        }) || crate::sim::mutated(crate::sim::Mutation::WaitReadsOmittedCarrier);
+                        if received {
+                            return Self::Read;
+                        }
+                        carrying_call = None;
                     }
                 }
                 AgentEventKind::RunCompleted | AgentEventKind::RunFailed => {
                     let run = event.decode_payload::<RootRunEvent>().ok();
-                    let turn_id = run.as_ref().and_then(|run| run.turn_id.as_deref());
-                    if watch_carrier
-                        && !readers.read(|readers| {
-                            readers.iter().any(|reader| {
-                                reader.read(|carrier| {
-                                    carrier.as_ref().is_some_and(|carrier| {
-                                        carrier
-                                            .turn_id
-                                            .as_deref()
-                                            .is_none_or(|id| Some(id) == turn_id)
-                                    })
-                                })
-                            })
-                        })
-                    {
+                    let turn = run.as_ref().and_then(|run| run.turn_id.as_deref());
+                    let own = carriage.owns(readers, turn);
+                    if matches!(carriage, Carriage::Carrier) && !own {
                         continue;
                     }
                     let cancelled = run.is_some_and(|run| run.status == Some(RunStatus::Cancelled));
-                    return if cancelled {
+                    return if cancelled && own {
                         Self::Cancelled
+                    } else if crate::sim::mutated(crate::sim::Mutation::WaitDropsUnread) {
+                        Self::Read
                     } else {
                         Self::Undelivered
                     };
@@ -1195,6 +1211,40 @@ impl NoticeOutcome {
             }
         }
         Self::Stopped
+    }
+
+    async fn of_admitted(
+        events: AgentEvents,
+        readers: &Readers,
+        parent: &WeakAgent,
+        origin: Option<Arc<str>>,
+    ) -> Self {
+        let retired = async {
+            while let Some(agent) = parent.upgrade() {
+                if agent.turn_controls().is_empty() {
+                    return;
+                }
+                let settled = agent.requests_settled();
+                drop(agent);
+                settled.await;
+            }
+        };
+        let carriage = Carriage::Admitted {
+            origin: origin.as_deref(),
+        };
+        nanocode_sync::select! {
+            outcome = Self::of_tool_output(events, readers, carriage) => match outcome {
+                Self::Stopped => Self::Undelivered,
+                outcome => outcome,
+            },
+            () = retired, if !crate::sim::mutated(crate::sim::Mutation::WaitKeepsRetiredClaim) => {
+                if crate::sim::mutated(crate::sim::Mutation::WaitDropsUnread) {
+                    Self::Read
+                } else {
+                    Self::Undelivered
+                }
+            }
+        }
     }
 }
 
@@ -1294,12 +1344,64 @@ impl Drop for ResultReceipt {
 struct ToolResultCall {
     call_id: String,
     turn_id: Option<String>,
+    status: Option<String>,
+    truncated: Option<bool>,
+}
+
+impl ToolResultCall {
+    fn intact(&self) -> bool {
+        self.truncated != Some(true)
+            && self
+                .status
+                .as_deref()
+                .is_none_or(|status| status == "completed")
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Carriage<'a> {
+    Watched,
+    Carrier,
+    Admitted { origin: Option<&'a str> },
+}
+
+impl Carriage<'_> {
+    fn owns(self, readers: &Readers, turn: Option<&str>) -> bool {
+        match self {
+            Self::Watched => true,
+            Self::Carrier => bound(readers, |carrier| {
+                carrier.turn_id.as_deref().is_none_or(|id| Some(id) == turn)
+            }),
+            Self::Admitted { origin } => {
+                turn.is_some_and(|turn| {
+                    origin == Some(turn)
+                        || bound(readers, |carrier| carrier.turn_id.as_deref() == Some(turn))
+                }) || crate::sim::mutated(crate::sim::Mutation::WaitParksAnyCancel)
+            }
+        }
+    }
+}
+
+fn bound(readers: &Readers, carries: impl Fn(&BoundResult) -> bool) -> bool {
+    readers.read(|readers| {
+        readers
+            .iter()
+            .any(|reader| reader.read(|carrier| carrier.as_ref().is_some_and(&carries)))
+    })
 }
 
 #[derive(serde::Deserialize)]
 struct ModelCall {
     call_index: u32,
     turn_id: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct ModelCallCompleted {
+    call_index: u32,
+    turn_id: Option<String>,
+    #[serde(default)]
+    tool_results: Vec<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -2668,6 +2770,7 @@ impl RegistryState {
         &self,
         session_id: &str,
         include_self: bool,
+        only: Option<Vec<AgentId>>,
         after: Option<AgentId>,
         limit: Option<std::num::NonZeroUsize>,
     ) -> Vec<AgentId> {
@@ -2675,10 +2778,21 @@ impl RegistryState {
             return Vec::new();
         };
         let caller = scope.topology.agent_for_session(session_id);
-        let ids = scope
-            .topology
-            .ids_after(after)
-            .filter(|id| include_self || caller != Some(*id));
+        let visible = |id| include_self || caller != Some(id);
+        if let Some(mut ids) = only {
+            assert!(
+                ids.is_sorted_by(|a, b| a < b),
+                "listed ids must be sorted and unique"
+            );
+            ids.retain(|&id| {
+                after.is_none_or(|after| id > after) && visible(id) && scope.topology.contains(id)
+            });
+            if let Some(limit) = limit {
+                ids.truncate(limit.get().saturating_add(1));
+            }
+            return ids;
+        }
+        let ids = scope.topology.ids_after(after).filter(|&id| visible(id));
         match limit {
             Some(limit) => ids.take(limit.get().saturating_add(1)).collect(),
             None => ids.collect(),
@@ -2814,6 +2928,7 @@ impl RegistryState {
         in_reply_to: Option<MessageId>,
         body: String,
         user: bool,
+        minted: Option<MessageId>,
     ) -> std::io::Result<PreparedMessage> {
         let root_session_id = self.root_session_id(session_id).to_owned();
         let scope = self
@@ -2860,7 +2975,7 @@ impl RegistryState {
         target.last_used = self.next_access;
         let message = scope
             .messages
-            .prepare(from, to, priority, purpose, in_reply_to, body)?;
+            .prepare(from, to, priority, purpose, in_reply_to, body, minted)?;
         Ok(PreparedMessage {
             root_session_id,
             message,
@@ -3375,21 +3490,36 @@ pub type AgentWait = (
     Option<Arc<dyn ToolReceipt>>,
 );
 
-const AGENT_STOP_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const AGENT_STOP_TIMEOUT: Duration = Duration::from_secs(30);
+
+const MAX_COMPLETION_COALESCE: Duration = Duration::from_secs(15);
+
+#[doc(hidden)]
+pub fn completion_coalesce_delay_for_sim(elapsed: Duration) -> Duration {
+    elapsed.min(MAX_COMPLETION_COALESCE)
+}
 
 const IDLE_WAIT_LIMIT: u32 = 2;
 
-fn board_status(board: &crate::board::BoardAgents, id: AgentId, status: &mut AgentStatus) {
+fn board_status(board: &crate::coordination::BoardAgents, id: AgentId, status: &mut AgentStatus) -> bool {
     if matches!(
         status,
         AgentStatus::Completed { .. } | AgentStatus::Failed { .. }
     ) {
         match board.get(&id) {
             Some(Some(AgentStatus::Closed)) | None => {}
-            Some(Some(finished)) => finished.clone_into(status),
-            Some(None) => *status = AgentStatus::Running,
+            Some(Some(finished)) => {
+                let replaced = *finished != *status;
+                finished.clone_into(status);
+                return replaced;
+            }
+            Some(None) => {
+                *status = AgentStatus::Running;
+                return true;
+            }
         }
     }
+    false
 }
 
 fn distinct(ids: &[AgentId]) -> Vec<AgentId> {
@@ -3494,6 +3624,9 @@ impl Registry {
             manual_resume: std::sync::atomic::AtomicBool::new(false),
             deferred_restore: AtomicBool::new(false),
             pending_restores: Atom::default(),
+            gate_facts: Atom::default(),
+            remote_reruns: AtomicBool::new(false),
+            pending_facts: Atom::default(),
             journal_version: std::sync::atomic::AtomicU32::new(durable::JOURNAL_VERSION),
             deferred_resume: Atom::default(),
             deferred_work: Atom::default(),
@@ -3515,7 +3648,7 @@ impl Registry {
         }
     }
 
-    pub fn set_coordination(&self, coordination: Option<Arc<dyn crate::board::Coordination>>) {
+    pub fn set_coordination(&self, coordination: Option<Arc<dyn crate::coordination::Coordination>>) {
         if let (Some(next), Some(this)) = (&coordination, self.this.get()) {
             next.attach(Weak::clone(this));
         }
@@ -3616,7 +3749,7 @@ impl Registry {
     async fn board_agents(
         &self,
         root_session_id: &str,
-    ) -> std::io::Result<Option<crate::board::BoardAgents>> {
+    ) -> std::io::Result<Option<crate::coordination::BoardAgents>> {
         let Some(coordination) = Option::clone(&self.coordination.get()) else {
             return Ok(None);
         };
@@ -3665,6 +3798,9 @@ impl Registry {
     }
 
     fn store_for(&self, root_session_id: &str) -> Option<Arc<dyn SubagentStore>> {
+        if self.keeps_only_facts(root_session_id) {
+            return None;
+        }
         self.journals
             .read(|journals| journals.get(root_session_id).cloned())
             .or_else(|| Option::clone(&self.store.get()))
@@ -3709,11 +3845,440 @@ impl Registry {
         });
     }
 
+    #[must_use]
+    pub fn keeps_only_facts(&self, root_session_id: &str) -> bool {
+        self.claims
+            .read(|claims| claims.facts.contains_key(root_session_id))
+    }
+
+    pub fn set_remote_reruns(&self, reruns: bool) {
+        self.remote_reruns.store(reruns, Ordering::Release);
+    }
+
+    pub(crate) fn remote_reruns(&self) -> bool {
+        self.remote_reruns.load(Ordering::Acquire)
+    }
+
+    pub fn keep_gate_facts(&self, host: crate::facts::Host) {
+        self.gate_facts.set(Some(Arc::new(host)));
+    }
+
+    pub fn keep_facts(&self, root_session_id: &str, host: crate::facts::Host) {
+        let host = Arc::new(host);
+        self.claims.update(|claims| {
+            claims.facts.insert(root_session_id.to_owned(), ());
+            claims
+                .hosts
+                .insert(root_session_id.to_owned(), Arc::clone(&host));
+        });
+    }
+
+    pub async fn facts_remote_call(
+        &self,
+        session_id: &str,
+        call_id: &str,
+        tool: &str,
+        input: Option<Box<serde_json::value::RawValue>>,
+        output: Option<String>,
+        revision: Option<u64>,
+    ) -> std::io::Result<()> {
+        use crate::facts::{SEND, SPAWN, SUBMIT};
+        self.facts_remote(session_id);
+        if !matches!(tool, SPAWN | SEND | SUBMIT)
+            || crate::sim::mutated(crate::sim::Mutation::FactsRemoteCallsUnlogged)
+            || (tool == SEND && crate::sim::mutated(crate::sim::Mutation::FactsRemoteSendsUnlogged))
+        {
+            return Ok(());
+        }
+        let root = self.root_of(session_id);
+        if !self.keeps_only_facts(&root) {
+            return Ok(());
+        }
+        let Some(host) = self.claims.read(|claims| claims.hosts.get(&root).cloned()) else {
+            return Ok(());
+        };
+        crate::facts::record_remote_call(
+            &*host.logs,
+            session_id,
+            call_id,
+            tool,
+            input,
+            output,
+            revision,
+        )
+        .await
+            .map_err(std::io::Error::other)
+    }
+
+    fn facts_remote(&self, session_id: &str) {
+        self.claims.update(|claims| {
+            claims.remote.insert(session_id.to_owned(), ());
+        });
+    }
+
+    fn facts_is_remote(&self, session_id: &str) -> bool {
+        self.claims
+            .read(|claims| claims.remote.contains_key(session_id))
+    }
+
+    async fn facts_record_settled(&self, root_session_id: &str, id: AgentId) {
+        if !self.keeps_only_facts(root_session_id)
+            || crate::sim::mutated(crate::sim::Mutation::FactsSettleUnlogged)
+        {
+            return;
+        }
+        let Some(host) = self
+            .claims
+            .read(|claims| claims.hosts.get(root_session_id).cloned())
+        else {
+            return;
+        };
+        let root = root_session_id.to_owned();
+        let Some((session_id, status, revision)) = self
+            .state
+            .call(move |state| {
+                let session = state.scopes.get(&root)?.sessions.get(&id)?;
+                matches!(
+                    session.status,
+                    AgentStatus::Completed { .. }
+                        | AgentStatus::Failed { .. }
+                        | AgentStatus::Interrupted
+                )
+                .then(|| {
+                    Some((
+                        session.descriptor.session_id.clone(),
+                        session.status.clone(),
+                        session.settled_revision?,
+                    ))
+                })
+                .flatten()
+            })
+            .await
+        else {
+            return;
+        };
+        if !self.facts_is_remote(&session_id) {
+            return;
+        }
+        if let Err(error) =
+            crate::facts::record_settled(&*host.logs, &session_id, revision, &status).await
+        {
+            nanocode_trace::warn!(%error, %root_session_id, "could not record a settled subagent's status");
+        }
+    }
+
+    pub async fn facts_remote_dispatched(
+        &self,
+        session_id: &str,
+        request_id: &str,
+    ) -> std::io::Result<()> {
+        self.facts_remote(session_id);
+        if crate::sim::mutated(crate::sim::Mutation::FactsDispatchUnlogged)
+            || crate::harness::delivers(request_id, session_id).is_empty()
+        {
+            return Ok(());
+        }
+        let root = self.root_of(session_id);
+        if !self.keeps_only_facts(&root) {
+            return Ok(());
+        }
+        let Some(host) = self.claims.read(|claims| claims.hosts.get(&root).cloned()) else {
+            return Ok(());
+        };
+        crate::facts::record_dispatched(&*host.logs, session_id, request_id)
+            .await
+            .map_err(std::io::Error::other)
+    }
+
+    pub async fn facts_remote_dispatching(
+        &self,
+        session_id: &str,
+        request_id: &str,
+    ) -> std::io::Result<()> {
+        self.facts_remote(session_id);
+        if crate::sim::mutated(crate::sim::Mutation::FactsCutUnlogged)
+            || request_id.starts_with("subagent-steer:")
+            || !crate::harness::delivers(request_id, session_id).is_empty()
+        {
+            return Ok(());
+        }
+        let root = self.root_of(session_id);
+        if !self.keeps_only_facts(&root) {
+            return Ok(());
+        }
+        let Some(host) = self.claims.read(|claims| claims.hosts.get(&root).cloned()) else {
+            return Ok(());
+        };
+        crate::facts::record_dispatched(&*host.logs, session_id, request_id)
+            .await
+            .map_err(std::io::Error::other)
+    }
+
+    pub(crate) fn facts_host(&self, session_id: &str) -> Option<Arc<crate::facts::Host>> {
+        let root = self.root_of(session_id);
+        self.claims.read(|claims| claims.hosts.get(&root).cloned())
+    }
+
+    pub(crate) fn facts_child(&self, caller: &str, call: Option<&str>) -> Option<String> {
+        let call = call?;
+        (self.keeps_only_facts(&self.root_of(caller))
+            && !crate::sim::mutated(crate::sim::Mutation::FactsChildUnkeyed))
+        .then(|| crate::facts::child_state(caller, call))
+    }
+
+    pub(crate) async fn facts_spawns(
+        &self,
+        caller: &str,
+    ) -> std::io::Result<Option<crate::facts::Ledger>> {
+        let root = self.root_of(caller);
+        if !self.keeps_only_facts(&root) {
+            return Ok(None);
+        }
+        let Some(host) = self.claims.read(|claims| claims.hosts.get(&root).cloned()) else {
+            return Ok(None);
+        };
+        let (ledger, held) = crate::facts::Ledger::open(&*host.logs, caller)
+            .await
+            .map_err(std::io::Error::other)?;
+        let op = self.claims.update(|claims| {
+            let op = claims.spawn_ops.get(caller).copied().unwrap_or(0).max(held);
+            claims.spawn_ops.insert(caller.to_owned(), op + 1);
+            op
+        });
+        assert!(op >= held, "a spawn record never reuses a recorded op");
+        Ok(Some(ledger.at(op)))
+    }
+
+    pub(crate) fn facts_sent(&self, root_session_id: &str, id: MessageId, from: &str, call: &str) {
+        if !self
+            .claims
+            .read(|claims| claims.hosts.contains_key(root_session_id))
+        {
+            return;
+        }
+        self.claims.update(|claims| {
+            claims.sends.insert(
+                (root_session_id.to_owned(), id),
+                (from.to_owned(), call.to_owned()),
+            );
+        });
+    }
+
+    pub(crate) async fn facts_messages(&self, root_session_id: &str, used: u64) {
+        if crate::sim::mutated(crate::sim::Mutation::FactsMessageIdsReused) {
+            return;
+        }
+        let root = root_session_id.to_owned();
+        self.state
+            .call(move |state| state.scope_mut(&root).messages.reserve(used))
+            .await;
+    }
+
+    pub(crate) fn facts_reopened(&self, root_session_id: &str, tree: &crate::facts::Tree) {
+        let delivered = Arc::new(tree.delivered.clone());
+        let open: Vec<(String, (String, serde_json::Value))> = tree
+            .children
+            .iter()
+            .filter(|child| child.started && !child.cut)
+            .filter_map(|child| {
+                let (turn, value) = child.open.as_ref()?;
+                let value = serde_json::from_slice(value).ok()?;
+                Some((child.state.clone(), (turn.clone(), value)))
+            })
+            .collect();
+        self.claims.update(|claims| {
+            claims
+                .delivered
+                .insert(root_session_id.to_owned(), Arc::clone(&delivered));
+            for (state, turn) in &open {
+                claims.open.insert(state.clone(), turn.clone());
+            }
+            for state in &tree.remote {
+                claims.remote.insert(state.clone(), ());
+            }
+        });
+    }
+
+    pub(crate) async fn facts_cut(&self, root_session_id: &str, id: AgentId) {
+        let root = root_session_id.to_owned();
+        let held = self
+            .state
+            .call(move |state| {
+                let session = state
+                    .scopes
+                    .get_mut(&root)
+                    .and_then(|scope| scope.sessions.get_mut(&id))
+                    .filter(|session| {
+                        !session.active() && matches!(session.status, AgentStatus::Pending)
+                    })?;
+                session.status = AgentStatus::Interrupted;
+                let settled = session.next_instruction_revision.saturating_add(1);
+                session.next_instruction_revision = settled;
+                session.settled_revision = Some(settled);
+                let completion = session.descriptor.parent.is_none().then_some(settled);
+                if let Some(revision) = completion {
+                    session.settle_completion(revision);
+                }
+                Some((id, completion, Arc::clone(&session.marks)))
+            })
+            .await;
+        if let Some(held) = held {
+            self.settle_held(root_session_id, vec![held]);
+        }
+        self.changed();
+    }
+
+    pub(crate) async fn facts_settled(
+        &self,
+        root_session_id: &str,
+        id: AgentId,
+        output: serde_json::Value,
+        submitted: Option<u64>,
+        finished: u64,
+        recorded: Option<(u64, serde_json::Value)>,
+    ) {
+        let root = root_session_id.to_owned();
+        self.state
+            .call(move |state| {
+                if let Some(session) = state
+                    .scopes
+                    .get_mut(&root)
+                    .and_then(|scope| scope.sessions.get_mut(&id))
+                    .filter(|session| matches!(session.status, AgentStatus::Pending))
+                {
+                    let recorded = recorded.and_then(|(revision, status)| {
+                        serde_json::from_value::<AgentStatus>(status)
+                            .ok()
+                            .map(|status| (revision, status))
+                    });
+                    let settled = match recorded {
+                        Some((revision, status)) => {
+                            session.last_output = match &status {
+                                AgentStatus::Completed { output } => Some(output.clone()),
+                                AgentStatus::Interrupted => submitted
+                                    .filter(|_| {
+                                        !crate::sim::mutated(
+                                            crate::sim::Mutation::FactsLastOutputDropped,
+                                        )
+                                    })
+                                    .map(|_| output.clone()),
+                                _ => None,
+                            };
+                            session.status = status;
+                            revision
+                        }
+                        None => {
+                            session.status = complete_session(session, submitted.map(|_| output));
+                            submitted.unwrap_or(finished)
+                        }
+                    };
+                    if settled > 0 {
+                        session.next_instruction_revision =
+                            session.next_instruction_revision.max(finished).max(settled);
+                        session.settled_revision = Some(settled);
+                    }
+                }
+            })
+            .await;
+        self.changed();
+    }
+
+    pub(crate) fn facts_delivered(&self, session_id: &str, to: &str, call: &str) -> bool {
+        let root = self.root_of(session_id);
+        self.claims.read(|claims| {
+            claims.delivered.get(&root).is_some_and(|delivered| {
+                delivered.contains(&(to.to_owned(), session_id.to_owned(), call.to_owned()))
+            })
+        })
+    }
+
+    pub(crate) async fn agent_for_session(
+        &self,
+        root_session_id: &str,
+        session_id: &str,
+    ) -> Option<AgentId> {
+        let root = root_session_id.to_owned();
+        let session = session_id.to_owned();
+        self.state
+            .call(move |state| {
+                state
+                    .scopes
+                    .get(&root)?
+                    .topology
+                    .agent_for_session(&session)
+            })
+            .await
+    }
+
+    pub(crate) async fn facts_of(
+        &self,
+        root_session_id: &str,
+        id: AgentId,
+        messages: Vec<MessageId>,
+    ) -> Option<(Option<crate::facts::ChildOf>, Vec<(String, String)>)> {
+        let root = root_session_id.to_owned();
+        let of = self
+            .state
+            .call(move |state| {
+                let session = state.scopes.get(&root)?.sessions.get(&id)?;
+                let of = session
+                    .spawned
+                    .as_ref()
+                    .map(|spawned| crate::facts::ChildOf {
+                        agent_id: id,
+                        parent: spawned.session.clone(),
+                        call: spawned.call.clone(),
+                    });
+                Some(of)
+            })
+            .await?;
+        let sends = self.claims.update(|claims| {
+            messages
+                .iter()
+                .filter_map(|message| claims.sends.remove(&(root_session_id.to_owned(), *message)))
+                .collect()
+        });
+        Some((of, sends))
+    }
+
     fn adopt_journal(self: &Arc<Self>, handle: &AgentHandle) {
         let Some(journal) = handle.child_journal() else {
             return;
         };
         let root = handle.session_id().to_owned();
+        let host = Option::clone(&self.gate_facts.get())
+            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::FactsTreeUnreopened));
+        if (journal.store().keeps_only_facts()
+            || host.is_some()
+            || self.claims.read(|claims| claims.hosts.contains_key(&root)))
+            && !crate::sim::mutated(crate::sim::Mutation::FactsJournaled)
+        {
+            let (ready, gate) = nanocode_sync::watch::channel(RestorationState::Loading);
+            let reopen = self.claims.update(|claims| {
+                claims.facts.insert(root.clone(), ());
+                let Some(host) = host
+                    .as_ref()
+                    .filter(|_| !claims.hosts.contains_key(&root))
+                    .filter(|_| !claims.restored.contains_key(&root))
+                else {
+                    return false;
+                };
+                claims.hosts.insert(root.clone(), Arc::clone(host));
+                claims.restored.insert(root.clone(), gate.clone());
+                true
+            });
+            if reopen {
+                let ready = Arc::new(ready);
+                if self.deferred_restore.load(Ordering::SeqCst) {
+                    self.pending_facts.update(|pending| {
+                        pending.insert(root.clone(), (handle.clone(), Arc::clone(&ready)));
+                    });
+                } else {
+                    self.spawn_facts_reopen(handle.clone(), root, ready);
+                }
+            }
+            return;
+        }
         let (ready, gate) = nanocode_sync::watch::channel(RestorationState::Loading);
         let Some(journal) = self.claims.try_update(|claims| {
             if claims.restored.contains_key(&root) {
@@ -3746,6 +4311,22 @@ impl Registry {
 
     pub(crate) fn start_restore(&self, session_id: &str) {
         let root = self.root_of(session_id);
+        if self
+            .pending_facts
+            .read(|pending| pending.contains_key(&root))
+        {
+            let Some(registry) = self.shared() else {
+                return;
+            };
+            let mut taken = None;
+            self.pending_facts.update(|pending| {
+                taken = pending.remove(&root);
+            });
+            if let Some((parent, ready)) = taken {
+                registry.spawn_facts_reopen(parent, root, ready);
+            }
+            return;
+        }
         if !self
             .pending_restores
             .read(|pending| pending.contains_key(&root))
@@ -3764,7 +4345,58 @@ impl Registry {
         }
     }
 
+    fn spawn_facts_reopen(
+        self: &Arc<Self>,
+        parent: AgentHandle,
+        root: String,
+        ready: Arc<watch::Sender<RestorationState>>,
+    ) {
+        ready.send_replace(RestorationState::Loading);
+        let registry = Arc::clone(self);
+        drop(platform::spawn(async move {
+            let listed = std::sync::atomic::AtomicBool::new(false);
+            let ready_once = || {
+                listed.store(true, Ordering::SeqCst);
+                let _ = ready.send(RestorationState::Ready);
+            };
+            match crate::tools::reopened_facts(
+                &parent,
+                &registry,
+                &root,
+                crate::tools::Reopen::All,
+                &ready_once,
+            )
+            .await
+            {
+                Ok(tree) if !tree.children.is_empty() => {
+                    nanocode_trace::info!(
+                        children = tree.children.len(),
+                        %root,
+                        "reopened facts-only subagent task tree from the gate log"
+                    );
+                }
+                Ok(_) => {}
+                Err(error) if listed.load(Ordering::SeqCst) => {
+                    nanocode_trace::warn!(%error, %root, "a reopened facts-only task tree did not redeliver its messages");
+                }
+                Err(error) => {
+                    nanocode_trace::warn!(%error, %root, "could not reopen facts-only subagent task tree");
+                    registry.pending_facts.update(|pending| {
+                        pending.insert(root.clone(), (parent.clone(), Arc::clone(&ready)));
+                    });
+                    let _ = ready.send(RestorationState::Failed(format!(
+                        "could not reopen the subagent task tree of {root} from its gate log: {error}"
+                    )));
+                    return;
+                }
+            }
+            let _ = ready.send(RestorationState::Ready);
+            registry.restored_ready(&root).await;
+        }));
+    }
+
     fn spawn_restore(self: &Arc<Self>, root: String, ready: Arc<watch::Sender<RestorationState>>) {
+        ready.send_replace(RestorationState::Loading);
         let registry = Arc::clone(self);
         drop(platform::spawn(async move {
             let mut completed = Vec::new();
@@ -3785,6 +4417,11 @@ impl Registry {
                 Ok(_) => {}
                 Err(error) => {
                     nanocode_trace::warn!(%error, %root, "could not restore durable subagent task tree");
+                    if !crate::sim::mutated(crate::sim::Mutation::RestoreFailureCached) {
+                        registry.pending_restores.update(|pending| {
+                            pending.insert(root.clone(), Arc::clone(&ready));
+                        });
+                    }
                     let _ = ready.send(RestorationState::Failed(format!(
                         "could not restore subagent journal for {root}: {error}"
                     )));
@@ -3839,17 +4476,32 @@ impl Registry {
             drop(platform::spawn(async move {
                 announcer.announce_cold_completions(&announced).await;
             }));
-            let resolver = Option::clone(&registry.parent_resolver.get());
-            if let Some(parent) = resolver.and_then(|resolver| resolver(&root))
-                && parent
-                    .interrupted_requests()
-                    .iter()
-                    .any(|id| id.starts_with(crate::COMPLETION_REQUEST_PREFIX))
-                && let Err(error) = parent.resume_interrupted_turns().await
-            {
-                nanocode_trace::warn!(%error, %root, "interrupted subagent completion turns did not resume");
-            }
+            registry.restored_ready(&root).await;
         }));
+    }
+
+    async fn restored_ready(&self, root: &str) {
+        let resolver = Option::clone(&self.parent_resolver.get());
+        let Some(parent) = resolver.and_then(|resolver| resolver(root)) else {
+            return;
+        };
+        self.resume_completion_turns(root, &parent).await;
+    }
+
+    pub(crate) async fn resume_completion_turns(&self, root: &str, parent: &Agent) {
+        if crate::sim::mutated(crate::sim::Mutation::ReadyStopsRoot) {
+            for (_, control) in parent.turn_controls() {
+                drop(control.cancel().await);
+            }
+        }
+        if parent
+            .interrupted_requests()
+            .iter()
+            .any(|id| id.starts_with(crate::COMPLETION_REQUEST_PREFIX))
+            && let Err(error) = parent.resume_interrupted_turns().await
+        {
+            nanocode_trace::warn!(%error, %root, "interrupted subagent completion turns did not resume");
+        }
     }
 
     fn root_of(&self, session_id: &str) -> String {
@@ -4947,12 +5599,62 @@ impl Registry {
                 Ok(result) => result,
                 Err(error) => Err(std::io::Error::other(error.to_string())),
             };
-            resumed.push((id, result));
+            if let Some(result) = result.transpose() {
+                resumed.push((id, result));
+            }
         }
         resumed
     }
 
     async fn resume_one(
+        self: &Arc<Self>,
+        root_session_id: &str,
+        id: AgentId,
+    ) -> std::io::Result<Option<MessageReceipt>> {
+        let result = match self.follow_restored(root_session_id, id).await {
+            Ok(true) => Ok(None),
+            Ok(false) => self
+                .send_resume_message(root_session_id, id)
+                .await
+                .map(Some),
+            Err(error) => Err(error),
+        };
+        self.pending_resume.update(|pending| {
+            if let Some(ids) = pending.get_mut(root_session_id) {
+                ids.remove(&id);
+                if ids.is_empty() {
+                    pending.remove(root_session_id);
+                }
+            }
+        });
+        self.changed();
+        result
+    }
+
+    async fn follow_restored(
+        self: &Arc<Self>,
+        root_session_id: &str,
+        id: AgentId,
+    ) -> std::io::Result<bool> {
+        if self.pending_turns.get().is_none()
+            || crate::sim::mutated(crate::sim::Mutation::RemoteResumeMessaged)
+        {
+            return Ok(false);
+        }
+        let target = self
+            .rehydrate(root_session_id, id, MessagePurpose::Coordinate)
+            .await?;
+        let root = root_session_id.to_owned();
+        let harness = self
+            .state
+            .call(move |state| state.harness_in_scope(&root, id))
+            .await?;
+        let followed = harness.follow(self.capacity.overdraw()).await;
+        drop(target);
+        followed
+    }
+
+    async fn send_resume_message(
         self: &Arc<Self>,
         root_session_id: &str,
         id: AgentId,
@@ -4971,26 +5673,15 @@ impl Registry {
                     .unwrap_or_else(|| durable::RESUME_MESSAGE.to_owned())
             })
             .await;
-        let result = self
-            .send_message_restored(
-                root_session_id,
-                id,
-                MessagePriority::Deferred,
-                MessagePurpose::Coordinate,
-                None,
-                message,
-            )
-            .await;
-        self.pending_resume.update(|pending| {
-            if let Some(ids) = pending.get_mut(root_session_id) {
-                ids.remove(&id);
-                if ids.is_empty() {
-                    pending.remove(root_session_id);
-                }
-            }
-        });
-        self.changed();
-        result
+        self.send_message_restored(
+            root_session_id,
+            id,
+            MessagePriority::Deferred,
+            MessagePurpose::Coordinate,
+            None,
+            message,
+        )
+        .await
     }
 
     async fn fail_unresumable(&self, root_session_id: &str, id: AgentId, mut error: String) {
@@ -5426,10 +6117,7 @@ impl Registry {
             .await?;
         let durable = match outcome {
             SubmissionOutcome::Accepted { .. } => match self.persist_durably(&root).await {
-                Ok(()) => {
-                    self.notify_submitted(session_id).await;
-                    true
-                }
+                Ok(()) => true,
                 Err(error) if is_fenced(&error) => {
                     nanocode_trace::debug!(%error, %root, "accepted subagent result is not journaled: another process owns the journal");
                     self.changed();
@@ -5443,6 +6131,9 @@ impl Registry {
             },
             SubmissionOutcome::Superseded => false,
         };
+        if matches!(outcome, SubmissionOutcome::Accepted { .. }) {
+            self.notify_submitted(session_id, durable).await;
+        }
         Ok((outcome, durable))
     }
 
@@ -5450,7 +6141,7 @@ impl Registry {
         journal::persist_durably(self, root_session_id).await
     }
 
-    async fn notify_submitted(&self, session_id: &str) {
+    async fn notify_submitted(&self, session_id: &str, durable: bool) {
         let session = session_id.to_owned();
         let harness = self
             .state
@@ -5462,7 +6153,12 @@ impl Registry {
             })
             .await;
         if let Some(harness) = harness {
-            harness.submitted();
+            if durable {
+                harness.submitted();
+            }
+            if !crate::sim::mutated(crate::sim::Mutation::SubmitKeepsTurn) {
+                harness.end_after_tools().await;
+            }
         }
     }
 
@@ -5564,6 +6260,7 @@ impl Registry {
                     self.finish_pending_checkpoint(root_session_id);
                 }
 
+                self.facts_record_settled(root_session_id, id).await;
                 match self.persist_durably(root_session_id).await {
                     Ok(()) => {}
                     Err(error) if is_fenced(&error) => nanocode_trace::debug!(
@@ -5917,7 +6614,7 @@ impl Registry {
                     registry.capacity.clone(),
                     Arc::downgrade(&registry),
                     schema.clone(),
-                    None,
+                    harness::Contract::Pending { assignment: None },
                 );
                 if let Some(snapshot) = checkpoint {
                     registry.record_checkpoint(&root_session_id, descriptor.id, &marks, snapshot);
@@ -6019,6 +6716,12 @@ impl Registry {
             .map(drop)
     }
 
+    #[doc(hidden)]
+    #[must_use]
+    pub fn agent_handle(&self, session_id: &str) -> Option<AgentHandle> {
+        self.session_handle(session_id)
+    }
+
     pub(super) fn session_handle(&self, session_id: &str) -> Option<AgentHandle> {
         self.session_handles
             .read(|handles| handles.get(session_id).cloned())
@@ -6032,6 +6735,7 @@ impl Registry {
         contract: OutputContract,
         spawned: Option<durable::Spawned>,
         unstarted: durable::Unstarted,
+        start: bool,
     ) -> std::io::Result<()> {
         let id = descriptor.id;
         let child_session_id = descriptor.session_id.clone();
@@ -6068,7 +6772,9 @@ impl Registry {
                 ))),
             };
         }
-        self.enqueue_unstarted(&root_session_id, id);
+        if start {
+            self.enqueue_unstarted(&root_session_id, id);
+        }
         Ok(())
     }
 
@@ -6275,35 +6981,48 @@ impl Registry {
         id: AgentId,
         session_id: &str,
     ) -> std::io::Result<Option<(String, serde_json::Value)>> {
-        if let Some(resolver) = Option::clone(&self.pending_turns.get()) {
-            let scope = root.to_owned();
-            let resuming = self
-                .state
-                .call(move |state| {
-                    state
-                        .scopes
-                        .get(&scope)
-                        .and_then(|scope| scope.sessions.get(&id))
-                        .is_some_and(|session| session.resume_attempts > 0)
-                })
-                .await;
-            let mut attempt = 0_u32;
-            while let Some(pending) = resuming.then(|| resolver(session_id)).flatten() {
-                match pending.await {
-                    Ok(pending) => return Ok(pending),
-                    Err(error) => {
-                        attempt = attempt.saturating_add(1);
-                        let delay = completion_retry_delay(attempt);
-                        nanocode_trace::warn!(%error, session_id, ?delay, "the pending turn of a restored subagent did not answer; retrying");
-                        platform::sleep(delay).await;
-                    }
-                }
-            }
+        if let Some(pending) = self.remote_pending_turn(root, id, session_id).await {
+            return Ok(pending);
         }
         match self.store_for(root) {
             Some(store) => store.pending_turn(session_id).await,
-            None => Ok(None),
+            None => Ok(self
+                .claims
+                .update(|claims| claims.open.remove(session_id))),
         }
+    }
+
+    pub(super) async fn remote_pending_turn(
+        &self,
+        root: &str,
+        id: AgentId,
+        session_id: &str,
+    ) -> Option<Option<(String, serde_json::Value)>> {
+        let resolver = Option::clone(&self.pending_turns.get())?;
+        let scope = root.to_owned();
+        let resuming = self
+            .state
+            .call(move |state| {
+                state
+                    .scopes
+                    .get(&scope)
+                    .and_then(|scope| scope.sessions.get(&id))
+                    .is_some_and(|session| session.resume_attempts > 0)
+            })
+            .await;
+        let mut attempt = 0_u32;
+        while let Some(pending) = resuming.then(|| resolver(session_id)).flatten() {
+            match pending.await {
+                Ok(pending) => return Some(pending),
+                Err(error) => {
+                    attempt = attempt.saturating_add(1);
+                    let delay = completion_retry_delay(attempt);
+                    nanocode_trace::warn!(%error, session_id, ?delay, "the pending turn of a restored subagent did not answer; retrying");
+                    platform::sleep(delay).await;
+                }
+            }
+        }
+        None
     }
 
     pub(super) async fn harness_turn_started(
@@ -6358,6 +7077,7 @@ impl Registry {
                         stage: TurnStage::Working,
                         interrupted: false,
                         resumed: session.resume_attempts > 0,
+                        reminded: false,
                     });
                     session.last_used = last_used;
                     session.status = AgentStatus::Running;
@@ -6403,24 +7123,45 @@ impl Registry {
         error: String,
     ) {
         let root = root_session_id.to_owned();
-        let status = self
+        let settled = self
             .state
             .call(move |state| {
                 let session = state
                     .scopes
                     .get_mut(&root)
                     .and_then(|scope| scope.sessions.get_mut(&id))?;
-                session.turn = None;
+                let turn_revision = session.turn.take().map(|turn| turn.revision);
                 if !matches!(session.status, AgentStatus::Closing | AgentStatus::Closed) {
                     session.status = AgentStatus::Failed { error };
                 }
-                Some((session.status.clone(), Arc::clone(&session.marks)))
+                let settled = turn_revision.unwrap_or_else(|| {
+                    let next = session.next_instruction_revision.saturating_add(1);
+                    session.next_instruction_revision = next;
+                    next
+                });
+                session.settled_revision = Some(settled);
+                let completion = (session.status.wakes_parent()
+                    && session.descriptor.parent.is_none())
+                .then_some(settled);
+                if let Some(revision) = completion {
+                    session.settle_completion(revision);
+                }
+                Some((session.status.clone(), completion, Arc::clone(&session.marks)))
             })
             .await;
-        let Some((status, lane)) = status else {
+        let Some((status, completion, lane)) = settled else {
             return;
         };
-        self.enqueue_status(root_session_id, id, lane, OrderedJob::Status(status));
+        self.enqueue_status(
+            root_session_id,
+            id,
+            lane,
+            OrderedJob::Settle {
+                status,
+                completion,
+                harness: None,
+            },
+        );
         self.changed();
     }
 
@@ -6429,8 +7170,10 @@ impl Registry {
         root_session_id: &str,
         id: AgentId,
         usage: Option<TurnUsage>,
+        final_message: &str,
     ) -> Option<u64> {
         let root = root_session_id.to_owned();
+        let final_message = final_message.to_owned();
         self.state
             .call(move |state| {
                 let session = state.scopes.get_mut(&root)?.sessions.get_mut(&id)?;
@@ -6439,11 +7182,20 @@ impl Registry {
                 {
                     return None;
                 }
-                let turn = session
-                    .turn
-                    .as_mut()
-                    .filter(|turn| turn.resumed && matches!(turn.stage, TurnStage::Working))?;
+                if accept_final_message(
+                    &session.output_validator,
+                    &session.output_schema,
+                    &final_message,
+                )
+                .is_some()
+                {
+                    return None;
+                }
+                let turn = session.turn.as_mut().filter(|turn| {
+                    matches!(turn.stage, TurnStage::Working) && (turn.resumed || !turn.reminded)
+                })?;
                 turn.resumed = false;
+                turn.reminded = true;
                 let revision = turn.revision;
                 if let Some(usage) = &usage {
                     session.usage.record(usage);
@@ -6669,7 +7421,10 @@ impl Registry {
         let (first, last) = self
             .completion_wakes
             .read(|wakes| wakes.get(root_session_id).copied())?;
-        let deadline = last + last.saturating_duration_since(first);
+        let delay = last
+            .saturating_duration_since(first)
+            .min(MAX_COMPLETION_COALESCE);
+        let deadline = last + delay;
         (nanocode_platform::now() < deadline).then_some(deadline)
     }
 
@@ -7258,10 +8013,11 @@ impl Registry {
         self: &Arc<Self>,
         root_session_id: &str,
         ids: &[AgentId],
+        returned: &[(AgentId, u64)],
         call_id: &str,
         receipt: Option<Arc<ResultReceipt>>,
     ) -> Option<Arc<dyn ToolReceipt>> {
-        delivery::observe_completions(self, root_session_id, ids, call_id, receipt).await
+        delivery::observe_completions(self, root_session_id, ids, returned, call_id, receipt).await
     }
 
     pub(crate) async fn observe_listed(
@@ -7282,7 +8038,8 @@ impl Registry {
             .iter()
             .map(|entry| entry.agent_id)
             .collect::<Vec<_>>();
-        self.observe_completions(&root, &ids, call_id, None).await
+        self.observe_completions(&root, &ids, &[], call_id, None)
+            .await
     }
 
     async fn acknowledge_observed(&self, root_session_id: &str, ids: &[AgentId]) {
@@ -7339,20 +8096,29 @@ impl Registry {
         session_id: &str,
         include_completed: bool,
         include_self: bool,
+        only: Option<Vec<AgentId>>,
         after: Option<AgentId>,
         limit: Option<std::num::NonZeroUsize>,
     ) -> std::io::Result<(Vec<AgentDirectoryEntry>, Option<AgentId>)> {
         self.await_restored(session_id).await?;
+        let only = only.map(|mut ids| {
+            ids.sort_unstable();
+            ids.dedup();
+            if let Some(after) = after {
+                ids.retain(|&id| id > after);
+            }
+            ids
+        });
         let mut agents = if include_completed {
             let session = session_id.to_owned();
             let ids = self
                 .state
-                .call(move |state| state.listed(&session, include_self, after, limit))
+                .call(move |state| state.listed(&session, include_self, only, after, limit))
                 .await;
             self.listed_cold(session_id, include_self, Some(ids))
                 .await?
         } else {
-            self.listed(session_id, include_completed, include_self, None)
+            self.listed(session_id, include_completed, include_self, only)
                 .await?
         };
         if let Some(after) = after {
@@ -7457,17 +8223,24 @@ impl Registry {
                     let Some(scope) = state.scopes.get(&root) else {
                         return (Ok(Vec::new()), root);
                     };
-                    let unlisted = scope
-                        .cold_pending
-                        .keys()
-                        .filter_map(|leaf| {
-                            scope
-                                .cold
-                                .get(leaf)
-                                .filter(|cold| cold.listing.is_none())
-                                .map(|cold| (*leaf, Arc::clone(&cold.key)))
-                        })
-                        .collect::<Vec<_>>();
+                    let unlisted = |leaf: &u64| {
+                        scope
+                            .cold
+                            .get(leaf)
+                            .filter(|cold| cold.listing.is_none())
+                            .map(|cold| (*leaf, Arc::clone(&cold.key)))
+                    };
+                    let unlisted = match wanted.as_deref() {
+                        Some(ids) => ids
+                            .iter()
+                            .map(|id| durable::leaf_of(*id))
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .filter(|leaf| scope.cold_pending.contains_key(leaf))
+                            .filter_map(|leaf| unlisted(&leaf))
+                            .collect::<Vec<_>>(),
+                        None => scope.cold_pending.keys().filter_map(unlisted).collect(),
+                    };
                     if !unlisted.is_empty() {
                         return (Err(unlisted), root);
                     }
@@ -7612,6 +8385,33 @@ impl Registry {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn resend_message(
+        self: &Arc<Self>,
+        session_id: &str,
+        call_id: &str,
+        minted: Option<MessageId>,
+        to: AgentId,
+        priority: MessagePriority,
+        purpose: MessagePurpose,
+        in_reply_to: Option<MessageId>,
+        body: String,
+    ) -> std::io::Result<MessageReceipt> {
+        delivery::deliver_message(
+            self,
+            session_id,
+            Some(call_id),
+            to,
+            priority,
+            purpose,
+            in_reply_to,
+            body,
+            false,
+            minted,
+        )
+        .await
+    }
+
     async fn send_message_restored(
         self: &Arc<Self>,
         session_id: &str,
@@ -7710,6 +8510,7 @@ impl Registry {
             in_reply_to,
             body,
             user,
+            None,
         )
         .await
     }
@@ -7867,8 +8668,23 @@ impl Registry {
         self.changed();
     }
 
-    pub(super) async fn message_rejected(&self, root_session_id: &str, id: MessageId) {
+    pub(super) async fn message_rejected(&self, root_session_id: &str, id: MessageId, to: &str) {
         self.rollback_message(root_session_id, id).await;
+        self.facts_dropped(root_session_id, id, to).await;
+    }
+
+    pub(super) async fn facts_dropped(&self, root_session_id: &str, id: MessageId, to: &str) {
+        if self.keeps_only_facts(root_session_id)
+            && self.facts_is_remote(to)
+            && !crate::sim::mutated(crate::sim::Mutation::FactsDropUnlogged)
+            && let Some(host) = self
+                .claims
+                .read(|claims| claims.hosts.get(root_session_id).cloned())
+            && let Err(error) =
+                crate::facts::record_dropped(&*host.logs, to, id.value()).await
+        {
+            nanocode_trace::warn!(%error, root_session_id, %id, "could not record a dropped subagent message");
+        }
     }
 
     pub(super) async fn message_delivered(
@@ -7981,7 +8797,7 @@ impl Registry {
         let readers: Readers = Arc::new(Atom::new(vec![Arc::clone(&receipt.reader)]));
         drop(platform::spawn(async move {
             nanocode_sync::select! {
-                outcome = NoticeOutcome::of_tool_output(events, &readers, true) => {
+                outcome = NoticeOutcome::of_tool_output(events, &readers, Carriage::Carrier) => {
                     if !matches!(outcome, NoticeOutcome::Read) {
                         observation.fire();
                     }
@@ -8055,9 +8871,12 @@ impl Registry {
                     Ok((snapshot, root, unread))
                 })
                 .await?;
+            let mut projected = Vec::new();
             if let Some(board) = self.board_agents(&root).await? {
                 for (summary, _) in &mut snapshot {
-                    board_status(&board, summary.agent_id, &mut summary.status);
+                    if board_status(&board, summary.agent_id, &mut summary.status) {
+                        projected.push(summary.agent_id);
+                    }
                 }
             }
 
@@ -8077,6 +8896,11 @@ impl Registry {
                 })
                 .collect::<Vec<_>>();
             let all_terminal = terminal.len() == snapshot.len();
+            let returned = snapshot
+                .iter()
+                .filter(|(summary, _)| !projected.contains(&summary.agent_id))
+                .map(|(summary, revision)| (summary.agent_id, *revision))
+                .collect::<Vec<_>>();
             let summaries = snapshot.into_iter().map(|(summary, _)| summary).collect();
 
             let already_reported =
@@ -8132,6 +8956,7 @@ impl Registry {
                     self.observe_completions(
                         &root,
                         &ids,
+                        &returned,
                         call.call_id,
                         carrier.map(|carrier| carrier.receipt),
                     )
@@ -8319,11 +9144,16 @@ impl Registry {
             }
             delivered
         });
+        let returned = snapshot
+            .iter()
+            .map(|(summary, revision)| (summary.agent_id, *revision))
+            .collect::<Vec<_>>();
         let summaries = snapshot.into_iter().map(|(summary, _)| summary).collect();
         let receipt = if root == session_id {
             self.observe_completions(
                 &root,
                 &answered,
+                &returned,
                 call.call_id,
                 carrier.map(|carrier| carrier.receipt),
             )
@@ -8788,6 +9618,70 @@ impl Registry {
     }
 }
 
+pub(super) fn accept_final_message(
+    validator: &Validator,
+    schema: &Value,
+    final_message: &str,
+) -> Option<Value> {
+    if crate::sim::mutated(crate::sim::Mutation::PlainFinalMessageRejected) {
+        return None;
+    }
+    let trimmed = final_message.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok((output, _)) =
+        validate_submitted_output(validator, schema, Value::String(final_message.to_owned()))
+    {
+        return Some(output);
+    }
+    if trimmed != final_message
+        && let Ok((output, _)) =
+            validate_submitted_output(validator, schema, Value::String(trimmed.to_owned()))
+    {
+        return Some(output);
+    }
+    if let Some(block) = extract_json_block(trimmed)
+        && let Ok((output, _)) =
+            validate_submitted_output(validator, schema, Value::String(block.to_owned()))
+    {
+        return Some(output);
+    }
+    extract_embedded_json(trimmed, validator)
+}
+
+fn extract_json_block(text: &str) -> Option<&str> {
+    let mut rest = text;
+    while let Some(open) = rest.find("```") {
+        let after = &rest[open + 3..];
+        let body_start = after.find('\n')? + 1;
+        let body = &after[body_start..];
+        let close = body.find("```")?;
+        let candidate = body[..close].trim();
+        if candidate.starts_with('{') || candidate.starts_with('[') {
+            return Some(candidate);
+        }
+        rest = &body[close + 3..];
+    }
+    None
+}
+
+fn extract_embedded_json(text: &str, validator: &Validator) -> Option<Value> {
+    for (idx, ch) in text.char_indices() {
+        if ch != '{' && ch != '[' {
+            continue;
+        }
+        let mut stream = serde_json::Deserializer::from_str(&text[idx..]).into_iter::<Value>();
+        if let Some(Ok(value)) = stream.next()
+            && matches!(value, Value::Object(_) | Value::Array(_))
+            && validator.is_valid(&value)
+        {
+            return Some(value);
+        }
+    }
+    None
+}
+
 fn complete_session(session: &mut ChildSession, output: Option<Value>) -> AgentStatus {
     let Some(output) = output else {
         return AgentStatus::Failed {
@@ -9046,7 +9940,7 @@ impl SubagentControl {
         self.registry.set_queued_spawns(queued);
     }
 
-    pub fn set_coordination(&self, coordination: Option<Arc<dyn crate::board::Coordination>>) {
+    pub fn set_coordination(&self, coordination: Option<Arc<dyn crate::coordination::Coordination>>) {
         self.registry.set_coordination(coordination);
     }
 
@@ -9074,6 +9968,51 @@ impl SubagentControl {
 
     pub fn start_restore(&self, root_session_id: &str) {
         self.registry.start_restore(root_session_id);
+    }
+
+    pub fn keep_facts(&self, root_session_id: &str, host: crate::facts::Host) {
+        self.registry.keep_facts(root_session_id, host);
+    }
+
+    pub async fn reopen_facts(&self, root_session_id: &str, resume: bool) -> std::io::Result<usize> {
+        let parent = self.facts_parent(root_session_id)?;
+        let tree = if resume {
+            crate::tools::reopen_facts(&parent, &self.registry, root_session_id).await
+        } else {
+            crate::tools::list_facts(&parent, &self.registry, root_session_id).await
+        }
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+        Ok(tree.children.len())
+    }
+
+    fn facts_parent(&self, root_session_id: &str) -> std::io::Result<AgentHandle> {
+        self.registry.session_handle(root_session_id).ok_or_else(|| {
+            std::io::Error::other(format!(
+                "facts-only root {root_session_id} reopens its task tree only once its session is open"
+            ))
+        })
+    }
+
+    pub async fn reopen_moved_facts(
+        &self,
+        root_session_id: &str,
+        moved: &BTreeMap<AgentId, String>,
+    ) -> std::io::Result<Vec<AgentId>> {
+        let parent = self.facts_parent(root_session_id)?;
+        let tree = crate::tools::reopened_facts(
+            &parent,
+            &self.registry,
+            root_session_id,
+            crate::tools::Reopen::Moved(moved),
+            &|| {},
+        )
+        .await
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+        Ok(tree
+            .children
+            .into_iter()
+            .map(|child| child.of.agent_id)
+            .collect())
     }
 
     pub fn set_manual_resume(&self, manual: bool) {
@@ -9197,6 +10136,7 @@ fn continue_root<'a>(
     Box::pin(async move {
         while let Some(first) = completions.recv().await {
             let mut batch = vec![first];
+            let mut revision = registry.revision.subscribe();
             loop {
                 while let Ok(completion) = completions.try_recv() {
                     batch.push(completion);
@@ -9208,6 +10148,11 @@ fn continue_root<'a>(
                     completion = completions.recv() => match completion {
                         Some(completion) => batch.push(completion),
                         None => break,
+                    },
+                    changed = revision.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
                     },
                     () = platform::sleep(deadline.saturating_duration_since(nanocode_platform::now())) => {}
                 }

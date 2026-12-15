@@ -12,6 +12,15 @@ pub enum Mutation {
     ObserverSaveHeld,
     NestedEndsFirst,
     NestedStartsFirst,
+    FinishedKeepsCell,
+    TurnKeepsCatalog,
+    HeldSkipsTools,
+    UnsharedToolMetadata,
+    FailureDropsDelivered,
+    BindsPostCell,
+    ForceRemote10sYield,
+    ExecDescPlatformDrift,
+    ReplayWallTimeResets,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

@@ -2347,6 +2347,10 @@ pub(super) struct Unstarted {
     workdir: Option<std::path::PathBuf>,
     #[serde(skip)]
     pub(super) restored: bool,
+    #[serde(skip)]
+    pub(super) reopened: bool,
+    #[serde(skip)]
+    pub(super) assign: bool,
 }
 
 impl Unstarted {
@@ -2360,6 +2364,8 @@ impl Unstarted {
             stateless_http: options.stateless_http,
             workdir: options.selected_workdir().map(std::path::Path::to_path_buf),
             restored: false,
+            reopened: false,
+            assign: false,
         }
     }
 

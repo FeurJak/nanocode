@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
 
 pub const AGENT_EVENT_PROTOCOL_VERSION: u32 = 1;
 
@@ -16,7 +15,7 @@ pub struct AgentEvent {
     #[serde(rename = "type")]
     pub kind: AgentEventKind,
 
-    pub payload: Arc<RawValue>,
+    pub payload: super::EventPayload,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -139,6 +138,21 @@ impl AgentEvent {
         serde_json::from_str::<Payload>(self.payload.get()).map(|value| value.model_elapsed_ns)
     }
 
+    fn decode_run_error(&self) -> Result<super::RunEvent, serde_json::Error> {
+        #[derive(Deserialize)]
+        struct Flag {
+            #[serde(default)]
+            observational: bool,
+        }
+        if !crate::sim::mutated(crate::sim::Mutation::RunNoticeAsError)
+            && self.decode_payload::<Flag>()?.observational
+        {
+            Ok(super::RunEvent::Notice(self.decode_payload()?))
+        } else {
+            Ok(super::RunEvent::Error(self.decode_payload()?))
+        }
+    }
+
     pub fn data(&self) -> Result<super::AgentEventData, serde_json::Error> {
         use super::{
             AgentEventData, AssistantEvent, ContextEvent, ModelEvent, ReasoningEvent, RunEvent,
@@ -163,9 +177,7 @@ impl AgentEvent {
             AgentEventKind::RunSteered => {
                 AgentEventData::Run(RunEvent::Steered(self.decode_payload()?))
             }
-            AgentEventKind::RunError => {
-                AgentEventData::Run(RunEvent::Error(self.decode_payload()?))
-            }
+            AgentEventKind::RunError => AgentEventData::Run(self.decode_run_error()?),
             AgentEventKind::RunCompleted => {
                 AgentEventData::Run(RunEvent::Completed(Box::new(self.decode_payload()?)))
             }
@@ -221,7 +233,7 @@ impl AgentEvent {
             | AgentEventKind::ModelConnectionStarted
             | AgentEventKind::ModelConnectionCompleted
             | AgentEventKind::ModelConnectionFailed => {
-                AgentEventData::Transport(TransportEvent::new(self.kind, Arc::clone(&self.payload)))
+                AgentEventData::Transport(TransportEvent::new(self.kind, self.payload.clone()))
             }
         })
     }

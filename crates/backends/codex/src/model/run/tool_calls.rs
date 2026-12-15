@@ -56,6 +56,7 @@ pub(super) struct CompletedToolCall {
     pub(super) structured_result: Value,
     pub(super) metadata: Option<Box<RawValue>>,
     pub(super) response_items: Vec<ResponseItem>,
+    pub(super) truncated: bool,
 }
 
 enum ToolStep {
@@ -82,6 +83,8 @@ struct CompletedToolCallRecord {
     structured_result: Option<Value>,
     metadata: Option<Box<RawValue>>,
     response_items: Vec<ResponseItem>,
+    #[serde(default)]
+    truncated: bool,
 }
 
 fn present_value<'de, D: serde::Deserializer<'de>>(
@@ -114,6 +117,7 @@ impl TryFrom<CompletedToolCallRecord> for CompletedToolCall {
             structured_result,
             metadata: record.metadata,
             response_items: record.response_items,
+            truncated: record.truncated,
         })
     }
 }
@@ -137,6 +141,8 @@ impl Serialize for CompletedToolCall {
             structured_result: Option<&'a Value>,
             metadata: &'a Option<Box<RawValue>>,
             response_items: &'a [ResponseItem],
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            truncated: bool,
         }
 
         let output_in_items = primary_output(&self.response_items)
@@ -157,6 +163,7 @@ impl Serialize for CompletedToolCall {
             structured_result: (!derived_structured_result).then_some(&self.structured_result),
             metadata: &self.metadata,
             response_items: &self.response_items,
+            truncated: self.truncated,
         }
         .serialize(serializer)
     }
@@ -229,7 +236,7 @@ fn restored_output(primary: &FunctionOutputBody) -> Option<ToolOutputBody> {
 
 pub(super) struct NestedToolEventObserver<'a> {
     events: &'a EventSink,
-    tool_call_indices: &'a HashMap<Box<str>, u32>,
+    tool_call_indices: &'a std::collections::BTreeMap<Box<str>, u32>,
     pub(super) progress: &'a Swap<ActiveToolProgress>,
     fallback_call_index: u32,
     parent_call_id: &'a str,
@@ -502,7 +509,7 @@ fn logged_top_level_result(
 
 pub(super) struct DetachedNestedToolEvents {
     events: EventSink,
-    tool_call_indices: HashMap<Box<str>, u32>,
+    tool_call_indices: std::collections::BTreeMap<Box<str>, u32>,
     progress: Swap<ActiveToolProgress>,
     parent_call_id: String,
 }
@@ -510,7 +517,7 @@ pub(super) struct DetachedNestedToolEvents {
 impl DetachedNestedToolEvents {
     pub(super) fn new(
         events: EventSink,
-        tool_call_indices: HashMap<Box<str>, u32>,
+        tool_call_indices: std::collections::BTreeMap<Box<str>, u32>,
         parent_call_id: &str,
     ) -> Self {
         Self {
@@ -546,7 +553,7 @@ impl CodeModeObserver for DetachedNestedToolEvents {
 
 pub(super) struct TurnTeardownEvents<'a> {
     events: &'a EventSink,
-    tool_call_indices: &'a HashMap<Box<str>, u32>,
+    tool_call_indices: &'a std::collections::BTreeMap<Box<str>, u32>,
     active: Vec<Arc<Swap<ActiveToolProgress>>>,
     progress: Swap<ActiveToolProgress>,
     pub(super) terminated: Vec<(String, String)>,
@@ -555,7 +562,7 @@ pub(super) struct TurnTeardownEvents<'a> {
 impl<'a> TurnTeardownEvents<'a> {
     pub(super) fn new(
         events: &'a EventSink,
-        tool_call_indices: &'a HashMap<Box<str>, u32>,
+        tool_call_indices: &'a std::collections::BTreeMap<Box<str>, u32>,
         active: &[ActiveToolCall],
     ) -> Self {
         Self {
@@ -861,6 +868,7 @@ impl ModelRun {
                                             steps,
                                             &call.call_id,
                                             &qualified_tool_name(&call),
+                                            code_cell(&call),
                                         )
                                         .await?;
                                     }
@@ -912,6 +920,16 @@ impl ModelRun {
                         Ok(mut completed) => {
                             if persist_result && let Some(steps) = &execution_steps {
                                 super::facts::fact_result(steps, &completed).await?;
+                                if matches!(active.kind, CodeCallKind::ToolSearch)
+                                    || completed.response_items.len() > 1
+                                {
+                                    super::facts::fact_rendered(
+                                        steps,
+                                        &completed.call_id,
+                                        &completed.response_items,
+                                    )
+                                    .await?;
+                                }
                             }
                             if persist_result {
                                 completed.work_duration_ns =
@@ -1094,7 +1112,7 @@ impl ModelRun {
                     _ => completed.metadata.as_deref(),
                 },
                 cell: completed.cell.as_ref(),
-                truncated: logged.is_some(),
+                truncated: completed.truncated || logged.is_some(),
                 original_bytes: logged.as_ref().map(|logged| logged.original_bytes),
             },
         )?;
@@ -1173,6 +1191,7 @@ impl ModelRun {
             structured_result,
             metadata: None,
             response_items: vec![response_item],
+            truncated: false,
         }
     }
 
@@ -1191,6 +1210,7 @@ impl ModelRun {
             output,
             structured_result,
             metadata: None,
+            truncated: false,
         }
     }
 
@@ -1201,9 +1221,7 @@ impl ModelRun {
     }
 
     fn interrupted_tool_call(kind: CodeCallKind, call_id: &str, name: &str) -> CompletedToolCall {
-        let output = ToolOutputBody::Text(
-            "Tool execution interrupted by a host crash; outcome unknown. Do not assume it did not run or automatically repeat it.".into(),
-        );
+        let output = ToolOutputBody::Text(crate::model::UNKNOWN_OUTCOME.into());
         let response_item = match kind {
             CodeCallKind::Custom => custom_tool_output(call_id.to_owned(), output.clone()),
             CodeCallKind::Function => function_tool_output(call_id.to_owned(), output.clone()),
@@ -1220,6 +1238,7 @@ impl ModelRun {
             structured_result: serde_json::json!({"outcome": "unknown", "outcome_unknown": true}),
             metadata: None,
             response_items: vec![response_item],
+            truncated: false,
         }
     }
 
@@ -1228,7 +1247,7 @@ impl ModelRun {
         tools: &ToolRuntime,
         images: &ImageHistory,
         events: &EventSink,
-        tool_call_indices: &HashMap<Box<str>, u32>,
+        tool_call_indices: &std::collections::BTreeMap<Box<str>, u32>,
         call_index: u32,
         call: CodeCall,
         history: Option<Arc<SharedHistory>>,
@@ -1288,10 +1307,11 @@ impl ModelRun {
                 structured_result,
                 metadata: None,
                 response_items: vec![response_item],
+                truncated: false,
             });
         }
         let code_mode_entrypoint =
-            call.namespace.is_none() && matches!(call.name.as_str(), "exec" | "wait");
+            code_cell(&call) || (call.namespace.is_none() && call.name == "wait");
         if !code_mode_entrypoint
             && matches!(call.kind, CodeCallKind::Function | CodeCallKind::Custom)
         {
@@ -1378,6 +1398,7 @@ impl ModelRun {
                 output: execution.output,
                 structured_result,
                 metadata: execution.metadata,
+                truncated: false,
             });
         }
         if matches!(call.kind, CodeCallKind::ToolSearch) {
@@ -1438,6 +1459,7 @@ impl ModelRun {
                 output: execution.output,
                 structured_result,
                 metadata: execution.metadata,
+                truncated: false,
             });
         }
         let context = ToolContext::new(
@@ -1528,6 +1550,47 @@ impl ModelRun {
                 unreachable!("native tool_search returned through Code Mode")
             }
         };
+        let calls = execution
+            .nested_calls
+            .into_iter()
+            .map(|nested| {
+                let mut fields = serde_json::Map::new();
+                fields.insert("call_id".into(), nested.call_id.into());
+                fields.insert("name".into(), nested.name.into());
+                fields.insert("input".into(), nested.input);
+                fields.insert("output".into(), serde_json::json!(nested.output));
+                fields.insert("structured_result".into(), nested.structured_result);
+                fields.insert("metadata".into(), serde_json::json!(nested.metadata));
+                fields.insert("success".into(), nested.success.into());
+                fields.insert("started_after_ns".into(), nested.started_after_ns.into());
+                fields.insert("duration_ns".into(), nested.duration_ns.into());
+                Value::Object(fields)
+            })
+            .collect();
+        let mut code = serde_json::Map::new();
+        code.insert("calls".into(), Value::Array(calls));
+        code.insert(
+            "origin_call_id".into(),
+            execution
+                .cell
+                .as_ref()
+                .map_or(call.call_id.as_str(), |cell| cell.origin_call_id.as_str())
+                .into(),
+        );
+        code.insert(
+            "running".into(),
+            execution
+                .cell
+                .as_ref()
+                .is_some_and(|cell| cell.running)
+                .into(),
+        );
+        if execution.truncated {
+            code.insert("truncated".into(), Value::Bool(true));
+        }
+        let mut meta = serde_json::Map::new();
+        meta.insert("_nanocode_code".into(), Value::Object(code));
+        let metadata = serde_json::value::to_raw_value(&Value::Object(meta)).ok();
         let mut outputs = Vec::with_capacity(execution.notifications.len() + 1);
         outputs.push(output);
         outputs.extend(
@@ -1544,8 +1607,13 @@ impl ModelRun {
             work_duration_ns: 0,
             output: execution.output,
             structured_result,
-            metadata: None,
+            metadata,
             response_items: outputs,
+            truncated: execution.truncated,
         })
     }
+}
+
+fn code_cell(call: &CodeCall) -> bool {
+    call.namespace.is_none() && call.name == "exec"
 }

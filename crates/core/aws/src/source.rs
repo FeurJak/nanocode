@@ -67,7 +67,7 @@ async fn call(
         method,
         url: url.to_owned(),
         headers: map,
-        body: nanocode_bytes::Bytes::new(),
+        body: nanocode_http::layer::RequestBody::new(),
     };
     let response = nanocode_platform::timeout(CREDENTIAL_TIMEOUT, sender.send(request))
         .await

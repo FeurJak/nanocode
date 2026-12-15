@@ -64,6 +64,18 @@ pub trait PartStore: Send + Sync {
     /// runs DDL.
     fn migrate(&self, count: NonZeroU32) -> StoreFuture<'_, Result<(), StoreError>>;
 
+    fn read_capacity(&self) -> u32 {
+        1
+    }
+
+    fn row_bytes_max(&self) -> Option<u64> {
+        None
+    }
+
+    fn supports_extend(&self) -> bool {
+        true
+    }
+
     /// Checks that migrate ran for count partitions at this release's format, without DDL.
     fn prepare(&self, count: NonZeroU32) -> StoreFuture<'_, Result<(), StoreError>>;
 
@@ -536,7 +548,7 @@ impl<S: PartStore + ?Sized> PartedLog<S> {
         {
             Ok(Some((epoch, cursor))) => ClaimAnswer::Claimed { epoch, cursor },
             Ok(None) => ClaimAnswer::Refused,
-            Err(StoreError::Backend(_)) => ClaimAnswer::Unknown,
+            Err(StoreError::Backend(_) | StoreError::Unanswered { .. }) => ClaimAnswer::Unknown,
             Err(error) => return Err(error),
         };
         let owned = match claiming.answered(answer, policy) {
@@ -662,7 +674,7 @@ impl<S: PartStore + ?Sized> PartedLog<S> {
                 },
                 0,
             ),
-            Err(StoreError::Backend(_)) => {
+            Err(StoreError::Backend(_) | StoreError::Unanswered { .. }) => {
                 let row = self.store.fence(part).await?;
                 draining.read_back(&row, &node)
             }
@@ -884,7 +896,9 @@ impl<S: PartStore + ?Sized> PartedLog<S> {
             Err(error) => (Err(error.clone()), vec![Ok(()); sent.len()]),
         };
         let answer = match answer {
-            Err(StoreError::Backend(_)) if sim::mutated(sim::Mutation::LostAckRejected) => {
+            Err(StoreError::Backend(_) | StoreError::Unanswered { .. })
+                if sim::mutated(sim::Mutation::LostAckRejected) =>
+            {
                 Ok(vec![Verdict::Conflict; sent.len()])
             }
             answer => answer,
@@ -983,6 +997,14 @@ impl<S: PartStore + ?Sized> LogHost for PartedLog<S> {
         None
     }
 
+    fn read_capacity(&self) -> u32 {
+        self.store.read_capacity()
+    }
+
+    fn row_bytes_max(&self) -> Option<u64> {
+        self.store.row_bytes_max()
+    }
+
     fn scan<'a>(
         &'a self,
         scope: &'a str,
@@ -1054,6 +1076,9 @@ impl<S: PartStore + ?Sized> LogHost for PartedLog<S> {
         scope: &'a str,
         extension: Extension<'a>,
     ) -> Option<StoreFuture<'a, Result<(), StoreError>>> {
+        if !self.store.supports_extend() {
+            return None;
+        }
         Some(Box::pin(async move {
             let part = self.partition(scope);
             let epoch = self.epoch(part)?;

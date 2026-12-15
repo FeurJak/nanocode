@@ -1,11 +1,21 @@
 use std::{
-    cell::Cell, collections::BTreeMap, future::Future, num::NonZeroUsize, ops::Range,
-    path::PathBuf, pin::Pin, process::ExitCode, rc::Rc, sync::Arc, time::Duration,
+    cell::Cell,
+    collections::BTreeMap,
+    future::Future,
+    num::NonZeroUsize,
+    ops::Range,
+    path::{Path, PathBuf},
+    pin::Pin,
+    process::ExitCode,
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
 };
 
 use nanocode_code_mode::embedded::HandCalls;
 use nanocode_code_mode::{ToolContext, ToolOutput, ToolOutputBody};
 use nanocode_hands::{ChunkError, Chunks, HostFuture, Sha256Digest, Workspace as HandWorkspace};
+use nanocode_process_contracts::{ExecCommand, SessionEnvironment, ShellExecutor};
 use nanocode_shell::{
     Commands, FileSystem, HostInfo, Identity, Limits, Machine, MemFs, NoCommands,
 };
@@ -21,6 +31,9 @@ use crate::rng::{FNV_OFFSET, Rng, fnv};
 const ROOT: &str = "/w";
 const HAND: &str = "workspace";
 const SESSION: &str = "session";
+const ROOT_SESSION: &str = "root-session";
+const ENVIRONMENT_SCRIPT: &str =
+    "printf '%s %s' \"$NANOCODE_SESSION_ID\" \"$NANOCODE_ROOT_SESSION_ID\"";
 const FILES: [&str; 5] = ["a.txt", "b.txt", "d/c.txt", "d/e/f.txt", "n.txt"];
 const SHELL_FILES: [&str; 3] = ["a.txt", "b.txt", "n.txt"];
 const PIECES: [&str; 5] = ["a", "b", "ab", "\n", "c"];
@@ -34,15 +47,19 @@ pub enum WorkspaceHostMutation {
     RunsTwice,
     ExitIgnored,
     WriteSkipsParents,
+    HandEnvironmentIgnored,
+    ShellEnvironmentDropped,
 }
 
 impl WorkspaceHostMutation {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 7] = [
         Self::None,
         Self::ReadTruncates,
         Self::RunsTwice,
         Self::ExitIgnored,
         Self::WriteSkipsParents,
+        Self::HandEnvironmentIgnored,
+        Self::ShellEnvironmentDropped,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -58,6 +75,8 @@ impl WorkspaceHostMutation {
             Self::RunsTwice => "runs_twice",
             Self::ExitIgnored => "exit_ignored",
             Self::WriteSkipsParents => "write_skips_parents",
+            Self::HandEnvironmentIgnored => "hand_environment_ignored",
+            Self::ShellEnvironmentDropped => "shell_environment_dropped",
         }
     }
 
@@ -77,6 +96,15 @@ impl WorkspaceHostMutation {
             Self::RunsTwice => Rule::RunsTwice,
             Self::ExitIgnored => Rule::ExitIgnored,
             Self::WriteSkipsParents => Rule::WriteSkipsParents,
+            Self::HandEnvironmentIgnored => Rule::None,
+            Self::ShellEnvironmentDropped => Rule::ShellEnvironmentDropped,
+        }
+    }
+
+    const fn claude(self) -> nanocode::claude::sim::Mutation {
+        match self {
+            Self::HandEnvironmentIgnored => nanocode::claude::sim::Mutation::HandEnvironmentIgnored,
+            _ => nanocode::claude::sim::Mutation::None,
         }
     }
 }
@@ -205,6 +233,7 @@ fn start(seed: u64) -> Workspace {
             file: u64::MAX,
             operations: u64::MAX,
             depth: DEPTH,
+            memory: u64::MAX,
         },
         env: Vec::new(),
         without: Vec::new(),
@@ -225,6 +254,7 @@ fn simulate(seed: u64, mutation: WorkspaceHostMutation) -> WorkspaceHostOutcome 
         ..WorkspaceHostStats::default()
     };
     let mut digest = FNV_OFFSET;
+    crate::host::enter(seed, &crate::executor::Clock::new());
     let files = start(seed);
     let wrong = block_on(async {
         files.write(b"/w/.keep", b"").await.map_err(|error| format!("setup: {error}"))?;
@@ -259,6 +289,43 @@ fn simulate(seed: u64, mutation: WorkspaceHostMutation) -> WorkspaceHostOutcome 
             built.registered_tools().cloned(),
         );
         workspace_sim::mutate(mutation.rule());
+        nanocode::claude::sim::mutate(mutation.claude());
+        let calling = ToolContext::new("", SESSION, "environment", &[], usize::MAX)
+            .with_root_session_id(Some(ROOT_SESSION));
+        let environment = host
+            .call("Bash", json!({"command": ENVIRONMENT_SCRIPT}), calling)
+            .await;
+        let reported = serde_json::from_str::<Value>(&text(&environment))
+            .ok()
+            .and_then(|said| said.get("stdout").and_then(Value::as_str).map(str::to_owned));
+        let expected = format!("{SESSION} {ROOT_SESSION}");
+        if reported.as_deref() != Some(expected.as_str()) {
+            return Err(format!(
+                "hand_environment: a Bash call from session {SESSION} of root {ROOT_SESSION} on a shared hand saw {reported:?}, not {expected:?}"
+            ));
+        }
+        let shelled = ShellExecutor::execute(
+            &files,
+            ExecCommand::new(
+                ENVIRONMENT_SCRIPT.to_owned(),
+                None,
+                None,
+                Some(false),
+                false,
+                None,
+                None,
+            )
+            .with_session(SessionEnvironment::new(SESSION, ROOT_SESSION)),
+            Path::new(ROOT),
+        )
+        .await;
+        if shelled.output != expected {
+            return Err(format!(
+                "shell_environment: a shell command from session {SESSION} of root {ROOT_SESSION} on a shared hand saw {:?}, not {expected:?}",
+                shelled.output
+            ));
+        }
+        digest = fnv(digest, expected.as_bytes());
         let mut model: BTreeMap<&'static str, String> = BTreeMap::new();
         for op in 0..ops {
             let step = format!("step-{op}");
@@ -447,6 +514,7 @@ fn simulate(seed: u64, mutation: WorkspaceHostMutation) -> WorkspaceHostOutcome 
     })
     .err();
     workspace_sim::mutate(Rule::None);
+    nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
     WorkspaceHostOutcome {
         digest,
         wrong,
@@ -458,6 +526,7 @@ fn simulate(seed: u64, mutation: WorkspaceHostMutation) -> WorkspaceHostOutcome 
 fn run_seed(seed: u64, mutation: WorkspaceHostMutation) -> WorkspaceHostOutcome {
     std::panic::catch_unwind(|| simulate(seed, mutation)).unwrap_or_else(|panic| {
         workspace_sim::mutate(Rule::None);
+        nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
         let message = panic
             .downcast_ref::<String>()
             .cloned()

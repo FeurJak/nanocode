@@ -85,10 +85,10 @@ fn strip_input(input: ToolInput) -> ToolInput {
     if crate::sim::mutated(crate::sim::Mutation::CallKeepsEscalation) {
         return input;
     }
-    let ToolInput::Function(arguments) = &input else {
+    let Ok(arguments) = input.function_str() else {
         return input;
     };
-    let Ok(Value::Object(mut fields)) = serde_json::from_str::<Value>(arguments.get()) else {
+    let Ok(Value::Object(mut fields)) = serde_json::from_str::<Value>(arguments) else {
         return input;
     };
     let before = fields.len();
@@ -112,6 +112,10 @@ impl Tool for Unescalated {
 
     fn running_tasks(&self) -> Vec<nanocode_tools::RunningTask> {
         self.inner.running_tasks()
+    }
+
+    fn background_tasks(&self) -> Vec<nanocode_tools::RunningTask> {
+        self.inner.background_tasks()
     }
 
     fn end_turn<'life0, 'life1, 'life2, 'life3, 'async_trait>(

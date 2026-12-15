@@ -1,6 +1,9 @@
 use std::{
     cell::RefCell,
-    sync::{Arc, atomic::AtomicU64},
+    sync::{
+        Arc,
+        atomic::AtomicU64,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -10,6 +13,8 @@ use nanocode_sync::Slot;
 use crate::{executor::Clock, rng::Rng};
 
 pub const SIMULATED_START_UNIX_SECS: u64 = 1_794_441_600;
+pub const SIMULATED_BUILD: &str = "nanocode-sim";
+
 
 struct Simulation {
     clock: Arc<Clock>,
@@ -114,6 +119,10 @@ impl Host for SimulatedHost {
         Ok(())
     }
 
+    fn build(&self) -> Option<String> {
+        Some(SIMULATED_BUILD.to_owned())
+    }
+
     fn uuid_stamps(&self) -> Option<&AtomicU64> {
         Some(with(|simulation| simulation.stamps))
     }
@@ -124,6 +133,10 @@ impl Host for SimulatedHost {
             let kept = CURRENT.with_borrow_mut(|current| current.replace(simulation));
             Box::new(Restore(kept))
         }))
+    }
+
+    fn drives_blocking(&self) -> bool {
+        CURRENT.with_borrow(Option::is_some)
     }
 
     fn spawn(&self, future: HostFuture) {

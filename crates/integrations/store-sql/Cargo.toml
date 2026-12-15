@@ -15,11 +15,11 @@ description = "Postgres hosts for Nanocode's SQL stores over its own Postgres wi
 nanocode-io.workspace = true
 nanocode-digest.workspace = true
 nanocode-durability-core.workspace = true
+nanocode-log-query.workspace = true
 nanocode-platform.workspace = true
 nanocode-sync.workspace = true
 nanocode-sys.workspace = true
 nanocode-tls.workspace = true
-nanocode-zstd.workspace = true
 rustls.workspace = true
 nanocode-executor.workspace = true
 

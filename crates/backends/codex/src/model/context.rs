@@ -1,6 +1,10 @@
 use std::sync::Arc;
 
-use crate::client::responses::{ContentItem, MessageRole, ResponseItem};
+use crate::client::{
+    __private::{ManagedSessionState, ModelConfig},
+    Model,
+    responses::{ContentItem, MessageRole, ResponseItem},
+};
 
 use crate::agent::ExecutionEnvironment;
 pub(crate) use crate::session::{
@@ -10,11 +14,26 @@ pub(crate) use crate::session::{
 const REPLACEMENT_NOTICE: &str =
     "These AGENTS.md instructions replace all previously provided AGENTS.md instructions.";
 const REMOVAL_NOTICE: &str = "The previously provided AGENTS.md instructions no longer apply.";
-const HOST_INSTRUCTIONS_END: &str = "</runtime_model_identity>";
+pub(super) const HOST_INSTRUCTIONS_ID_PREFIX: &str = "msg_host_";
+
+pub(super) fn permissions_instructions() -> String {
+    let sandbox =
+        include_str!("prompts/danger_full_access.md").replace("{{ network_access }}", "enabled");
+    format!(
+        "<permissions instructions>\n{sandbox}{}</permissions instructions>",
+        include_str!("prompts/never.md"),
+    )
+}
 
 impl ContextBaseline {
     pub(crate) fn reconstruct(history: &[ResponseItem]) -> Self {
-        let reconstructed = ContextSnapshot::reconstruct(history);
+        Self::reconstruct_iter(history.iter())
+    }
+
+    pub(crate) fn reconstruct_iter<'a>(
+        history: impl IntoIterator<Item = &'a ResponseItem>,
+    ) -> Self {
+        let reconstructed = ContextSnapshot::reconstruct_iter(history);
         if reconstructed.is_empty() {
             Self::Missing
         } else {
@@ -28,6 +47,7 @@ pub(crate) struct ContextState {
     selected_agents_md: Option<Arc<str>>,
     visible: Option<ContextSnapshot>,
     host_instructions: Option<String>,
+    persistent_mode: Option<String>,
 }
 
 pub(crate) struct ContextUpdate {
@@ -44,6 +64,7 @@ impl ContextState {
                 ContextBaseline::Known(snapshot) => Some(snapshot),
             },
             host_instructions: None,
+            persistent_mode: None,
         }
     }
 
@@ -80,6 +101,10 @@ impl ContextState {
         self.host_instructions = None;
     }
 
+    pub(crate) fn observe_persistent_mode(&mut self, current: Option<String>) -> Option<String> {
+        std::mem::replace(&mut self.persistent_mode, current)
+    }
+
     pub(crate) fn observe_host_instructions(&mut self, current: &str) -> bool {
         if self.host_instructions.as_deref() == Some(current) {
             return false;
@@ -88,29 +113,66 @@ impl ContextState {
         true
     }
 
-    pub(crate) fn restore_host_instructions<'a>(
+    pub(crate) fn restore_host_instructions(
         &mut self,
-        history: impl Iterator<Item = &'a ResponseItem>,
-        current: &str,
+        managed: &ManagedSessionState,
+        config: &ModelConfig,
     ) {
-        let latest = history
-            .filter_map(|item| match item {
-                ResponseItem::Message {
+        let latest = managed
+            .history()
+            .filter_map(|item| {
+                let ResponseItem::Message {
+                    id,
+                    role: MessageRole::Developer,
+                    content,
+                    status: None,
+                    phase: None,
+                    internal_chat_message_metadata_passthrough: None,
+                } = item
+                else {
+                    return None;
+                };
+                let [ContentItem::InputText { text }] = content.as_slice() else {
+                    return None;
+                };
+                let id = id.as_ref();
+                if id.is_some_and(|id| managed.client_authored().contains(id.as_str()))
+                    || super::input::is_persistent_message(text)
+                {
+                    return None;
+                }
+                Some((text.as_ref(), id))
+            })
+            .last();
+        self.persistent_mode = managed
+            .history()
+            .filter_map(|item| {
+                let ResponseItem::Message {
                     role: MessageRole::Developer,
                     content,
                     ..
-                } => content.iter().rev().find_map(|content| match content {
-                    ContentItem::InputText { text } if text.ends_with(HOST_INSTRUCTIONS_END) => {
-                        Some(text)
-                    }
-                    _ => None,
-                }),
-                _ => None,
+                } = item
+                else {
+                    return None;
+                };
+                let [ContentItem::InputText { text }] = content.as_slice() else {
+                    return None;
+                };
+                super::input::visible_persistent_mode(text)
             })
-            .last();
-        self.host_instructions = latest
-            .filter(|text| text.ends_with(current))
-            .map(|_| current.to_owned());
+            .last()
+            .flatten();
+        let current = config.host_instructions();
+        let legacy_identity = config.codesign && !matches!(config.model, Model::Custom(_));
+        let already_visible = latest.is_some_and(|(text, id)| {
+            if id.is_some_and(|id| id.starts_with(HOST_INSTRUCTIONS_ID_PREFIX)) {
+                text == current
+            } else {
+                (legacy_identity && text == current)
+                    || canonical_host_instructions(text) == Some(current.trim_end())
+            }
+        });
+        self.host_instructions = already_visible.then_some(current);
     }
 
     pub(crate) const fn snapshot(&self) -> Option<&ContextSnapshot> {
@@ -123,6 +185,24 @@ impl ContextState {
             .map_or(ContextBaseline::Missing, |snapshot| {
                 ContextBaseline::Known(snapshot.clone())
             })
+    }
+}
+
+fn canonical_host_instructions(text: &str) -> Option<&str> {
+    let tail = text.strip_prefix(&permissions_instructions())?;
+    let tail = tail
+        .strip_suffix(super::input::PERSISTENT_MODE_CLOSE)
+        .and_then(|tail| tail.rsplit_once(super::input::PERSISTENT_MODE_OPEN))
+        .and_then(|(tail, _)| tail.strip_suffix("\n\n"))
+        .unwrap_or(tail);
+    let tail = super::input::MULTI_AGENT_MODES
+        .iter()
+        .find_map(|mode| tail.strip_suffix(mode)?.strip_suffix("\n\n"))
+        .unwrap_or(tail);
+    if tail.is_empty() {
+        Some(tail)
+    } else {
+        tail.strip_prefix("\n\n")
     }
 }
 
@@ -170,10 +250,12 @@ impl ContextSnapshot {
         }
     }
 
-    pub(crate) fn reconstruct(history: &[ResponseItem]) -> Self {
+    pub(crate) fn reconstruct_iter<'a>(
+        history: impl IntoIterator<Item = &'a ResponseItem>,
+    ) -> Self {
         let mut agents_md = None;
         let mut environment = None;
-        for text in contextual_text(history) {
+        for text in contextual_text_iter(history) {
             if text.starts_with("# AGENTS.md instructions") {
                 agents_md = parse_agents_md(text);
             }
@@ -240,8 +322,10 @@ impl ContextSnapshot {
     }
 }
 
-fn contextual_text(history: &[ResponseItem]) -> impl Iterator<Item = &str> {
-    history.iter().flat_map(|item| match item {
+fn contextual_text_iter<'a>(
+    history: impl IntoIterator<Item = &'a ResponseItem>,
+) -> impl Iterator<Item = &'a str> {
+    history.into_iter().flat_map(|item| match item {
         ResponseItem::Message {
             role: MessageRole::User,
             content,
@@ -411,7 +495,7 @@ fn between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn detected_execution_environment() -> ExecutionEnvironment {
+pub(crate) fn detected_execution_environment() -> ExecutionEnvironment {
     ExecutionEnvironment::local()
 }
 
@@ -476,7 +560,7 @@ fn indexed_timezone(link: &std::path::Path, tzdir: &str) -> Option<String> {
 use nanocode_platform::time_zone_name as system_timezone;
 
 #[cfg(target_family = "wasm")]
-fn detected_execution_environment() -> ExecutionEnvironment {
+pub(crate) fn detected_execution_environment() -> ExecutionEnvironment {
     ExecutionEnvironment::new(
         nanocode_platform::utc_date(nanocode_platform::system_time()),
         Arc::from("Etc/UTC"),

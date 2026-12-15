@@ -10,7 +10,7 @@ use nanocode_http::types::header;
 
 #[cfg(not(target_family = "wasm"))]
 use crate::client::RetryAfter;
-use crate::client::{EncodedRequest, ResponsesError, socket::ReceivedText};
+use crate::client::{ResponsesError, socket::ReceivedText, transport::OutgoingRequest};
 
 #[cfg(not(target_family = "wasm"))]
 const RESPONSES_LITE_HEADER: &str = "x-openai-internal-codex-responses-lite";
@@ -20,7 +20,7 @@ const TURN_STATE_HEADER: &str = "x-codex-turn-state";
 const ZSTD_LEVEL: i32 = 3;
 use super::idle::STREAM_IDLE_TIMEOUT;
 
-async fn idle_within<T>(
+pub(super) async fn idle_within<T>(
     timer: &mut super::idle::IdleTimer,
     read: impl std::future::Future<Output = T>,
 ) -> Result<T, ResponsesError> {
@@ -58,9 +58,11 @@ pub(crate) struct ResponsesHttp {
     layer: Option<std::sync::Arc<dyn layer::Layer>>,
     host: Option<std::sync::Arc<dyn HostTransport>>,
     gateway: Option<std::sync::Arc<super::ResponsesGateway>>,
+    prompt_cache_retention: Option<crate::client::PromptCacheRetention>,
 }
 
 pub(crate) enum ResponsesHttpStream {
+    Anthropic(Box<super::anthropic::AnthropicStream>),
     Chat(Box<super::chat::ChatStream>),
     Sse(SseStream),
 }
@@ -110,6 +112,7 @@ impl ResponsesHttp {
         chat_gateway: Option<std::sync::Arc<super::chat::ChatGateway>>,
         gateway: Option<std::sync::Arc<super::ResponsesGateway>>,
         layer: Option<std::sync::Arc<dyn layer::Layer>>,
+        prompt_cache_retention: Option<crate::client::PromptCacheRetention>,
     ) -> Self {
         Self {
             client,
@@ -118,6 +121,7 @@ impl ResponsesHttp {
             layer,
             host,
             gateway,
+            prompt_cache_retention,
         }
     }
 
@@ -128,7 +132,7 @@ impl ResponsesHttp {
         session_id: &str,
         thread_id: &str,
         turn_state: Option<&str>,
-        request: &EncodedRequest,
+        request: &OutgoingRequest,
     ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
         if let Some((gateway, client)) = &self.chat_gateway {
             return match self.host.as_deref() {
@@ -140,14 +144,46 @@ impl ResponsesHttp {
                             auth,
                             session_id,
                             thread_id,
-                            request.json(),
+                            &request.text()?,
                         )
                         .await
                 }
                 None => {
                     gateway
-                        .send(client, api_base_url, auth, request.json())
+                        .send(client, api_base_url, auth, &request.text()?)
                         .await
+                }
+            };
+        }
+        if super::anthropic::is_anthropic_request(request) {
+            let retention =
+                (!crate::sim::mutated(crate::sim::Mutation::PromptCacheRetentionDropped))
+                    .then_some(self.prompt_cache_retention)
+                    .flatten();
+            return match self.host.as_deref() {
+                Some(host) => {
+                    super::anthropic::send_host(
+                        host,
+                        api_base_url,
+                        auth,
+                        session_id,
+                        thread_id,
+                        request,
+                        retention,
+                    )
+                    .await
+                }
+                None => {
+                    super::anthropic::send(
+                        &self.client,
+                        self.layer.as_deref(),
+                        api_base_url,
+                        auth,
+                        session_id,
+                        request,
+                        retention,
+                    )
+                    .await
                 }
             };
         }
@@ -172,17 +208,33 @@ impl ResponsesHttp {
             .header("session-id", session_id)
             .header("thread-id", thread_id)
             .header("x-client-request-id", thread_id)
+            .header(super::EXCLUDE_HEADER, super::EXCLUDED_FIELDS)
+            .header(
+                super::EXCLUDE_STREAM_FIELDS_HEADER,
+                super::EXCLUDED_STREAM_FIELDS,
+            )
             .header(
                 header::USER_AGENT,
                 concat!("nanocode/", env!("CARGO_PKG_VERSION")),
             );
         if request.responses_lite() {
             builder = builder.header(RESPONSES_LITE_HEADER, "true");
+            builder = builder.header(
+                super::BETA_FEATURES_HEADER,
+                super::REMOTE_COMPACTION_V2_FEATURE,
+            );
         }
-        let body = request.body();
+        if let Some(session) = self
+            .gateway
+            .as_deref()
+            .and_then(|gateway| gateway.session_header(session_id))
+        {
+            builder = builder.header(session.name(), session.value());
+        }
         builder = if auth.mode() == OpenAiAuthMode::ChatGpt && self.gateway.is_none() {
+            let body = request.text()?.into_owned();
             let encoded = nanocode_platform::spawn_blocking(move || {
-                nanocode_zstd::compress(&body, ZSTD_LEVEL)
+                nanocode_zstd::compress(body.as_bytes(), ZSTD_LEVEL)
             })
             .await
             .map_err(|error| encode_error(&error))?
@@ -192,7 +244,7 @@ impl ResponsesHttp {
                 .header(header::CONTENT_ENCODING, "zstd")
                 .body(encoded)
         } else {
-            builder.body(body)
+            builder.body(request.request_body())
         };
         if auth.sends_bearer() {
             builder = builder.bearer_auth(auth.bearer());
@@ -269,7 +321,7 @@ impl ResponsesHttp {
             headers: request.headers().clone(),
             body: request
                 .body()
-                .and_then(nanocode_http::Body::bytes)
+                .and_then(nanocode_http::Body::request_body)
                 .unwrap_or_default(),
         };
         let sender = nanocode_http::ClientSender::new(&self.client);
@@ -315,7 +367,7 @@ impl ResponsesHttp {
 }
 
 #[cfg(not(target_family = "wasm"))]
-async fn collect_layered(mut body: layer::Body) -> Result<String, layer::Error> {
+pub(super) async fn collect_layered(mut body: layer::Body) -> Result<String, layer::Error> {
     use nanocode_sync::StreamExt;
 
     let mut bytes = Vec::new();
@@ -326,7 +378,12 @@ async fn collect_layered(mut body: layer::Body) -> Result<String, layer::Error> 
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn map_layer_error(error: layer::Error) -> ResponsesError {
+pub(super) fn map_layer_error(error: layer::Error) -> ResponsesError {
+    if error.is_interrupted() {
+        return ResponsesError::Interrupted {
+            detail: error.detail().to_owned(),
+        };
+    }
     ResponsesError::HttpRequest {
         retryable: error.is_retryable(),
         timeout: error.is_timeout(),
@@ -335,6 +392,10 @@ fn map_layer_error(error: layer::Error) -> ResponsesError {
 }
 
 impl ResponsesHttpStream {
+    pub(crate) fn anthropic(stream: super::anthropic::AnthropicStream) -> Self {
+        Self::Anthropic(Box::new(stream))
+    }
+
     pub(crate) fn chat(stream: super::chat::ChatStream) -> Self {
         Self::Chat(Box::new(stream))
     }
@@ -345,6 +406,7 @@ impl ResponsesHttpStream {
 
     pub(crate) async fn next_text(&mut self) -> Result<ReceivedText, ResponsesError> {
         match self {
+            Self::Anthropic(stream) => stream.next_text().await,
             Self::Chat(chat) => chat.next_text().await,
             Self::Sse(sse) => sse.next_text().await,
         }
@@ -352,6 +414,7 @@ impl ResponsesHttpStream {
 
     pub(crate) fn try_next_text(&mut self) -> Result<Option<ReceivedText>, ResponsesError> {
         match self {
+            Self::Anthropic(stream) => Ok(stream.try_next_text()),
             Self::Chat(chat) => Ok(chat.try_next_text()),
             Self::Sse(sse) => sse.buffered_text(),
         }
@@ -587,11 +650,13 @@ impl ResponsesHttp {
         host: Option<std::sync::Arc<dyn HostTransport>>,
         chat_gateway: Option<std::sync::Arc<super::chat::ChatGateway>>,
         gateway: Option<std::sync::Arc<super::ResponsesGateway>>,
+        prompt_cache_retention: Option<crate::client::PromptCacheRetention>,
     ) -> Self {
         Self {
             chat_gateway,
             host,
             gateway,
+            prompt_cache_retention,
         }
     }
 
@@ -602,7 +667,7 @@ impl ResponsesHttp {
         session_id: &str,
         thread_id: &str,
         turn_state: Option<&str>,
-        request: &EncodedRequest,
+        request: &OutgoingRequest,
     ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
         if let Some(gateway) = &self.chat_gateway {
             let host = self
@@ -616,9 +681,29 @@ impl ResponsesHttp {
                     auth,
                     session_id,
                     thread_id,
-                    request.json(),
+                    &request.text()?,
                 )
                 .await;
+        }
+        if super::anthropic::is_anthropic_request(request) {
+            let host = self
+                .host
+                .as_deref()
+                .ok_or(ResponsesError::HostUnavailable)?;
+            let retention =
+                (!crate::sim::mutated(crate::sim::Mutation::PromptCacheRetentionDropped))
+                    .then_some(self.prompt_cache_retention)
+                    .flatten();
+            return super::anthropic::send_host(
+                host,
+                api_base_url,
+                auth,
+                session_id,
+                thread_id,
+                request,
+                retention,
+            )
+            .await;
         }
         self.send_host(
             api_base_url,
@@ -640,7 +725,7 @@ impl ResponsesHttp {
         session_id: &str,
         thread_id: &str,
         turn_state: Option<&str>,
-        request: &EncodedRequest,
+        request: &OutgoingRequest,
     ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
         let host = self
             .host
@@ -649,6 +734,14 @@ impl ResponsesHttp {
         let endpoint = format!("{}/responses", api_base_url.trim_end_matches('/'));
         let turn_state =
             turn_state.filter(|value| header::HeaderValue::from_bytes(value.as_bytes()).is_ok());
+        let headers = self.gateway.as_deref().map_or_else(Vec::new, |gateway| {
+            gateway
+                .headers()
+                .iter()
+                .cloned()
+                .chain(gateway.session_header(session_id))
+                .collect::<Vec<_>>()
+        });
         let mut connect = HostConnectRequest::new_with_thread_id(
             &endpoint,
             auth.bearer(),
@@ -658,16 +751,12 @@ impl ResponsesHttp {
             thread_id,
             turn_state,
         )
-        .with_headers(
-            self.gateway
-                .as_deref()
-                .map_or(&[][..], super::ResponsesGateway::headers),
-        );
+        .with_headers(&headers);
         if !request.responses_lite() {
             connect = connect.without_responses_lite();
         }
         let response = host
-            .http(connect, request.json())
+            .http_body(connect, request.request_body())
             .await
             .map_err(map_host_error)?;
         let metadata = HttpMetadata {
@@ -686,6 +775,7 @@ pub(crate) fn map_host_error(error: HostError) -> ResponsesError {
             retry_after,
             should_retry,
         } => ResponsesError::http_rejected(status, body, retry_after, should_retry),
+        HostError::Interrupted { detail } => ResponsesError::Interrupted { detail },
         HostError::Transport {
             detail,
             reconnectable,

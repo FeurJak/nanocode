@@ -43,6 +43,24 @@ pub(super) fn attach_started<'a>(
                 else {
                     return Err(agent);
                 };
+                let contract = match &session.stored_runtime {
+                    StoredRuntime::Unstarted(unstarted) if unstarted.assign => {
+                        harness::Contract::Pending {
+                            assignment: Some(crate::model::agent_prompt(
+                                id,
+                                &session.descriptor.task,
+                                session.descriptor.budget_usd,
+                            )),
+                        }
+                    }
+                    StoredRuntime::Unstarted(unstarted)
+                        if unstarted.reopened
+                            && !crate::sim::mutated(crate::sim::Mutation::FactsReopenPending) =>
+                    {
+                        harness::Contract::Delivered
+                    }
+                    _ => harness::Contract::Pending { assignment: None },
+                };
                 session.descriptor.model = model;
                 session.descriptor.thinking = thinking;
                 session.descriptor.reasoning_mode = reasoning_mode;
@@ -63,7 +81,7 @@ pub(super) fn attach_started<'a>(
                     registry.capacity.clone(),
                     Arc::downgrade(&registry),
                     schema,
-                    None,
+                    contract,
                 );
                 if let Some(snapshot) = checkpoint {
                     registry.record_checkpoint(&root, id, &session.marks, snapshot);
@@ -152,7 +170,16 @@ pub(super) fn harness_turn_finished<'a>(
                     session.status.clone()
                 } else {
                     match result {
-                        Ok(_) => complete_session(session, submitted_output.or(follow_up_output)),
+                        Ok(turn_result) => {
+                            let output = submitted_output.or(follow_up_output).or_else(|| {
+                                super::accept_final_message(
+                                    &session.output_validator,
+                                    &session.output_schema,
+                                    &turn_result.final_message,
+                                )
+                            });
+                            complete_session(session, output)
+                        }
                         Err(NanocodeError::TurnCancelled | NanocodeError::TurnStopped)
                             if submitted_output.is_none() =>
                         {
@@ -172,18 +199,26 @@ pub(super) fn harness_turn_finished<'a>(
                     .harness()
                     .cloned()
                     .filter(|_| registry.begin_pending_checkpoint(root_session_id));
+                let unread = session
+                    .completion
+                    .revision()
+                    .filter(|_| kept && session.settled_revision.is_some())
+                    .filter(|_| !crate::sim::mutated(crate::sim::Mutation::KeptRedelivered));
                 let delivered = (session.settled_revision == Some(settled)
                     || (kept && session.settled_revision.is_some()))
                     && session.completion == Completion::None;
-                session.settled_revision = Some(settled);
-
-                let completion = (session.status.wakes_parent()
-                    && session.descriptor.parent.is_none()
-                    && !delivered)
-                    .then_some(settled);
-                if let Some(revision) = completion {
-                    session.settle_completion(revision);
-                }
+                let wakes = session.status.wakes_parent() && session.descriptor.parent.is_none();
+                let completion = match unread {
+                    Some(revision) => wakes.then_some(revision),
+                    None => {
+                        session.settled_revision = Some(settled);
+                        let completion = (wakes && !delivered).then_some(settled);
+                        if let Some(revision) = completion {
+                            session.settle_completion(revision);
+                        }
+                        completion
+                    }
+                };
                 Some((
                     session.status.clone(),
                     completion,
@@ -311,8 +346,25 @@ pub(super) fn stop_and_close<'a>(
                 )
                 .await;
         }
-        reg.wait_until_inactive(&root_session_id, &ids, deadline)
-            .await?;
+        if reg
+            .wait_until_inactive(&root_session_id, &ids, deadline)
+            .await
+            .is_err()
+        {
+            let root = root_session_id.clone();
+            let closing = ids.clone();
+            reg.state
+                .call(move |state| {
+                    if let Some(scope) = state.scopes.get_mut(&root) {
+                        for id in &closing {
+                            if let Some(session) = scope.sessions.get_mut(id) {
+                                session.turn = None;
+                            }
+                        }
+                    }
+                })
+                .await;
+        }
 
         drop(closing_result);
         let (

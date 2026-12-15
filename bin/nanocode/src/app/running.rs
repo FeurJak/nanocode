@@ -26,15 +26,24 @@ pub(super) fn run(
                 collapsed_diff_lines: DIFF_PREVIEW_LINES,
             }),
             mapper: EventMapper::default(),
-            composer: Composer::new("Ask anything · / for commands", History::new(history)),
+            composer: Composer::new(
+                if launch.style.theme.placeholder() {
+                    "Ask anything · / for commands"
+                } else {
+                    ""
+                },
+                History::new(history),
+            )
+            .bare(!launch.style.theme.markers()),
             queue: Queue::default(),
             turn: TurnState::Idle,
             overlay: None,
             tree: AgentTree::default(),
             show_tree: true,
+            quiet: false,
             show_panel: true,
             panel_refresh: false,
-            theme: Theme::default(),
+            theme: launch.style.theme,
             status: None,
             starting: true,
             pending_switch: None,
@@ -43,8 +52,11 @@ pub(super) fn run(
             home: launch.home.clone(),
             finder: None,
             finder_dismissed: None,
+            command_choice: None,
             workspace_files: None,
+            workspace_skills: None,
             files_loading: false,
+            finder_panes: Default::default(),
             attachments: Vec::new(),
             attachments_by_id: HashMap::new(),
             next_attachments: Vec::new(),
@@ -59,7 +71,14 @@ pub(super) fn run(
             thinking_override: launch.thinking_override,
             tier_override: launch.tier_override,
             awaiting_terminal: false,
+            unseen: Unseen::Nothing,
+            resumable: None,
             computer_use_notice: None,
+            listeners: None,
+            listener_writes: listeners::writer(tx.clone()),
+            rex_tab_titles: crate::naming::rex_tab_titles(tx.clone()),
+            codex_callbacks: None,
+            claude_callbacks: None,
             google_codes: None,
             session_started: false,
             tx,
@@ -75,10 +94,6 @@ pub(super) fn run(
             stashed_draft: None,
             dragging: None,
             autoscroll_at: None,
-            herdr: nanocode::herdr::Reporter::from_env(launch.host.config.herdr),
-            outcome: None,
-            title: None,
-            signing_in: 0,
             asks: std::collections::VecDeque::new(),
             command_span: None,
             questioning: None,
@@ -93,6 +108,15 @@ pub(super) fn run(
             focus: None,
             views: HashMap::new(),
             panes: crate::side::Panes::default(),
+            naming: launch
+                .name
+                .map(|title| crate::naming::Naming::Chosen { title }),
+            rewinds: Vec::new(),
+            boundary: None,
+            slash: crate::slash::Slash {
+                statusline: launch.style.statusline,
+                ..crate::slash::Slash::default()
+            },
         };
         if !terminal.options().alternate_screen {
             app.transcript.keep_scrollback();
@@ -103,9 +127,10 @@ pub(super) fn run(
         for server in app.host.runtime.runner_servers() {
             app.notice(NoticeLevel::Info, crate::host::listener_notice(&server));
         }
-        if let Some(link) = &app.host.config.tab {
-            app.notice(NoticeLevel::Info, crate::host::tab_notice(link));
+        if let Some(message) = launch.tab_notice {
+            app.notice(NoticeLevel::Info, message);
         }
+        app.show_last_session(launch.last_session);
         forward_runners(launch.runner_events, app.tx.clone());
         if let Some(notices) = app.host.config.clients.notifying() {
             forward_notices(notices, app.tx.clone());
@@ -151,6 +176,11 @@ pub(super) fn run(
         }
         let mut instance = None;
         let outcome = app.event_loop(&mut terminal, &mut rx, &mut instance).await;
+        if !app.reload
+            && let Err(error) = app.forget_resume(&mut terminal)
+        {
+            eprintln!("nanocode: could not clear the resume command: {error}");
+        }
         if let Err(error) = terminal.close(&app.transcript.release_scrollback()) {
             eprintln!("nanocode: could not print the transcript: {error}");
         }
@@ -179,9 +209,6 @@ pub(super) fn run(
             }
             if let Some(usage) = &app.host.config.usage {
                 usage.flush().await;
-            }
-            if let Err(error) = crate::host::archive(&app.host.config).await {
-                eprintln!("nanocode: could not archive the session: {error}");
             }
             while let Some(result) = app.submissions.join_next().await {
                 if let Err(error) = result {

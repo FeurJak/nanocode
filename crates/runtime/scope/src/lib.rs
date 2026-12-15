@@ -1,10 +1,13 @@
+mod admission;
 mod checkpoint;
 mod lease;
+mod meter;
 mod owner;
 mod route;
 mod scopes;
 pub mod sim;
 mod sql;
+pub mod switches;
 
 use std::sync::Arc;
 
@@ -15,8 +18,12 @@ pub use checkpoint::{
     Checkpoints, Fence, Listing, Manifest, MemoryCheckpoints, MemoryStats, Written, assemble, digest,
 };
 pub use lease::{Leases, PartedLeases};
+pub use meter::{Usage, Work};
 pub use route::Route;
-pub use scopes::{ClaimHook, Clock, Reached, Routed, Scope, Scopes, Stats, Wiring};
+pub use scopes::{
+    AdoptionFence, Backfilled, ClaimHook, Clock, Reached, Routed, Scope, Scopes, Stats, Unfence,
+    Wiring,
+};
 pub use sql::SqlCheckpoints;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +56,7 @@ pub struct Policy {
     pub checkpoint_ms: u64,
     pub resident_bytes_max: usize,
     pub forward_ms: u64,
+    pub admit_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,6 +88,10 @@ pub trait Resident: Send + Sync + 'static {
         0
     }
 
+    fn stamped(&self) -> bool {
+        false
+    }
+
     fn foreign(&self, _row: &str) -> bool {
         false
     }
@@ -88,12 +100,29 @@ pub trait Resident: Send + Sync + 'static {
         true
     }
 
+    fn adoption<'a>(
+        &'a self,
+        _log: &'a Arc<dyn LogHost>,
+        _scope: &'a str,
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        Box::pin(std::future::ready(Ok(false)))
+    }
+
     fn adopt<'a>(
         &'a self,
         _log: &'a Arc<dyn LogHost>,
         _scope: &'a str,
     ) -> StoreFuture<'a, Result<Option<Adopted<Self::State>>, StoreError>> {
         Box::pin(std::future::ready(Ok(None)))
+    }
+
+    fn resume<'a>(
+        &'a self,
+        log: &'a Arc<dyn LogHost>,
+        scope: &'a str,
+        _checkpointed: Self::State,
+    ) -> StoreFuture<'a, Result<Option<Adopted<Self::State>>, StoreError>> {
+        self.adopt(log, scope)
     }
 }
 
@@ -109,6 +138,7 @@ pub enum ScopeError {
     Moved,
     Lost,
     Uncertain,
+    Unadopted,
     Bound {
         bound: &'static str,
         limit: usize,
@@ -138,6 +168,9 @@ impl std::fmt::Display for ScopeError {
             }
             Self::Uncertain => formatter
                 .write_str("the command's append ended without an answer; it may have landed"),
+            Self::Unadopted => formatter.write_str(
+                "the scope's log holds rows an older writer wrote past its last checkpoint; its backfill is queued and nothing was written",
+            ),
             Self::Bound {
                 bound,
                 limit,

@@ -30,6 +30,7 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use crate::host::{Host, HostFile};
+use crate::sched::Sched;
 
 /// The capacity of a pipe, as on Linux.
 pub(crate) const PIPE_CAPACITY: usize = 64 * 1024;
@@ -62,6 +63,7 @@ struct Inner {
     /// The stages at a pipeline's start gate that look at this pipe ([`Watch`]):
     /// woken when a reader or writer starts waiting on it.
     watchers: Vec<Waker>,
+    _lease: crate::sched::Lease,
     /// The OS pipe once materialized: (read end, write end), each dropped when the
     /// engine's last reader or writer goes.
     os: Option<(OsEnd, OsEnd)>,
@@ -82,9 +84,9 @@ fn wake_all(list: &mut Vec<Waker>) {
 }
 
 pub(crate) struct PipeReader(Rc<RefCell<Inner>>);
-pub(crate) struct PipeWriter(Rc<RefCell<Inner>>);
+pub(crate) struct PipeWriter(Rc<RefCell<Inner>>, Rc<Sched>);
 
-pub(crate) fn pipe() -> (PipeReader, PipeWriter) {
+pub(crate) fn pipe(sched: &Rc<Sched>) -> (PipeReader, PipeWriter) {
     let inner = Rc::new(RefCell::new(Inner {
         buf: VecDeque::new(),
         backlog: VecDeque::new(),
@@ -97,14 +99,21 @@ pub(crate) fn pipe() -> (PipeReader, PipeWriter) {
         handoff: None,
         watchers: Vec::new(),
         os: None,
+        _lease: held(sched, PIPE_CAPACITY),
     }));
-    (PipeReader(inner.clone()), PipeWriter(inner))
+    (PipeReader(inner.clone()), PipeWriter(inner, sched.clone()))
 }
 
 /// A pipe that already holds `data` and has no writer: here-documents and
 /// here-strings. The body is in memory anyway, so nothing is written before the
 /// consumer runs (pitfall 2 of `research/execution-core.md`).
-pub(crate) fn preloaded(data: &[u8]) -> PipeReader {
+fn held(sched: &Rc<Sched>, bytes: usize) -> crate::sched::Lease {
+    let lease = crate::sched::Lease::new(sched);
+    lease.set(size_of::<Inner>() + bytes);
+    lease
+}
+
+pub(crate) fn preloaded(sched: &Rc<Sched>, data: &[u8]) -> PipeReader {
     PipeReader(Rc::new(RefCell::new(Inner {
         buf: data.to_vec().into(),
         backlog: VecDeque::new(),
@@ -117,6 +126,7 @@ pub(crate) fn preloaded(data: &[u8]) -> PipeReader {
         handoff: None,
         watchers: Vec::new(),
         os: None,
+        _lease: held(sched, data.len()),
     })))
 }
 
@@ -359,6 +369,14 @@ impl PipeWriter {
     }
 
     pub(crate) fn poll_write(&self, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        let written = self.write_now(cx, data);
+        if let Poll::Ready(Ok(n)) = written {
+            self.1.charge(n);
+        }
+        written
+    }
+
+    fn write_now(&self, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
         let p = self.0.borrow();
         if let Some((_, Some(w))) = &p.os {
             let w = w.clone();

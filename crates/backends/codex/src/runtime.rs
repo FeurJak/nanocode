@@ -148,6 +148,12 @@ impl RuntimeBackend for CodexHarness {
     fn checkpoint_format(&self) -> Option<Arc<dyn nanocode_durability::CheckpointFormat>> {
         Some(Arc::new(crate::durability::CodexCheckpointFormat))
     }
+    fn gate_extract(&self, tools: Vec<String>) -> Option<Arc<dyn nanocode_gates::Extract>> {
+        Some(Arc::new(crate::durability::CodexExtract::new(
+            self.client.stores_responses(),
+            tools,
+        )))
+    }
     fn build(&self, request: RuntimeRequest) -> BackendFuture<AgentResult> {
         let RuntimeRequest {
             request: spec,
@@ -177,8 +183,8 @@ impl RuntimeBackend for CodexHarness {
                 .tools
                 .as_ref()
                 .is_some_and(AgentTools::has_code_mode_host);
-            let subagents = subagents
-                .filter(|_| !direct || remote || direct_subagents || spec.parent.is_some());
+            let subagents =
+                subagents.filter(|_| !direct || direct_subagents || spec.parent.is_some());
             let fold_notice = !remote
                 && configure.is_none()
                 && spec.checkpoint.is_none()
@@ -190,6 +196,8 @@ impl RuntimeBackend for CodexHarness {
                     "the Codex harness requires a Codex model".into(),
                 ));
             };
+            #[cfg(not(target_family = "wasm"))]
+            let placement = Arc::clone(&spec.spawn_factory);
             let mut builder = crate::Agent::builder(client)
                 .model(model)
                 .thinking(spec.thinking)
@@ -236,6 +244,10 @@ impl RuntimeBackend for CodexHarness {
                     .as_ref()
                     .map(|state| state.shared_store());
                 builder = builder.tools_factory(move |handle| {
+                    #[cfg(not(target_family = "wasm"))]
+                    let workspace = placement.working_directory(handle.session_id())
+                        .map_err(|error| nanocode_tool_host::ToolsBuildError::HostInitialization(error.to_string()))?
+                        .map_or_else(|| Arc::clone(&workspace), Arc::from);
                     let mut selected = tools.materialize(handle.clone())?;
                     if let Some(holds) = &holds {
                         selected = selected.into_builder().holds(holds.clone()).build()?;
@@ -273,7 +285,6 @@ impl RuntimeBackend for CodexHarness {
                     let builder = match direct {
                         true => builder
                             .exposure(nanocode_tool_host::ToolExposure::DirectOnly)
-                            .web_search(false)
                             .image_generation(false),
                         false => builder,
                     };
@@ -311,7 +322,8 @@ impl RuntimeBackend for CodexHarness {
                     let (deferred, existing, _seed) = builder
                         .clone()
                         .session_id(session_id)
-                        .deferred_durability(&state, record, text.clone());
+                        .deferred_durability(&state, record, text.clone())
+                        .await?;
                     let built = nanocode_trace::info_span!("codex.session.build")
                         .in_scope(|| deferred.build());
                     match nanocode_agent_core::Agent::persist_created(built).await {
@@ -328,6 +340,13 @@ impl RuntimeBackend for CodexHarness {
                     nanocode_trace::info_span!("codex.session.durability"),
                 )
                 .await?;
+            } else if let Some(requested) = spec.options.session_id.as_deref() {
+                let session_id = requested.parse().map_err(|error| {
+                    NanocodeError::InvalidRequest(format!(
+                        "invalid Codex session identity: {error}"
+                    ))
+                })?;
+                builder = builder.session_id(session_id);
             }
             nanocode_trace::info_span!("codex.session.build").in_scope(|| builder.build())
         })

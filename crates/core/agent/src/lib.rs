@@ -7,7 +7,8 @@ pub mod session;
 pub mod usage;
 pub use agent::{
     Agent, AgentHandle, AgentSessionContext, BuilderBackend, PromptRequest, PromptRoute,
-    SideAnswer, SpawnOptions, SteerReceiptStatus, Turn, TurnControl, TurnResult, WeakAgent,
+    SessionTitle, SideAnswer, SpawnOptions, SteerReceiptStatus, Turn, TurnControl, TurnResult,
+    WeakAgent,
 };
 pub use error::{
     BackendError, BackendFailure, CompactionRecovery, ExecutionPolicyDisposition, NanocodeError,
@@ -17,6 +18,8 @@ pub use harness::{
     ClaudeModel, HarnessFamily, ModelCapabilities, ModelInfo, ModelSelection, ModelTransport,
     model_catalog,
 };
+pub use nanocode_agent_types::{ClaudeTokens, GeminiTokens, estimate_gemini_cost};
+pub use nanocode_types::pricing::estimate_tokens;
 pub use nanocode_types::{CustomModel, Model, ReasoningMode, Thinking, events::AgentEvents};
 pub use session::{
     Capabilities, ForkPoint, ForkRequest, Lineage, Mutability, Origin, Persistence,

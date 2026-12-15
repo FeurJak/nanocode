@@ -31,6 +31,7 @@ pub(crate) struct Shared {
     pub(crate) control: AtomicU32,
     /// Signals sent to the shell and not delivered yet (bit n = signal n, D1284).
     pub(crate) signals: std::sync::atomic::AtomicU64,
+    pub(crate) exceeded: AtomicBool,
 }
 
 impl Shared {
@@ -41,6 +42,7 @@ impl Shared {
             in_step: AtomicBool::new(false),
             control: AtomicU32::new(0),
             signals: std::sync::atomic::AtomicU64::new(0),
+            exceeded: AtomicBool::new(false),
         }
     }
 
@@ -99,6 +101,7 @@ struct Slot {
     queued: bool,
     /// Taken out for polling (the slot is not free).
     busy: bool,
+    bytes: usize,
 }
 
 pub(crate) struct Sched {
@@ -114,6 +117,32 @@ pub(crate) struct Sched {
     signal_waiters: RefCell<Vec<Waker>>,
     children: Cell<u32>,
     pub(crate) chld_trap: Cell<bool>,
+    held: Cell<u64>,
+    memory: Rc<Memory>,
+    stack_base: Cell<usize>,
+    stack: Cell<usize>,
+}
+
+pub struct Memory {
+    held: Cell<u64>,
+    limit: u64,
+}
+
+impl Memory {
+    pub fn new(limit: u64) -> Rc<Memory> {
+        Rc::new(Memory {
+            held: Cell::new(0),
+            limit,
+        })
+    }
+
+    pub fn held(&self) -> u64 {
+        self.held.get()
+    }
+
+    pub fn limit(&self) -> u64 {
+        self.limit
+    }
 }
 
 /// What [`Sched::run`] stopped on.
@@ -129,7 +158,7 @@ pub(crate) enum RunEnd {
 }
 
 impl Sched {
-    pub(crate) fn new(shared: Arc<Shared>) -> Sched {
+    pub(crate) fn new(shared: Arc<Shared>, memory: Rc<Memory>) -> Sched {
         Sched {
             slots: RefCell::new(Vec::new()),
             free: RefCell::new(Vec::new()),
@@ -141,11 +170,17 @@ impl Sched {
             signal_waiters: RefCell::new(Vec::new()),
             children: Cell::new(0),
             chld_trap: Cell::new(false),
+            held: Cell::new(0),
+            memory,
+            stack_base: Cell::new(0),
+            stack: Cell::new(0),
         }
     }
 
     /// Starts a task; it is polled on the next round. Returns its id.
     pub(crate) fn spawn_task(&self, fut: LocalBoxFuture<'static, ()>) -> usize {
+        let bytes = size_of_val(&*fut);
+        self.take(bytes);
         let id = match self.free.borrow_mut().pop() {
             Some(id) => id,
             None => {
@@ -163,6 +198,7 @@ impl Sched {
             waker,
             queued: true,
             busy: false,
+            bytes,
         });
         self.ready.borrow_mut().push_back(id);
         id
@@ -177,6 +213,7 @@ impl Sched {
             match slots.get_mut(id) {
                 Some(Some(slot)) if !slot.busy => {
                     let fut = slot.fut.take();
+                    self.release(slot.bytes);
                     slots[id] = None;
                     self.free.borrow_mut().push(id);
                     fut
@@ -309,7 +346,11 @@ impl Sched {
             let mut slots = self.slots.borrow_mut();
             let futs = slots
                 .iter_mut()
-                .filter_map(|s| s.take().and_then(|s| s.fut))
+                .filter_map(|s| s.take())
+                .filter_map(|s| {
+                    self.release(s.bytes);
+                    s.fut
+                })
                 .collect();
             slots.clear();
             futs
@@ -331,6 +372,9 @@ impl Sched {
         for (id, slot) in slots.iter_mut().enumerate() {
             if slot.as_ref().is_some_and(|s| s.busy) {
                 continue;
+            }
+            if let Some(s) = slot.as_ref() {
+                self.release(s.bytes);
             }
             std::mem::forget(slot.take());
             free.push(id);
@@ -362,6 +406,11 @@ impl Sched {
         self.budget.set(budget);
         self.out_of_budget.set(false);
         self.shared.in_step.store(true, Ordering::SeqCst);
+        let mark = 0u8;
+        let outer = self.stack_base.get();
+        if outer == 0 {
+            self.stack_base.set((&raw const mark).addr());
+        }
         let end = loop {
             if self.shared.control.load(Ordering::SeqCst) != 0 {
                 break RunEnd::Control;
@@ -399,6 +448,9 @@ impl Sched {
                 let mut slots = self.slots.borrow_mut();
                 match poll {
                     Poll::Ready(()) => {
+                        if let Some(Some(slot)) = slots.get(id) {
+                            self.release(slot.bytes);
+                        }
                         slots[id] = None;
                         self.free.borrow_mut().push(id);
                     }
@@ -418,7 +470,28 @@ impl Sched {
             }
         };
         self.shared.in_step.store(false, Ordering::SeqCst);
+        if outer == 0 {
+            self.stack_base.set(0);
+            self.release(self.stack.replace(0));
+        }
         end
+    }
+
+    fn stack_level(&self) {
+        let mark = 0u8;
+        let base = self.stack_base.get();
+        if base == 0 {
+            return;
+        }
+        let used = base.abs_diff((&raw const mark).addr());
+        let high = self.stack.get();
+        if used > high {
+            self.stack.set(used);
+            self.take(used - high);
+            if STACK.is_some_and(|stack| used > stack) {
+                self.exceed();
+            }
+        }
     }
 
     /// The commands and loop iterations run so far (`Shell::spent`).
@@ -439,6 +512,70 @@ impl Sched {
         true
     }
 
+    pub(crate) fn budget(&self) -> u32 {
+        self.budget.get()
+    }
+
+    pub(crate) fn charge(&self, bytes: usize) {
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        self.spent.set(self.spent.get().saturating_add(bytes));
+        self.budget
+            .set(u32::try_from(u64::from(self.budget.get()).saturating_sub(bytes)).unwrap_or(0));
+    }
+
+    pub(crate) fn hold(&self, bytes: usize) -> bool {
+        let bytes = u64::try_from(bytes).ok();
+        let total = bytes.and_then(|bytes| self.memory.held.get().checked_add(bytes));
+        match (bytes, total) {
+            (Some(bytes), Some(total)) if total <= self.memory.limit => {
+                self.memory.held.set(total);
+                self.held.set(self.held.get() + bytes);
+                true
+            }
+            _ => {
+                self.exceed();
+                false
+            }
+        }
+    }
+
+    pub(crate) fn take(&self, bytes: usize) {
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        let total = self.memory.held.get().saturating_add(bytes);
+        self.memory.held.set(total);
+        self.held.set(self.held.get().saturating_add(bytes));
+        if total > self.memory.limit {
+            self.exceed();
+        }
+    }
+
+    pub(crate) fn release(&self, bytes: usize) {
+        let bytes = u64::try_from(bytes).expect("held bytes fit in u64");
+        let held = self.held.get();
+        assert!(bytes <= held, "released more memory than was held");
+        self.held.set(held - bytes);
+        let total = self.memory.held.get();
+        assert!(bytes <= total, "released more memory than the budget holds");
+        self.memory.held.set(total - bytes);
+    }
+
+    pub(crate) fn headroom(&self) -> u64 {
+        self.memory.limit.saturating_sub(self.memory.held.get())
+    }
+
+    pub(crate) fn memory(&self) -> Rc<Memory> {
+        self.memory.clone()
+    }
+
+    pub(crate) fn exceeded(&self) -> bool {
+        self.shared.exceeded.load(Ordering::SeqCst)
+    }
+
+    fn exceed(&self) {
+        self.shared.exceeded.store(true, Ordering::SeqCst);
+        self.shared.control.fetch_or(CANCEL, Ordering::SeqCst);
+    }
+
     /// Gives back the unit the last `pass` took, for a command that will take it again.
     pub(crate) fn refund(&self) {
         self.budget.set(self.budget.get() + 1);
@@ -457,6 +594,106 @@ impl Sched {
             }
             true
         }
+    }
+}
+
+const WORD: usize = size_of::<usize>();
+
+pub(crate) fn heap(bytes: usize) -> usize {
+    match bytes {
+        0 => 0,
+        bytes => bytes
+            .saturating_add(WORD)
+            .next_multiple_of(2 * WORD)
+            .max(4 * WORD),
+    }
+}
+
+#[cfg(any(unix, windows))]
+const STACK: Option<usize> = Some(
+    crate::ShellConfig::DEFAULT_MAX_DEPTH as usize * crate::ShellConfig::STACK_PER_LEVEL,
+);
+#[cfg(not(any(unix, windows)))]
+const STACK: Option<usize> = None;
+
+pub(crate) fn held<'a, T, F: Future<Output = T> + 'a>(
+    sched: &Rc<Sched>,
+    make: impl FnOnce(Lease) -> F,
+) -> LocalBoxFuture<'a, T> {
+    let lease = Lease::new(sched);
+    lease.set(heap(size_of::<F>()));
+    Box::pin(make(lease))
+}
+
+pub(crate) struct Lease {
+    sched: Rc<Sched>,
+    bytes: Cell<usize>,
+}
+
+impl Lease {
+    pub(crate) fn new(sched: &Rc<Sched>) -> Lease {
+        Lease {
+            sched: sched.clone(),
+            bytes: Cell::new(0),
+        }
+    }
+
+    pub(crate) fn of(sched: &Rc<Sched>, bytes: usize) -> Option<Lease> {
+        let lease = Lease::new(sched);
+        lease.grow(bytes).then_some(lease)
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes.get()
+    }
+
+    pub(crate) fn grow(&self, bytes: usize) -> bool {
+        if !self.sched.hold(bytes) {
+            return false;
+        }
+        self.bytes.set(self.bytes.get() + bytes);
+        true
+    }
+
+    pub(crate) fn set(&self, bytes: usize) {
+        let was = self.bytes.replace(bytes);
+        if bytes > was {
+            self.sched.take(bytes - was);
+        } else {
+            self.sched.release(was - bytes);
+        }
+    }
+}
+
+impl core::fmt::Debug for Lease {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Lease")
+            .field("bytes", &self.bytes.get())
+            .finish()
+    }
+}
+
+impl Clone for Lease {
+    fn clone(&self) -> Lease {
+        self.sched.take(self.bytes.get());
+        Lease {
+            sched: self.sched.clone(),
+            bytes: Cell::new(self.bytes.get()),
+        }
+    }
+}
+
+impl Drop for Sched {
+    fn drop(&mut self) {
+        let total = self.memory.held.get();
+        assert!(self.held.get() <= total, "a shell held more than its budget holds");
+        self.memory.held.set(total - self.held.get());
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.sched.release(self.bytes.get());
     }
 }
 
@@ -520,6 +757,7 @@ fn pause(sched: &Sched, counted: bool) -> impl Future<Output = ()> + '_ {
         if yielded {
             return Poll::Ready(());
         }
+        sched.stack_level();
         if sched.shared.control.load(Ordering::SeqCst) != 0 || !sched.take_budget(counted) {
             yielded = true;
             cx.waker().wake_by_ref();
@@ -527,4 +765,33 @@ fn pause(sched: &Sched, counted: bool) -> impl Future<Output = ()> + '_ {
         }
         Poll::Ready(())
     })
+}
+
+impl Lease {
+    pub(crate) fn reserve<T>(&self, v: &mut Vec<T>, additional: usize) -> bool {
+        let size = size_of::<T>().max(1);
+        let Some(need) = v.len().checked_add(additional) else {
+            return self.grow(usize::MAX);
+        };
+        if need <= v.capacity() {
+            return true;
+        }
+        let room = usize::try_from(self.sched.headroom())
+            .unwrap_or(usize::MAX)
+            .saturating_sub(heap(1) + WORD)
+            / size;
+        let floor = (heap(size) - WORD) / size;
+        let cap = need.max(v.capacity().saturating_mul(2).max(floor).min(room));
+        let Some(bytes) = cap.checked_mul(size) else {
+            return self.grow(usize::MAX);
+        };
+        let old = heap(v.capacity() * size);
+        if !self.grow(heap(bytes)) {
+            return false;
+        }
+        v.reserve_exact(cap - v.len());
+        let before = self.bytes() - heap(bytes);
+        self.set(before - old.min(before) + heap(v.capacity() * size));
+        true
+    }
 }

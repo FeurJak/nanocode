@@ -60,6 +60,7 @@ use std::task::Waker;
 use psh_syntax::{LineIndex, Options, Parser};
 
 pub use host::{Host, HostFile};
+pub use sched::Memory;
 
 /// Whether `name` is a builtin of the shell (one of bash's: psh runs it or stops at it),
 /// for an embedder that decides from a script's text where to run it.
@@ -105,6 +106,8 @@ pub struct ShellConfig {
     /// The nesting limit for subshells and substitutions (D1050). Each level costs
     /// native stack while it is polled; see [`ShellConfig::STACK_PER_LEVEL`].
     pub max_depth: u32,
+    pub max_memory: u64,
+    pub memory: Option<Rc<Memory>>,
     /// What happens to background jobs (`cmd &`) still running when the script ends.
     /// `None`: they are released and outlive the shell, as in bash. `Some(grace)`: the
     /// shell waits up to `grace` for them, then abandons them (TERM, KILL): for
@@ -154,6 +157,8 @@ impl ShellConfig {
             stdout: None,
             stderr: None,
             max_depth: ShellConfig::DEFAULT_MAX_DEPTH,
+            max_memory: u64::MAX,
+            memory: None,
             exit_grace: None,
             utilities: util::UtilPolicy::default(),
             nested_shells: true,
@@ -220,6 +225,10 @@ impl ControlHandle {
         self.shared.control.load(Ordering::SeqCst) & CANCEL != 0
     }
 
+    pub fn exceeded(&self) -> bool {
+        self.shared.exceeded.load(Ordering::SeqCst)
+    }
+
     /// Sends signal `sig` (Linux numbering, as `kill -l`) to the shell (D1284): at its
     /// next safepoint the shell runs the trap for it, ignores it (`trap '' SIG`), or
     /// takes the default action: the EXIT trap, then the run ends with `128+sig`. Unlike
@@ -281,7 +290,10 @@ impl Shell {
         let shared = Arc::new(Shared::new());
         let core = Rc::new(Core {
             host: cfg.host.clone(),
-            sched: Rc::new(Sched::new(shared.clone())),
+            sched: Rc::new(Sched::new(
+                shared.clone(),
+                cfg.memory.clone().unwrap_or_else(|| Memory::new(cfg.max_memory)),
+            )),
             max_depth: cfg.max_depth,
             jobs: Cell::new(0),
             release_on_drop: Cell::new(false),
@@ -306,7 +318,7 @@ impl Shell {
                     .is_some_and(|i| v[i..].iter().any(|&b| matches!(b, b'$' | b'`')))
             })),
         });
-        let (mut vars, foreign) = initial_vars(&*cfg.host, &cfg.env, &cfg.cwd);
+        let (mut vars, foreign) = initial_vars(&core.sched, &*cfg.host, &cfg.env, &cfg.cwd);
         vars.insert("BASH", Var::scalar(state::bash_path(&core)));
         let opts = options::inherited(&vars);
         let mut fds = FdTable::default();
@@ -324,6 +336,8 @@ impl Shell {
             foreign_env: Rc::new(foreign),
             arg0: b"psh".to_vec(),
             args: Vec::new(),
+            args_held: sched::Lease::new(&core.sched),
+            frames_held: sched::Lease::new(&core.sched),
             cwd: cfg.cwd,
             fds,
             status: 0,
@@ -349,6 +363,7 @@ impl Shell {
             stage_gate: None,
             time_subshell: None,
             last_args: Vec::new(),
+            last_held: sched::Lease::new(&core.sched),
             subshell_level: 0,
             arith_unbound: false,
             arith_syntax: false,
@@ -360,6 +375,7 @@ impl Shell {
             shell_pid: Some(cfg.host.pid()),
             script_args: Vec::new(),
             aliases: psh_syntax::Aliases::new(),
+            alias_held: None,
             expand_aliases: false,
             calls: Vec::new(),
             hash: Default::default(),
@@ -435,6 +451,10 @@ impl Shell {
             .set(self.core.host.now().as_nanos() as i128);
     }
 
+    pub fn memory(&self) -> Rc<Memory> {
+        self.core.sched.memory()
+    }
+
     /// The handle to cancel or pause this shell from any thread.
     pub fn control(&self) -> ControlHandle {
         ControlHandle {
@@ -453,6 +473,7 @@ impl Shell {
         assert!(self.main.is_none(), "a script is already running");
         self.shared.control.store(0, Ordering::SeqCst);
         self.shared.signals.store(0, Ordering::SeqCst);
+        self.shared.exceeded.store(false, Ordering::SeqCst);
         self.core.sched.forget_signal_waiters();
         self.core.died_of.set(None);
         let mut vp = self.vp.take().expect("shell state");
@@ -466,6 +487,8 @@ impl Shell {
         vp.arg0 = script.arg0;
         vp.script_args = script.args.clone();
         vp.args = script.args;
+        vp.args_held
+            .set(state::args_bytes(vp.args.capacity(), &vp.args));
         vp.opts.dash_c = script.dash_c;
         builtins::apply_invocation_options(&mut vp, &script.options);
         builtins::trap::update_wants(&vp);
@@ -686,8 +709,13 @@ type Env = Vec<(Vec<u8>, Vec<u8>)>;
 /// [`Shell::new`] sets up, and what a shell psh starts afresh gets from its exported
 /// variables (D1300, D1410). Names that are not shell names stay in the second list,
 /// passed on to externals unchanged.
-pub(crate) fn initial_vars(host: &dyn Host, env: &[(Vec<u8>, Vec<u8>)], cwd: &[u8]) -> (Vars, Env) {
-    let mut vars = Vars::default();
+pub(crate) fn initial_vars(
+    sched: &Rc<Sched>,
+    host: &dyn Host,
+    env: &[(Vec<u8>, Vec<u8>)],
+    cwd: &[u8],
+) -> (Vars, Env) {
+    let mut vars = Vars::new(sched);
     let mut foreign = Vec::new();
     for (k, v) in env {
         match std::str::from_utf8(k) {
@@ -794,7 +822,7 @@ pub(crate) fn initial_vars(host: &dyn Host, env: &[(Vec<u8>, Vec<u8>)], cwd: &[u
     vars.insert(
         "BASH_VERSINFO",
         Var {
-            value: vars::Value::Indexed(versinfo),
+            value: vars::Value::Indexed(versinfo.into()),
             readonly: true,
             ..Var::default()
         },
@@ -920,6 +948,7 @@ async fn import_functions(vp: &mut Vp) {
             line_base: 0,
             arith: Default::default(),
             flat: Default::default(),
+            _held: None,
         });
         if matches!(exec::run_list(vp, &code, root).await, Ok(0)) {
             imported.push(i);
@@ -956,19 +985,33 @@ fn defines(ast: &psh_syntax::Ast, name: &str) -> bool {
 
 /// Parses and runs the script one top-level line at a time.
 async fn run_script_lines(mut vp: Vp, source: Vec<u8>) -> (i32, Vp) {
+    let lines_held = builtins::eval::line_bytes(&source);
+    let Some(held) = sched::Lease::of(&vp.core.sched, lines_held + sched::heap(source.len()))
+    else {
+        let st = builtins::eval::refuse(&vp).await.status(1);
+        return (st, vp);
+    };
     let lines = Rc::new(LineIndex::from_bytes(&source));
     let mut parser = Parser::from_bytes(&source, Options::default());
+    held.set(lines_held + parser.heap_bytes(sched::heap));
+    let held = Rc::new(held);
     loop {
         // Bash expands aliases while it reads each line, with the table it has then.
         parser.set_aliases(vp.expand_aliases.then_some(&vp.aliases));
         // `shopt -s extglob` takes effect from the next line on, as in bash (D1043).
         parser.set_options(options::parser_options(&vp.opts));
+        parser.set_budget(builtins::eval::budget(&vp));
         let start = parser.offset();
         let Some(chunk) = parser.next_chunk() else {
             break;
         };
+        held.set(lines_held + parser.heap_bytes(sched::heap));
+        let kept = chunk
+            .as_ref()
+            .map_or(0, |ast| parser.chunk_bytes(ast, sched::heap));
         let end = parser.offset().min(source.len());
-        if let Some(st) = run_chunk(&mut vp, chunk, &source, &lines, start..end).await {
+        let lines = (&lines, kept, &held);
+        if let Some(st) = run_chunk(&mut vp, chunk, &source, lines, start..end).await {
             return (st, vp);
         }
     }
@@ -1002,6 +1045,7 @@ async fn run_stdin_lines(mut vp: Vp) -> (i32, Vp) {
         buf.extend_from_slice(&text);
         let mut parser = Parser::from_bytes(&buf, options::parser_options(&vp.opts));
         parser.set_aliases(vp.expand_aliases.then_some(&vp.aliases));
+        parser.set_budget(builtins::eval::budget(&vp));
         let chunk = parser.next_chunk();
         // The input so far ends inside a command: a construct the parser calls
         // incomplete, an error at the very end (`[[ (` before its newline), a
@@ -1042,7 +1086,11 @@ async fn run_stdin_lines(mut vp: Vp) -> (i32, Vp) {
         };
         let end = parser.offset().min(buf.len());
         let lines = Rc::new(LineIndex::from_bytes(&buf));
-        if let Some(st) = run_chunk(&mut vp, chunk, &buf, &lines, base..end).await {
+        let kept = chunk
+            .as_ref()
+            .map_or(0, |ast| parser.chunk_bytes(ast, sched::heap));
+        let held = Rc::new(sched::Lease::new(&vp.core.sched));
+        if let Some(st) = run_chunk(&mut vp, chunk, &buf, (&lines, kept, &held), base..end).await {
             return (st, vp);
         }
         let used = end - base;
@@ -1186,9 +1234,17 @@ async fn run_chunk(
     vp: &mut Vp,
     chunk: Result<psh_syntax::Ast, psh_syntax::ParseError>,
     source: &[u8],
-    lines: &Rc<LineIndex>,
+    (lines, kept, held): (&Rc<LineIndex>, usize, &Rc<sched::Lease>),
     echo: std::ops::Range<usize>,
 ) -> Option<i32> {
+    if let Err(e) = &chunk
+        && e.memory.is_some()
+    {
+        return Some(builtins::eval::refuse(vp).await.status(1));
+    }
+    let Some(kept) = sched::Lease::of(&vp.core.sched, kept) else {
+        return Some(builtins::eval::refuse(vp).await.status(1));
+    };
     crate::arith::gate(&vp.core, source.get(echo.clone()).unwrap_or(source));
     // `set -v`: the input is echoed as it is read.
     if vp.opts.get(options::SetOpt::Verbose) {
@@ -1217,6 +1273,7 @@ async fn run_chunk(
                 line_base: 0,
                 arith: Default::default(),
                 flat: Default::default(),
+                _held: Some((kept, held.clone())),
             });
             match exec::run_list(vp, &code, root).await {
                 Ok(s) => {

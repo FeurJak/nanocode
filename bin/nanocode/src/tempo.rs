@@ -144,7 +144,8 @@ impl Layer for Mpp {
         next: Next<'a>,
     ) -> BoxFuture<'a, std::result::Result<layer::Response, layer::Error>> {
         Box::pin(async move {
-            self.preconnect(&request.body).await;
+            self.preconnect(request.body.as_bytes().map_or(&[], |bytes| bytes))
+                .await;
             let url = nanocode_http::Url::parse(&request.url)
                 .map_err(|error| layer::Error::new(error.to_string()).unsent(true))?;
             let mut paid = nanocode_http::Request::new(request.method, url);
@@ -235,7 +236,7 @@ impl Exchange for NextExchange<'_> {
             headers: request.headers().clone(),
             body: request
                 .body()
-                .and_then(nanocode_http::Body::bytes)
+                .and_then(nanocode_http::Body::request_body)
                 .unwrap_or_default(),
         };
         let (status, headers, body, _) = self.next.send(sent).await?.into_parts();
@@ -863,7 +864,7 @@ impl PaymentProvider for Wallet {
     fn select_challenge<'a>(&self, challenges: &[&'a Challenge]) -> Option<&'a Challenge> {
         match self.ready() {
             Some(wallet) => wallet.select_challenge(challenges),
-            None => challenges.first().copied(),
+            None => Payer::select_for_currency(challenges, Some(self.terms.currency)),
         }
     }
 
@@ -1109,7 +1110,10 @@ impl McpPendingPayment for McpPending {
                     .clone()
                     .and_then(Receipt::from_value)
                     .and_then(|receipt| self.payment.record_receipt(challenge, &receipt));
-                let amount = charged.or_else(|| challenge.amount());
+                let amount = match challenge.intent.as_str() {
+                    INTENT_SESSION => charged,
+                    _ => charged.or_else(|| challenge.amount()),
+                };
                 if let (Some(receipt), Some(amount)) = (&self.receipt, amount) {
                     let wallet = self.payment.provider();
                     let funding = wallet.funding_currency(challenge);

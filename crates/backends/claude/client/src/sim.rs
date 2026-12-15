@@ -9,6 +9,9 @@ pub enum Mutation {
     RestoredIgnored,
     RefreshIgnoresIdle,
     RefreshesFinishedChild,
+    RetriesThrottled,
+    OpenAiFirstPartyRetarget,
+    OpenAiIndexShiftedMessageId,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

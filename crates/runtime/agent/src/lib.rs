@@ -1,48 +1,56 @@
 pub use nanocode_agent_config::configuration;
 pub use nanocode_agent_core::Agent;
 pub use nanocode_agent_core::*;
+#[cfg(nanocode_gates_only)]
+pub use nanocode_agent_config::gates_durability as durability;
+#[cfg(not(nanocode_gates_only))]
 pub use nanocode_durability as durability;
+#[cfg(feature = "full")]
 mod delegates;
-mod handoff;
-mod one_log;
+#[cfg(feature = "full")]
+mod gate_children;
+pub mod gate_log;
+mod gate_wakes;
+mod gate_holds;
+mod log_common;
+mod record_formats;
+#[cfg(feature = "full")]
 mod remote;
 mod router;
+pub use router::sim as router_sim;
 mod runtime;
 mod session_events;
-mod session_log;
+pub mod session_log;
 mod stored_event;
-mod thread_scope;
 mod turn_inbox;
-mod turn_log;
-pub use handoff::{
-    Base, Missing, ResumeError, Settled, Unresumable, base_checkpoint, settle_pending,
+pub mod turn_log;
+#[cfg(feature = "full")]
+pub use gate_children::gate_children;
+pub use gate_log::{GateLog, GateTurns, SyncTurnFacts, TurnFacts, sim as gate_log_sim};
+pub use gate_wakes::GateWakes;
+pub use gate_holds::GateHolds;
+pub use log_common::{Fire, Heard, WakeError};
+pub use record_formats::{RECORD_FORMATS, RecordFormat};
+#[cfg(feature = "full")]
+pub use remote::{
+    ChildHost, ChildSpec, ChildToolCall, ChildTurn, MAX_REMOTE_DISPATCH_ATTEMPTS, RemoteChildren,
 };
-pub use one_log::{
-    Exported, Fire, Heard, Imported, OneLog, OneLogJournals, OneLogOver, OneLogStore, Policy, WakeError,
-    facts_sim, import_sim,
-};
-pub use remote::{ChildHost, ChildSpec, ChildToolCall, ChildTurn, RemoteChildren};
 pub use router::{
     CheckpointFormats, Harness, HarnessBuilder, HarnessRequest, NoFormats, session_store,
 };
 pub use runtime::{
     AgentRuntime, DurableOutcome, PromptRejection, Runtime, RuntimeBuilder, SpawnBuilder,
-    SubagentUpdates, Unselected, admit_prompt,
+    Unselected, admit_prompt,
 };
+#[cfg(feature = "full")]
+pub use runtime::SubagentUpdates;
 pub use session_events::{EventSink, SessionEvent, SessionEvents};
 pub use session_log::{
     ImportedTurn, LogEntry, LogPage, LoggedEvent, Replaced, SessionLog, Started, Submission,
     Submitted, TurnRecord, TurnRetry, TurnState, sim as session_log_sim, submission_digest,
 };
-pub use thread_scope::{
-    Done, FinishedFilter, Found, Job, KeptEvent, KeptFact, Lease, Legacy, Moved, Probe, Probes,
-    Probing, Reserved, Staged, ThreadCommand, ThreadFacts, ThreadFold, ThreadHolds,
-    ThreadJournals, ThreadLog, ThreadLogs, ThreadPolicy, ThreadReply, ThreadState, ThreadStore,
-    ThreadTurns, ThreadWakes, Window, history as thread_history,
-    sim as thread_scope_sim,
-};
 pub use turn_inbox::{
     Attach, Delivery, Driven, Halt, InboxError, InboxHost, MovedQueued, Next, PassEnd, TurnInbox,
     Wake, sim as inbox_sim,
 };
-pub use turn_log::{EventLog, Guarded, Recording, TurnLog, Verdict};
+pub use turn_log::{Dispatch, EventLog, Guarded, Recording, TurnLog, Verdict};

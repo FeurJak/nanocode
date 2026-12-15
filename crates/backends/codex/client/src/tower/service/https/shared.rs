@@ -1,10 +1,11 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use nanocode_hedge::HedgeOutcome;
 use nanocode_platform::Instant;
 
 use crate::client::{
-    AgentEventKind, EncodedRequest, OpenAiAuthMode, ResponsesError, ResponsesTransport,
+    AgentEventKind, OpenAiAuthSnapshot, ResponsesError, ResponsesTransport,
     http::{HttpMetadata, ResponsesHttpStream},
     socket::ReceivedText,
     telemetry::{ApiEvent, ApiEventData, elapsed_ns},
@@ -14,7 +15,7 @@ use crate::client::{
         service_error::FailurePhase,
         stream::{self, ResponseEventSource},
     },
-    transport::error::Credentials,
+    transport::{OutgoingRequest, error::Credentials},
 };
 
 use super::super::{
@@ -27,26 +28,74 @@ pub(crate) async fn run(
     request: &ResponsesAttempt,
     started_at: Instant,
 ) -> Result<ResponsesServiceResponse, ResponsesServiceError> {
+    let mut throttled = Vec::new();
+    loop {
+        match run_once(service, connection, request, started_at).await {
+            Err((error, Some(auth))) => {
+                let Some(wait) = error.throttled_on_first_event() else {
+                    return Err(error);
+                };
+                if throttled.contains(auth.shared_bearer()) {
+                    return Err(error);
+                }
+                let rotated = match service.config.auth.recover_throttled(&auth, wait).await {
+                    Ok(rotated) => rotated,
+                    Err(auth_error) => {
+                        nanocode_trace::warn!(
+                            target: "nanocode_codex",
+                            error = %auth_error,
+                            "credential rotation after a throttled HTTPS first event failed"
+                        );
+                        false
+                    }
+                };
+                if !rotated {
+                    return Err(error);
+                }
+                throttled.push(Arc::clone(auth.shared_bearer()));
+                connection.turn_state = None;
+                nanocode_trace::info!(
+                    target: "nanocode_codex",
+                    reason = "credential_throttled",
+                    "rotating to the next pooled credential after HTTPS throttled first event"
+                );
+            }
+            Err((error, None)) => return Err(error),
+            Ok(response) => return Ok(response),
+        }
+    }
+}
+
+async fn run_once(
+    service: &ResponsesService,
+    connection: &mut AttemptGuard<'_>,
+    request: &ResponsesAttempt,
+    started_at: Instant,
+) -> Result<ResponsesServiceResponse, (ResponsesServiceError, Option<OpenAiAuthSnapshot>)> {
     if matches!(
         request.kind,
         ResponsesAttemptKind::Warmup | ResponsesAttemptKind::Connect
     ) {
-        return Err(ResponsesServiceError::invalid_attempt_state(
-            "HTTPS Responses transport does not perform a warmup or connect request",
-            FailurePhase::Protocol,
-            0,
+        return Err((
+            ResponsesServiceError::invalid_attempt_state(
+                "HTTPS Responses transport does not perform a warmup or connect request",
+                FailurePhase::Protocol,
+                0,
+            ),
+            None,
         ));
     }
     let encode_started_at = Instant::now();
-    let encoded = service.encode_request(
-        connection.turn_state.as_deref(),
-        connection.generation,
-        request,
-        ResponsesTransport::Https,
-        false,
-    )?;
+    let encoded = service
+        .plan_request(
+            connection.turn_state.as_deref(),
+            connection.generation,
+            request,
+            false,
+        )
+        .map_err(|error| (error, None))?;
     let encode_duration_ns = elapsed_ns(encode_started_at);
-    let request_bytes = encoded.json().len();
+    let request_bytes = usize::try_from(encoded.bytes()).unwrap_or(usize::MAX);
     let transport = ResponsesTransport::Https.as_str();
     let span = nanocode_trace::Span::current();
     span.record("request.bytes", request_bytes);
@@ -57,20 +106,31 @@ pub(crate) async fn run(
         transport,
         phase = request.kind.phase(),
         model.call_index = request.call_index,
-        api.request = %encoded.json(),
+        api.request = %encoded,
         "OpenAI Responses API request"
     );
-    request.trace_encoded_input(encoded.json());
-    request.observer.emit(
-        AgentEventKind::ApiEvent,
-        ApiEvent {
-            direction: "outbound",
-            transport,
-            phase: request.kind.phase(),
-            model_call_index: request.call_index,
-            event: ApiEventData::Encoded(encoded.json()),
-        },
-    )?;
+    if request.traces_input() {
+        let input = encoded.input_text().map_err(|error| {
+            (
+                ResponsesServiceError::responses(error, FailurePhase::Encode, 0),
+                None,
+            )
+        })?;
+        request.trace_input(input.as_deref());
+    }
+    request
+        .observer
+        .emit(
+            AgentEventKind::ApiEvent,
+            ApiEvent {
+                direction: "outbound",
+                transport,
+                phase: request.kind.phase(),
+                model_call_index: request.call_index,
+                event: ApiEventData::Outgoing(&encoded),
+            },
+        )
+        .map_err(|error| (ResponsesServiceError::from(error), None))?;
     let send_started_at = Instant::now();
     let turn_state = connection.turn_state.clone();
     let (hedge, opened) = match (request.kind, service.config.hedging.as_deref()) {
@@ -90,13 +150,7 @@ pub(crate) async fn run(
                     )),
                     || {
                         Some(Box::pin(async {
-                            let encoded = service.encode_request(
-                                None,
-                                generation,
-                                request,
-                                ResponsesTransport::Https,
-                                true,
-                            )?;
+                            let encoded = service.plan_request(None, generation, request, true)?;
                             open(
                                 service,
                                 request,
@@ -111,7 +165,10 @@ pub(crate) async fn run(
                 )
                 .await;
             connection.credentials.extend(&hedge_credentials);
-            (hedged.outcome, hedged.result?)
+            (
+                hedged.outcome,
+                hedged.result.map_err(|error| (error, None))?,
+            )
         }
         _ => (
             HedgeOutcome::Unneeded,
@@ -123,10 +180,12 @@ pub(crate) async fn run(
                 turn_state.as_deref(),
                 false,
             ))
-            .await?,
+            .await
+            .map_err(|error| (error, None))?,
         ),
     };
     let Opened {
+        auth,
         buffered,
         metadata,
         response_headers_ns,
@@ -138,35 +197,41 @@ pub(crate) async fn run(
     span.record("request.send.duration_ns", send_duration_ns);
     let output = match request.kind {
         ResponsesAttemptKind::Generation => {
+            let call_index = required_call_index(request).map_err(|error| (error, None))?;
             let mut output = stream::receive(
                 &mut stream::Primed::new(buffered, &mut response),
                 request.freeform_calls(service.config.responses_gateway.as_deref()),
                 transport,
                 &request.observer,
                 &connection.credentials,
-                required_call_index(request)?,
+                call_index,
                 started_at,
                 request.model_call_started_at,
             )
-            .await?;
+            .await
+            .map_err(|error| (error, Some(auth.clone())))?;
             output.timing.encode_ns = Some(encode_duration_ns);
             output.timing.send_ns = Some(send_duration_ns);
             output.timing.response_headers_ns = response_headers_ns;
             output.hedge = hedge;
             ResponsesOutput::Generation(output)
         }
-        ResponsesAttemptKind::Compaction => ResponsesOutput::Compaction(
-            stream::receive_compaction(
-                &mut stream::Primed::new(buffered, &mut response),
-                request.is_local_compaction(),
-                transport,
-                &request.observer,
-                &connection.credentials,
-                required_call_index(request)?,
-                started_at,
+        ResponsesAttemptKind::Compaction => {
+            let call_index = required_call_index(request).map_err(|error| (error, None))?;
+            ResponsesOutput::Compaction(
+                stream::receive_compaction(
+                    &mut stream::Primed::new(buffered, &mut response),
+                    request.is_local_compaction(),
+                    transport,
+                    &request.observer,
+                    &connection.credentials,
+                    call_index,
+                    started_at,
+                )
+                .await
+                .map_err(|error| (error, Some(auth.clone())))?,
             )
-            .await?,
-        ),
+        }
         ResponsesAttemptKind::Warmup | ResponsesAttemptKind::Connect => {
             unreachable!("warmup and connect rejected above")
         }
@@ -206,6 +271,7 @@ impl ResponseEventSource for ResponsesHttpStream {
 }
 
 struct Opened {
+    auth: OpenAiAuthSnapshot,
     buffered: VecDeque<ReceivedText>,
     metadata: HttpMetadata,
     response_headers_ns: Option<u64>,
@@ -215,12 +281,12 @@ struct Opened {
 async fn open(
     service: &ResponsesService,
     request: &ResponsesAttempt,
-    encoded: &EncodedRequest,
+    encoded: &OutgoingRequest,
     credentials: &mut Credentials,
     turn_state: Option<&str>,
     primed: bool,
 ) -> Result<Opened, ResponsesServiceError> {
-    let (mut response, metadata) = send_with_auth_recovery(
+    let (mut response, metadata, auth) = send_with_auth_recovery(
         service,
         request.profile.session_id(),
         request.profile.thread_id(),
@@ -239,6 +305,7 @@ async fn open(
         VecDeque::new()
     };
     Ok(Opened {
+        auth,
         buffered,
         metadata,
         response_headers_ns,
@@ -250,51 +317,25 @@ async fn send_with_auth_recovery(
     service: &ResponsesService,
     session_id: &str,
     thread_id: &str,
-    request: &EncodedRequest,
+    request: &OutgoingRequest,
     credentials: &mut Credentials,
     turn_state: Option<&str>,
-) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
-    let auth = service.auth_snapshot().await?;
-    credentials.insert(auth.shared_bearer());
-    match service
-        .platform
-        .http()
-        .send(
-            &service.config.api_base_url,
-            &auth,
-            session_id,
-            thread_id,
-            turn_state,
-            request,
-        )
-        .await
-    {
-        Err(ResponsesError::HttpRejected { status: 401, .. })
-            if auth.mode() == OpenAiAuthMode::ChatGpt =>
-        {
-            service
-                .config
-                .auth
-                .recover_unauthorized(&auth)
-                .await
-                .map_err(|error| ResponsesError::Authorization {
-                    detail: error.to_string(),
-                })?;
-            let refreshed = service.auth_snapshot().await?;
-            credentials.insert(refreshed.shared_bearer());
+) -> Result<(ResponsesHttpStream, HttpMetadata, OpenAiAuthSnapshot), ResponsesError> {
+    let (auth, result) = service
+        .send_rotating(credentials, |auth, rotated| async move {
             service
                 .platform
                 .http()
                 .send(
                     &service.config.api_base_url,
-                    &refreshed,
+                    &auth,
                     session_id,
                     thread_id,
-                    turn_state,
+                    if rotated { None } else { turn_state },
                     request,
                 )
                 .await
-        }
-        result => result,
-    }
+        })
+        .await?;
+    result.map(|(stream, metadata)| (stream, metadata, auth))
 }

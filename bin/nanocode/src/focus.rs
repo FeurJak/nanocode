@@ -6,12 +6,17 @@ use nanocode::{
     subagents::{AgentDescriptor, AgentDirectoryEntry, AgentId, MessagePriority},
 };
 use nanocode_tui::{
+    picker::{Picker, PickerItem},
     transcript::{NoticeLevel, Transcript, TranscriptPolicy},
     tree::{NodeStatus, TreeNode},
 };
 
 use crate::{
-    app::{App, AppEvent, DIFF_PREVIEW_LINES, TOOL_PREVIEW_LINES, subagent_status},
+    app::{
+        App, AppEvent, DIFF_PREVIEW_LINES, Overlay, PickerPurpose, TOOL_PREVIEW_LINES,
+        subagent_status,
+    },
+    commands::Candidate,
     events::{EventMapper, subagent_prompt_display},
     side::SIDE_AGENT,
 };
@@ -98,14 +103,16 @@ pub struct FocusReady {
 }
 
 impl SubagentView {
-    fn new(role: String, model: Option<String>) -> Self {
+    fn new(role: String, model: Option<String>, quiet: bool) -> Self {
+        let mut transcript = Transcript::new(TranscriptPolicy {
+            collapsed_preview_lines: TOOL_PREVIEW_LINES,
+            collapsed_diff_lines: DIFF_PREVIEW_LINES,
+        });
+        transcript.set_quiet(quiet);
         Self {
             role,
             model,
-            transcript: Transcript::new(TranscriptPolicy {
-                collapsed_preview_lines: TOOL_PREVIEW_LINES,
-                collapsed_diff_lines: DIFF_PREVIEW_LINES,
-            }),
+            transcript,
             mapper: EventMapper::subagent(),
             loading: false,
         }
@@ -182,11 +189,13 @@ impl App {
                 .panes
                 .learn_agent(descriptor.id, descriptor.role.clone()),
         }
+        let quiet = self.quiet;
         if let Some(views) = self.scope_views_mut(scope) {
             views.entry(descriptor.id).or_insert_with(|| {
                 SubagentView::new(
                     descriptor.role.clone(),
                     descriptor.model.as_ref().map(ToString::to_string),
+                    quiet,
                 )
             });
         }
@@ -288,6 +297,50 @@ impl App {
         }
     }
 
+    pub(crate) fn agent_rows(&self) -> Vec<(usize, AgentId, String, &'static str)> {
+        self.tree
+            .ordered()
+            .into_iter()
+            .filter_map(|(depth, _, node)| {
+                Scope::Main
+                    .agent_id(&node.id)
+                    .map(|id| (depth, id, node.label.clone(), node.status.label()))
+            })
+            .collect()
+    }
+
+    pub(crate) fn open_agent_list(&mut self) {
+        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "open_agent_list", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let agents = self.agent_rows();
+        if agents.is_empty() {
+            self.flash("no other agents · /agents all lists finished ones");
+            return;
+        }
+        let mut ids = vec![None];
+        let mut items =
+            vec![PickerItem::choice(Scope::Main.thread()).current(self.focus.is_none())];
+        for (depth, id, label, status) in agents {
+            ids.push(Some(id));
+            items.push(
+                PickerItem::choice(format!("{}{label}", "  ".repeat(depth)))
+                    .detail(status)
+                    .current(self.focus == Some(id)),
+            );
+        }
+        let picker = Picker::new("Agents", items)
+            .filterable()
+            .footer("type to filter · enter switches · esc or ctrl+x goes back");
+        self.overlay = Some(Overlay::Picker(PickerPurpose::Agents(ids), picker));
+    }
+
+    pub(crate) fn switch_agent(&mut self, id: Option<AgentId>) {
+        match id {
+            Some(id) if self.focus != Some(id) => self.focus_on(Scope::Main, id),
+            None if self.focus.is_some() => self.unfocus(Scope::Main),
+            _ => {}
+        }
+    }
+
     fn unfocus(&mut self, scope: Scope) {
         if self.set_focus(scope, None).is_some() {
             self.flash(format!("back to the {}", scope.thread()));
@@ -385,10 +438,11 @@ impl App {
         let Some(scope) = self.scope_of(&root) else {
             return;
         };
+        let quiet = self.quiet;
         let Some(view) = self.scope_views_mut(scope).map(|views| {
             views
                 .entry(id)
-                .or_insert_with(|| SubagentView::new(role, model))
+                .or_insert_with(|| SubagentView::new(role, model, quiet))
         }) else {
             return;
         };
@@ -430,6 +484,7 @@ impl App {
         }
         let tx = self.tx.clone();
         nanocode_platform::spawn_task(async move {
+            let text = crate::extras::attach_rex_text(text, &tx).await;
             if let Err(error) = control
                 .send_user_message(&root, id, MessagePriority::Urgent, text)
                 .await
@@ -481,17 +536,21 @@ impl App {
         }
     }
 
-    pub(crate) fn agent_argument_candidates(&self, text: &str) -> Option<Vec<(String, String)>> {
+    pub(crate) fn agent_argument_candidates(&self, text: &str) -> Option<Vec<Candidate>> {
         let subcommands = self.btw_subcommands(text);
         if !subcommands.is_empty() {
             return Some(
                 subcommands
                     .into_iter()
-                    .map(|(name, description)| (format!("/btw {name}"), description.to_owned()))
+                    .map(|(name, description)| Candidate {
+                        label: format!("/btw {name}").into(),
+                        detail: description.into(),
+                        completion: format!("/btw {name} "),
+                    })
                     .collect(),
             );
         }
-        let (scope, _, partial) = agent_argument(text)?;
+        let (scope, command, partial) = agent_argument(text)?;
         let partial = partial.trim_start_matches('#').to_ascii_lowercase();
         let candidates = self
             .listed_agents(scope)
@@ -509,7 +568,11 @@ impl App {
                     .find(|node| node.id == key)
                     .map(|node| format!("{role} · {}", node.status.label()))
                     .unwrap_or(role);
-                (format!("#{id}"), detail)
+                Candidate {
+                    label: format!("#{id}").into(),
+                    detail: detail.into(),
+                    completion: format!("{command} #{id}"),
+                }
             })
             .collect::<Vec<_>>();
         (!candidates.is_empty()).then_some(candidates)
@@ -534,7 +597,7 @@ impl App {
             None => self
                 .agent_argument_candidates(&text)
                 .and_then(|candidates| candidates.into_iter().next())
-                .and_then(|(key, _)| key.trim_start_matches('#').parse::<u64>().ok())
+                .and_then(|candidate| candidate.label.trim_start_matches('#').parse::<u64>().ok())
                 .map(AgentId::new),
         };
         match next {
@@ -610,10 +673,12 @@ impl App {
                             .model
                             .as_ref()
                             .map_or_else(String::new, |model| format!(" · {model}"));
-                        let cost = entry.usage.cost_usd.map_or_else(String::new, |cost| {
-                            let reported = entry.usage.estimated_cost_turns == 0;
-                            format!(" · {}", crate::events::dollars(cost.as_f64(), reported))
-                        });
+                        let reported = entry.usage.estimated_cost_turns == 0;
+                        let cost = crate::events::cost_label(
+                            entry.usage.cost_usd.map(|cost| (cost.as_f64(), reported)),
+                            entry.usage.unpriced_turns != 0,
+                        )
+                        .map_or_else(String::new, |label| format!(" · {label}"));
                         format!(
                             "#{} {} · {state}{model}{cost}{parent}",
                             entry.agent_id, entry.role
@@ -673,9 +738,10 @@ impl App {
             }
             self.mapper.learn_agent(id, entry.role.clone());
             let model = entry.model.as_ref().map(ToString::to_string);
+            let quiet = self.quiet;
             self.views
                 .entry(id)
-                .or_insert_with(|| SubagentView::new(entry.role.clone(), model.clone()));
+                .or_insert_with(|| SubagentView::new(entry.role.clone(), model.clone(), quiet));
             if focus == Some(id) {
                 self.focus_on(Scope::Main, id);
             }

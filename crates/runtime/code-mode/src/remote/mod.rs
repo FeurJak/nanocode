@@ -6,8 +6,10 @@ mod executors;
 mod frame;
 mod hand;
 mod message;
+mod peer;
 #[cfg(not(target_family = "wasm"))]
 mod queue;
+pub mod wire;
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -23,21 +25,31 @@ pub use client::{
     RemoteDelivery, RemoteLedger, RemoteLink, RemoteReply, RemoteRequest, ResumedReply,
 };
 pub use compact::{
-    Answers, ReceivedCalls, SentCalls, answer_key, asked_key, encode_output,
-    encode_output_sharing_images, output_from_wire, output_to_wire,
+    Answers, ReceivedCalls, SentCalls, answer_key, asked_key, encode_output, output_from_wire,
 };
 pub use executors::{
-    CodeModeExecutors, ExecutorSelection, HandAuthorizer, HandCallDecision, HandRequestDecision,
-    HandRoute, HandsTool, PLACEMENT_INSTRUCTIONS, Placement,
+    CodeModeExecutors, ExecutorReadiness, ExecutorReason, ExecutorSelection, ExecutorSnapshot,
+    HandAuthorizer, HandCallDecision, HandRequestDecision, HandRoute, HandsTool,
+    PLACEMENT_INSTRUCTIONS, Placement,
 };
 pub use hand::{
     BRAIN_DISCONNECTED, BusyItem, BusyKind, CALL_CANCELLED, DetachedObservers, ExecutorOptions,
     HandActivity, HandBrain, HandCapabilities, HandConnection, HandCore, HandHost, HandSession,
-    HostInfoSource,
+    HostInfoSource, cut_output_for_sim,
 };
 #[cfg(not(target_family = "wasm"))]
 pub use message::websocket;
 pub use message::{MessageLink, MessageWriter, SocketMessage};
+pub use peer::{
+    PEER_CHUNK_BYTES, PEER_RELAY_CHUNK_BYTES, PEER_RELAY_WINDOW, PEER_TTL_MS, PEER_WIRE_PROTOCOL,
+    PeerCommit, PeerCopyRequest, PeerCopyResult, PeerEntryKind, PeerEntryMeta, PeerFrameDecoder,
+    PeerFrameEncoder, PeerOperation, PeerPacket, PeerReadReply, PeerReceiveReply, PeerServeReply,
+    PeerStatReply, PeerTransport, base64_decode, base64_encode, constant_time_eq, copy_between,
+    hex_encode, parse_copy_request, random_token,
+};
+pub use wire::{
+    WIRE_CHUNK_BYTES_MAX, WIRE_HEADER, WIRE_ZSTD_STREAM, WireDecoder, WireEncoder, negotiate_wire,
+};
 
 #[cfg(not(target_family = "wasm"))]
 pub use queue::{
@@ -60,6 +72,8 @@ use crate::{
 pub struct RemoteContext {
     pub model: String,
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_session_id: Option<String>,
     pub call_id: String,
     pub turn_id: Option<String>,
     #[serde(skip)]
@@ -73,6 +87,8 @@ pub struct RemoteContext {
     pub host_context: Option<String>,
     #[serde(default, skip_serializing_if = "ToolSettings::is_default")]
     pub tool_settings: ToolSettings,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deferred_output: bool,
 }
 
 fn serialize_output_budget<S: serde::Serializer>(
@@ -103,6 +119,7 @@ impl RemoteContext {
         Self {
             model: String::new(),
             session_id,
+            root_session_id: None,
             call_id,
             turn_id,
             history: Arc::default(),
@@ -110,6 +127,7 @@ impl RemoteContext {
             instruction_revision: None,
             host_context: None,
             tool_settings: ToolSettings::DEFAULT,
+            deferred_output: false,
         }
     }
 
@@ -117,6 +135,7 @@ impl RemoteContext {
         Self {
             model: context.model().into(),
             session_id: context.session_id().into(),
+            root_session_id: Some(context.root_session_id().into()),
             call_id: context.call_id().into(),
             turn_id: context.turn_id().map(Into::into),
             history: crate::embedded::shared_history(context),
@@ -124,6 +143,7 @@ impl RemoteContext {
             instruction_revision: context.instruction_revision(),
             host_context: context.host_context().map(Into::into),
             tool_settings: context.tool_settings(),
+            deferred_output: context.deferred_output(),
         }
     }
 
@@ -142,10 +162,12 @@ impl RemoteContext {
             self.output_token_budget,
         )
         .with_history(Arc::clone(&self.history))
+        .with_root_session_id(self.root_session_id.clone())
         .with_turn_id(self.turn_id.as_deref().map(Arc::from))
         .with_instruction_revision(self.instruction_revision)
         .with_host_context(self.host_context.as_deref().map(Arc::from))
         .with_tool_settings(self.tool_settings)
+        .with_deferred_output(self.deferred_output)
     }
 }
 
@@ -159,6 +181,8 @@ pub struct HandEnvironment {
     pub shell: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_repository: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_status: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -445,6 +469,9 @@ pub enum RemoteOperation {
         reason: String,
     },
     HostInfo,
+    Peer {
+        operation: PeerOperation,
+    },
 }
 
 fn unsaved(issue: String) -> CodeModeHostError {
@@ -485,6 +512,19 @@ pub trait RemoteTransport: Send + Sync + 'static {
         Box::pin(async move {
             barrier.settle().await.map_err(unsaved)?;
             self.call(operation).await
+        })
+    }
+    fn call_output(
+        &self,
+        operation: RemoteOperation,
+        barrier: Option<Arc<dyn RemoteBarrier>>,
+    ) -> HostFuture<'_, Result<ToolOutput, CodeModeHostError>> {
+        Box::pin(async move {
+            let value = match barrier {
+                Some(barrier) => self.call_after(operation, barrier).await?,
+                None => self.call(operation).await?,
+            };
+            output_from_wire(value)
         })
     }
     fn recover<'a>(
@@ -531,6 +571,12 @@ impl RemoteCodeModeHost {
             job_notices: false,
             barrier: None,
         }
+    }
+
+    #[must_use]
+    pub const fn job_notices(mut self, enabled: bool) -> Self {
+        self.job_notices = enabled;
+        self
     }
 
     #[must_use]
@@ -743,6 +789,13 @@ impl CodeModeHost for RemoteCodeModeHost {
                 .map_err(|issue| CodeModeHostError::new(format!("hand permission: {issue}")))
         })
     }
+    fn peer(&self, operation: PeerOperation) -> HostFuture<'_, Result<Value, CodeModeHostError>> {
+        Box::pin(async move {
+            self.transport
+                .call(RemoteOperation::Peer { operation })
+                .await
+        })
+    }
     fn supports_cells(&self) -> bool {
         true
     }
@@ -788,6 +841,9 @@ impl CodeModeHost for RemoteCodeModeHost {
     ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
         Box::pin(async move {
             let selected_tools = self.selected_tools(context.session_id())?;
+            if let Some(gate) = context.cell_gate() {
+                gate.gate().await.map_err(CodeModeHostError::unsent)?;
+            }
             let operation = RemoteOperation::Execute {
                 source: source.into(),
                 context: RemoteContext::from_context(context),
@@ -886,8 +942,62 @@ impl CodeModeHost for RemoteCodeModeHost {
         })
     }
     fn route_hands(&self, name: &str, hands: Arc<dyn HandCalls>) {
+        struct Origin {
+            here: Arc<str>,
+            hands: Arc<dyn HandCalls>,
+        }
+        impl HandCalls for Origin {
+            fn here(&self, hand: &str) -> bool {
+                self.hands.here(hand)
+            }
+            fn auto(&self, tool: &str) -> bool {
+                self.hands.auto(tool)
+            }
+            fn call<'a>(
+                &'a self,
+                hand: &'a str,
+                name: &'a str,
+                input: Value,
+                context: ToolContext<'a>,
+            ) -> HostFuture<'a, ToolOutput> {
+                self.hands.call(hand, name, input, context)
+            }
+            fn recover<'a>(
+                &'a self,
+                hand: &'a str,
+                context: ToolContext<'a>,
+            ) -> HostFuture<'a, Option<ToolOutput>> {
+                self.hands.recover(hand, context)
+            }
+            fn call_once<'a>(
+                &'a self,
+                hand: &'a str,
+                name: &'a str,
+                input: Value,
+                context: ToolContext<'a>,
+            ) -> HostFuture<'a, ToolOutput> {
+                self.hands.call_once(hand, name, input, context)
+            }
+            fn copy<'a>(
+                &'a self,
+                from_hand: Option<&'a str>,
+                from_path: &'a str,
+                to_hand: Option<&'a str>,
+                to_path: &'a str,
+                context: ToolContext<'a>,
+            ) -> HostFuture<'a, ToolOutput> {
+                self.hands.copy(
+                    from_hand.or(Some(self.here.as_ref())),
+                    from_path,
+                    to_hand.or(Some(self.here.as_ref())),
+                    to_path,
+                    context,
+                )
+            }
+        }
+        let here: Arc<str> = Arc::from(name);
         self.hand.set(Some(name.into()));
-        self.transport.route_hands(hands);
+        self.transport.route_hands(Arc::new(Origin { here, hands }));
     }
     fn begin_turn(&self, session_id: &str) {
         if let Err(error) = self.transport.notify(RemoteOperation::BeginTurn {
@@ -1036,7 +1146,8 @@ fn attach_output_schemas(value: &mut Value, definition: &ToolDefinition) {
         }
         ToolDefinition::Function { .. }
         | ToolDefinition::Custom { .. }
-        | ToolDefinition::ToolSearch { .. } => {}
+        | ToolDefinition::ToolSearch { .. }
+        | ToolDefinition::WebSearch { .. } => {}
     }
 }
 
@@ -1081,17 +1192,9 @@ pub enum RemoteFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_frame_bytes: Option<usize>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        compact: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        output_prefix: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         resumable: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        answers: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        asks: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        shared_images: bool,
+        extend_yield: bool,
     },
     Reply {
         id: u64,
@@ -1109,14 +1212,6 @@ pub enum RemoteFrame {
         context: RemoteContext,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hand: Option<String>,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        compact: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        output_prefix: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        answers: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        asked: bool,
     },
     CallbackCancel {
         id: u64,
@@ -1286,15 +1381,30 @@ impl TryFrom<RemoteFrame> for RemoteCatalog {
 }
 
 pub fn nested(call: &NestedToolCall) -> Value {
-    json!({"call_id":call.call_id,"name":call.name,"input":call.input,"output":call.output,"structured_result":call.structured_result,"success":call.success,"started_after_ns":call.started_after_ns,"duration_ns":call.duration_ns,"metadata":call.metadata})
+    let mut object = json!({"call_id":call.call_id,"name":call.name,"input":call.input,"output":call.output,"structured_result":call.structured_result,"success":call.success,"started_after_ns":call.started_after_ns,"duration_ns":call.duration_ns,"metadata":call.metadata});
+    if call.settled_after_script
+        && let Some(map) = object.as_object_mut()
+    {
+        map.insert("settled_after_script".into(), Value::Bool(true));
+    }
+    object
 }
 pub fn execution_to_wire(value: CodeModeExecution) -> Value {
-    json!({"cell":value.cell,"output":value.output,"success":value.success,"nested_calls":value.nested_calls.iter().map(nested).collect::<Vec<_>>(),"notifications":value.notifications.iter().map(|n| json!({"call_id":n.call_id,"text":n.text})).collect::<Vec<_>>()})
+    let mut object = json!({"cell":value.cell,"output":value.output,"success":value.success,"nested_calls":value.nested_calls.iter().map(nested).collect::<Vec<_>>(),"notifications":value.notifications.iter().map(|n| json!({"call_id":n.call_id,"text":n.text})).collect::<Vec<_>>()});
+    if value.truncated
+        && let Some(map) = object.as_object_mut()
+    {
+        map.insert("truncated".into(), Value::Bool(true));
+    }
+    object
 }
 pub fn deliver_update(
     observer: &mut dyn CodeModeObserver,
     value: Value,
 ) -> Result<(), CodeModeHostError> {
+    if value.get("await_ms").is_some() {
+        return Ok(());
+    }
     if let Some(call) = value.get("completed") {
         let call: NestedToolCall = serde_json::from_value(call.clone())
             .map_err(|error| CodeModeHostError::new(error.to_string()))?;

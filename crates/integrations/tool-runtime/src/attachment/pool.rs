@@ -1,6 +1,7 @@
 use super::{
     AttachmentError, AttachmentTarget, RemoteMode, RemoteRunner, RunnerConnection,
-    host::DialedSocket, routing::Route,
+    catalog_wait_error, dial_upgrade_error, host::DialedSocket, routing::Route,
+    websocket_upgrade_error,
 };
 use crate::{
     embedded::CodeModeHost,
@@ -36,6 +37,7 @@ pub struct Runner {
     named: bool,
     mode: RemoteMode,
     timeout: Option<Duration>,
+    connect_within: Option<Duration>,
     workspace: Option<PathBuf>,
 }
 
@@ -86,6 +88,7 @@ impl Runner {
             named: false,
             mode: RemoteMode::Alongside,
             timeout: None,
+            connect_within: None,
             workspace: None,
         }
     }
@@ -110,6 +113,10 @@ impl Runner {
         self.timeout = Some(timeout);
         self
     }
+    pub const fn connect_within(mut self, limit: Duration) -> Self {
+        self.connect_within = Some(limit);
+        self
+    }
 }
 impl fmt::Debug for Runner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -128,6 +135,7 @@ pub struct RunnerServerConfig {
     timeout: Option<Duration>,
     mode: RemoteMode,
     workspace: Option<PathBuf>,
+    session: Option<String>,
 }
 impl RunnerServerConfig {
     pub fn workspace(mut self, workspace: impl Into<PathBuf>) -> Self {
@@ -168,10 +176,15 @@ impl RunnerServerConfig {
             timeout: None,
             workspace: None,
             mode: RemoteMode::Alongside,
+            session: None,
         }
     }
     pub fn token(mut self, token: impl Into<String>) -> Self {
         self.token = Some(token.into());
+        self
+    }
+    pub fn session(mut self, session_id: impl Into<String>) -> Self {
+        self.session = Some(session_id.into());
         self
     }
     pub const fn alongside(mut self) -> Self {
@@ -561,12 +574,17 @@ impl RunnerPool {
             .state
             .read(|state| validate_registration(state, &config.name, config.mode))?;
         let target = AttachmentTarget::new(&config.endpoint, config.token.clone())?;
-        let (socket, first) = dial(&target).await?;
+        let (socket, first, decoder) = dial(&target, &config.name).await?;
         if code_mode_catalog(&first) {
-            let transport =
-                SocketTransport::established(socket, first, SocketPolicy::runner(), config.timeout)
-                    .await
-                    .map_err(|failure| AttachmentError::Catalog(failure.to_string().into()))?;
+            let transport = SocketTransport::established(
+                socket,
+                first,
+                decoder,
+                SocketPolicy::runner(),
+                config.timeout,
+            )
+            .await
+            .map_err(|failure| AttachmentError::Catalog(failure.to_string().into()))?;
             let name = match transport.name() {
                 Some(advertised) if !config.named => {
                     self.inner
@@ -1037,8 +1055,11 @@ impl RunnerPool {
             ));
             let inner = Arc::new(ServerInner {
                 endpoint,
+                address: address.to_string(),
                 token,
                 supplied,
+                timeout: config.timeout,
+                session: config.session,
                 cancel,
                 task: Slot::new(Some(task)),
                 pool: Arc::downgrade(&self.inner),
@@ -1098,6 +1119,8 @@ async fn supervise(
 ) {
     let mut backoff = super::INITIAL_TRANSPORT_BACKOFF;
     let mut reported = false;
+    let began = nanocode_platform::now();
+    let mut connected = false;
     let started = |outcome| {
         if receipt.borrow().is_none() {
             receipt.send_replace(Some(outcome));
@@ -1114,6 +1137,7 @@ async fn supervise(
         match pool_handle.connect_detected(config.clone()).await {
             Ok(handle) => {
                 started(Ok(()));
+                connected = true;
                 backoff = super::INITIAL_TRANSPORT_BACKOFF;
                 reported = false;
                 let HandleKind::CodeMode { .. } = handle.kind else {
@@ -1148,13 +1172,46 @@ async fn supervise(
                 }
             }
             Err(failure @ (AttachmentError::Transport(_) | AttachmentError::Timeout { .. })) => {
+                let remaining = match config.connect_within {
+                    Some(limit) if !connected => {
+                        let spent = nanocode_platform::now().duration_since(began);
+                        if spent >= limit {
+                            let failure = AttachmentError::Transport(
+                                format!(
+                                    "runner did not connect within {} ms: {failure}",
+                                    limit.as_millis()
+                                )
+                                .into(),
+                            );
+                            pool_handle.report_failure(config.name.clone(), failure.to_string());
+                            if config.mode == RemoteMode::Replace {
+                                pool_handle.inner.code_mode.await_replacement(false);
+                            }
+                            started(Err(failure));
+                            return;
+                        }
+                        Some(limit - spent)
+                    }
+                    _ => None,
+                };
+                let delay = super::reconnect_delay(&mut backoff);
+                let delay = remaining.map_or(delay, |remaining| delay.min(remaining));
+                let delay_ms = delay.as_millis();
+                nanocode_trace::warn!(target: "nanocode_code_mode::attachment",
+                    runner = config.name, error = %failure, reconnect_delay_ms = delay_ms,
+                    "runner connection attempt failed");
                 if !reported {
-                    pool_handle.report_failure(config.name.clone(), failure.to_string());
+                    pool_handle.report_failure(
+                        config.name.clone(),
+                        format!("{failure}. Retrying in {delay_ms} ms"),
+                    );
                     reported = true;
                 }
-                started(Ok(()));
+                if remaining.is_none() {
+                    started(Ok(()));
+                }
                 drop(pool_handle);
-                nanocode_platform::sleep(super::reconnect_delay(&mut backoff)).await;
+                nanocode_platform::sleep(delay).await;
             }
             Err(failure) => {
                 pool_handle.report_failure(config.name.clone(), failure.to_string());
@@ -1204,54 +1261,94 @@ fn executor_monitor(
     })
     .abort_handle()
 }
-async fn dial(target: &AttachmentTarget) -> Result<(DialedSocket, String), AttachmentError> {
+async fn dial(
+    target: &AttachmentTarget,
+    name: &str,
+) -> Result<(DialedSocket, String, Option<crate::remote::WireDecoder>), AttachmentError> {
     use nanocode_websocket::IntoClientRequest;
     let mut request = target
         .endpoint()
         .as_str()
         .into_client_request()
-        .map_err(error)?;
+        .map_err(websocket_upgrade_error)?;
     let mut authorization =
         nanocode_http::types::HeaderValue::from_str(&format!("Bearer {}", target.bearer()))
-            .map_err(error)?;
+            .map_err(|failure| error(format!("encoding runner bearer credential: {failure}")))?;
     authorization.set_sensitive(true);
     request
         .headers_mut()
         .insert(nanocode_http::types::header::AUTHORIZATION, authorization);
+    request.headers_mut().insert(
+        crate::remote::WIRE_HEADER,
+        nanocode_http::types::HeaderValue::from_static(crate::remote::WIRE_ZSTD_STREAM),
+    );
     let connector = super::driver::tls_connector(&request)
         .await
-        .map_err(error)?;
-    let (mut socket, _) = nanocode_platform::timeout(
+        .map_err(|failure| error(format!("preparing TLS for runner WebSocket: {failure}")))?;
+    let (mut socket, response) = nanocode_platform::timeout(
         super::driver::HANDSHAKE_TIMEOUT,
         nanocode_websocket::connect_async_tls_with_config(request, None, true, connector),
     )
     .await
-    .map_err(error)?
-    .map_err(|failure| match failure {
-        nanocode_websocket::Error::Http(response)
-            if matches!(response.status().as_u16(), 401 | 403) =>
-        {
-            AttachmentError::Authentication("runner rejected the bearer credential".into())
-        }
-        failure => error(failure),
-    })?;
-    let first =
-        nanocode_platform::timeout(super::driver::HANDSHAKE_TIMEOUT, first_text(&mut socket))
-            .await
-            .map_err(error)??;
-    Ok((socket, first))
+    .map_err(websocket_upgrade_error)?
+    .map_err(dial_upgrade_error)?;
+    let mut decoder = (crate::remote::negotiate_wire(
+        response
+            .headers()
+            .get(crate::remote::WIRE_HEADER)
+            .and_then(|value| value.to_str().ok()),
+    ) == Some(crate::remote::WIRE_ZSTD_STREAM))
+    .then(|| crate::remote::WireDecoder::new(SocketPolicy::runner().max_frame_bytes));
+    nanocode_trace::debug!(target: "nanocode_code_mode::attachment",
+        runner = name, "waiting for runner catalog after WebSocket upgrade");
+    let first = wait_for_catalog(&mut socket, decoder.as_mut()).await?;
+    Ok((socket, first, decoder))
 }
-async fn first_text<S>(
+async fn wait_for_catalog<S>(
     socket: &mut nanocode_websocket::WebSocketStream<S>,
+    decoder: Option<&mut crate::remote::WireDecoder>,
+) -> Result<String, AttachmentError>
+where
+    S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unpin,
+{
+    nanocode_platform::timeout(
+        super::driver::HANDSHAKE_TIMEOUT,
+        first_catalog(socket, decoder),
+    )
+    .await
+    .map_err(catalog_wait_error)?
+}
+
+async fn first_catalog<S>(
+    socket: &mut nanocode_websocket::WebSocketStream<S>,
+    mut decoder: Option<&mut crate::remote::WireDecoder>,
 ) -> Result<String, AttachmentError>
 where
     S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unpin,
 {
     while let Some(message) = socket.next().await {
-        match message.map_err(error)? {
-            Message::Text(text) => return Ok(text.to_string()),
-            Message::Binary(_) => return Err(error("runner sent a binary frame")),
-            Message::Close(_) => break,
+        match message.map_err(catalog_wait_error)? {
+            Message::Text(text) if decoder.is_none() => return Ok(text.to_string()),
+            Message::Binary(bytes) if decoder.is_some() => {
+                let frames = decoder
+                    .as_mut()
+                    .expect("decoder present")
+                    .decode(&bytes)
+                    .map_err(catalog_wait_error)?;
+                if let Some(first) = frames.into_iter().next() {
+                    return Ok(first);
+                }
+            }
+            Message::Binary(_) | Message::Text(_) => {
+                return Err(catalog_wait_error("runner sent unexpected frame type"));
+            }
+            Message::Close(Some(frame)) => {
+                return Err(error(format!(
+                    "runner closed before publishing its catalog (WebSocket close code {})",
+                    frame.code
+                )));
+            }
+            Message::Close(None) => break,
             _ => {}
         }
     }
@@ -1265,18 +1362,21 @@ fn code_mode_catalog(first: &str) -> bool {
 }
 const UNNAMED_EXECUTOR: &str = "executor";
 const DUPLICATE_EXECUTOR: &str = "another runner already uses this name; pass a different --name";
+#[allow(clippy::too_many_arguments)]
 async fn incoming_executor(
     socket: nanocode_websocket::WebSocketStream<TcpStream>,
     first: String,
+    decoder: Option<crate::remote::WireDecoder>,
     pool: Weak<PoolInner>,
     endpoint: String,
     timeout: Option<Duration>,
     mode: RemoteMode,
     workspace: Option<PathBuf>,
 ) -> Result<(), AttachmentError> {
-    let transport = SocketTransport::established(socket, first, SocketPolicy::runner(), timeout)
-        .await
-        .map_err(|failure| AttachmentError::Catalog(failure.to_string().into()))?;
+    let transport =
+        SocketTransport::established(socket, first, decoder, SocketPolicy::runner(), timeout)
+            .await
+            .map_err(|failure| AttachmentError::Catalog(failure.to_string().into()))?;
     let name = transport.name().unwrap_or(UNNAMED_EXECUTOR).to_owned();
     let pool = RunnerPool {
         inner: pool.upgrade().ok_or(AttachmentError::Closed)?,
@@ -1396,8 +1496,11 @@ pub struct RunnerServer {
 }
 struct ServerInner {
     endpoint: String,
+    address: String,
     token: String,
     supplied: bool,
+    timeout: Option<Duration>,
+    session: Option<String>,
     cancel: Arc<Signal>,
     task: Slot<JoinHandle<()>>,
     pool: Weak<PoolInner>,
@@ -1421,6 +1524,18 @@ impl RunnerServer {
     /// Whether the token came from the caller's configuration rather than being generated.
     pub fn token_supplied(&self) -> bool {
         self.inner.supplied
+    }
+    pub fn address(&self) -> &str {
+        &self.inner.address
+    }
+    pub fn mode(&self) -> RemoteMode {
+        self.inner.mode
+    }
+    pub fn call_timeout(&self) -> Option<Duration> {
+        self.inner.timeout
+    }
+    pub fn session(&self) -> Option<&str> {
+        self.inner.session.as_deref()
     }
     pub fn stop<'call>(
         &'call self,
@@ -1476,11 +1591,11 @@ async fn accept(
             _ = cancel.wait() => { connections.shutdown().await; return },
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
             accepted = listener.accept() => match accepted {
-                Ok((socket, _)) => {
+                Ok((socket, peer)) => {
                     let pool = pool.clone(); let token = token.clone(); let endpoint = endpoint.clone(); let workspace = workspace.clone();
                     nanocode_platform::spawn_joined(&mut connections, async move {
                         if let Err(error) = incoming(socket, pool.clone(), token, endpoint, timeout, mode, workspace).await {
-                            nanocode_trace::warn!(target: "nanocode_code_mode::attachment", %error, "runner listener connection failed");
+                            nanocode_trace::warn!(target: "nanocode_code_mode::attachment", %peer, %error, "runner listener connection failed");
                             if let Some(pool) = pool.upgrade() { pool.emit(RunnerEvent::Failed { name: String::new(), error: error.to_string() }); }
                         }
                     });
@@ -1500,6 +1615,7 @@ async fn incoming(
     workspace: Option<PathBuf>,
 ) -> Result<(), AttachmentError> {
     let refused = std::sync::atomic::AtomicBool::new(false);
+    let compressed = std::sync::atomic::AtomicBool::new(false);
     let authenticate = |request: &Request, mut response: Response| {
         let bearer = request
             .headers()
@@ -1525,6 +1641,19 @@ async fn incoming(
             );
         }
         if bearer.or(protocol) == Some(token.as_str()) {
+            if crate::remote::negotiate_wire(
+                request
+                    .headers()
+                    .get(crate::remote::WIRE_HEADER)
+                    .and_then(|value| value.to_str().ok()),
+            ) == Some(crate::remote::WIRE_ZSTD_STREAM)
+            {
+                response.headers_mut().insert(
+                    crate::remote::WIRE_HEADER,
+                    nanocode_http::types::HeaderValue::from_static(crate::remote::WIRE_ZSTD_STREAM),
+                );
+                compressed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             Ok(response)
         } else if bearer.is_none() && protocol.is_some() {
             refused.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1540,8 +1669,15 @@ async fn incoming(
         nanocode_websocket::accept_hdr_async(stream, authenticate),
     )
     .await
-    .map_err(error)?
-    .map_err(error)?;
+    .map_err(websocket_upgrade_error)?
+    .map_err(|failure| match &failure {
+        nanocode_websocket::Error::Http(response)
+            if response.status() == nanocode_http::types::StatusCode::UNAUTHORIZED =>
+        {
+            error(format!("runner authentication failed: {failure}"))
+        }
+        _ => websocket_upgrade_error(failure),
+    })?;
     if refused.load(std::sync::atomic::Ordering::Relaxed) {
         let close = nanocode_websocket::CloseFrame {
             code: nanocode_websocket::CloseCode::Policy,
@@ -1551,15 +1687,22 @@ async fn incoming(
             nanocode_platform::timeout(super::driver::HANDSHAKE_TIMEOUT, socket.close(Some(close)))
                 .await;
         return Err(AttachmentError::Authentication(
-            "invalid runner credential".into(),
+            format!(
+                "invalid runner credential (WebSocket close code {})",
+                CloseCode::Policy
+            )
+            .into(),
         ));
     }
-    let first =
-        nanocode_platform::timeout(super::driver::HANDSHAKE_TIMEOUT, first_text(&mut socket))
-            .await
-            .map_err(error)??;
+    let mut decoder = compressed
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .then(|| crate::remote::WireDecoder::new(SocketPolicy::runner().max_frame_bytes));
+    let first = wait_for_catalog(&mut socket, decoder.as_mut()).await?;
     if code_mode_catalog(&first) {
-        return incoming_executor(socket, first, pool, endpoint, timeout, mode, workspace).await;
+        return incoming_executor(
+            socket, first, decoder, pool, endpoint, timeout, mode, workspace,
+        )
+        .await;
     }
     let mut frames = socket
         .with(|text: String| future::ready(Ok::<_, nanocode_websocket::Error>(Message::text(text))))

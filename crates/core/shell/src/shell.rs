@@ -22,15 +22,12 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-fn with_host(bundled: &[UtilEntry]) -> Vec<UtilEntry> {
+fn with_host(bundled: &[UtilEntry], git: Option<UtilEntry>) -> Vec<UtilEntry> {
     let mut all: Vec<UtilEntry> = bundled
         .iter()
-        .map(|entry| {
-            if entry.names == crate::net::GIT.names {
-                crate::net::GIT
-            } else {
-                *entry
-            }
+        .map(|entry| match git {
+            Some(git) if entry.names == git.names => git,
+            _ => *entry,
         })
         .collect();
     all.extend_from_slice(psh_utils::HOST_FACTS);
@@ -40,12 +37,12 @@ fn with_host(bundled: &[UtilEntry]) -> Vec<UtilEntry> {
 
 fn utilities() -> &'static [UtilEntry] {
     static ALL: OnceLock<Vec<UtilEntry>> = OnceLock::new();
-    ALL.get_or_init(|| with_host(psh_utils::REGISTRY))
+    ALL.get_or_init(|| with_host(psh_utils::REGISTRY, Some(crate::net::GIT)))
 }
 
 fn utilities_without_git() -> &'static [UtilEntry] {
     static ALL: OnceLock<Vec<UtilEntry>> = OnceLock::new();
-    ALL.get_or_init(|| with_host(psh_utils::WITHOUT_GIT))
+    ALL.get_or_init(|| with_host(psh_utils::WITHOUT_GIT, None))
 }
 
 #[must_use]
@@ -70,11 +67,13 @@ pub struct Limits {
     pub file: u64,
     pub operations: u64,
     pub depth: u32,
+    pub memory: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Limit {
     Fuel,
+    Memory,
     Missing,
     Operations,
 }
@@ -237,6 +236,7 @@ impl Shell {
             answers,
             unanswered: RefCell::new(None),
             control: OnceCell::new(),
+            memory: OnceCell::new(),
             spawned: Cell::new(0),
             without: without.clone(),
             children: Cell::new(0),
@@ -256,6 +256,7 @@ impl Shell {
         engine.stdout = Some(stdout.clone() as Rc<dyn HostFile>);
         engine.stderr = Some(stderr.clone() as Rc<dyn HostFile>);
         engine.max_depth = config.limits.depth;
+        engine.max_memory = config.limits.memory;
         engine.utilities = UtilPolicy {
             entries: utilities,
             sandbox: true,
@@ -265,6 +266,7 @@ impl Shell {
         };
         let engine = psh_engine::Shell::new(engine);
         let _ = vfs.control.set(engine.control());
+        let _ = vfs.memory.set(engine.memory());
         Self {
             engine,
             vfs,
@@ -350,7 +352,12 @@ impl Shell {
         self.vfs.slice.set(budget);
         let _stepping = Stepping::with(self.network.clone());
         match self.engine.step(slice) {
-            psh_engine::Step::Done(status) => Step::Done(Box::new(self.ran(status))),
+            psh_engine::Step::Done(status) => {
+                if self.engine.control().exceeded() {
+                    self.vfs.refuse(Limit::Memory);
+                }
+                Step::Done(Box::new(self.ran(status)))
+            }
             psh_engine::Step::Blocked => Step::Blocked,
             psh_engine::Step::Yield => Step::Yield,
             psh_engine::Step::Idle => Step::Idle,

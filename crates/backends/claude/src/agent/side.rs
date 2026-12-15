@@ -142,8 +142,37 @@ impl State {
         Ok(claude_transcript(&snapshot.conversation.packed_messages()))
     }
 
-    pub(super) fn publish_side_view(&self, messages: Option<Arc<[HistoryMessage]>>) {
-        self.side_view.set(messages);
+    pub(super) fn clear_side_view(&self) {
+        self.keep_side_spare(self.side_view.set(None));
+    }
+
+    pub(super) fn publish_side_view(
+        &self,
+        pending: &super::history::History,
+        assistant: Option<&HistoryMessage>,
+    ) {
+        let mut spares = self.side_spares.take().unwrap_or_default();
+        let spare = spares.pop();
+        self.side_spares.put(spares);
+        let mut view = spare
+            .and_then(|spare| Arc::try_unwrap(spare).ok())
+            .unwrap_or_default();
+        view.refill(pending);
+        view.extend(assistant.cloned());
+        assert_eq!(
+            view.len(),
+            pending.len() + usize::from(assistant.is_some()),
+            "a side view holds the pending history and the answer"
+        );
+        self.keep_side_spare(self.side_view.set(Some(Arc::new(view))));
+    }
+
+    fn keep_side_spare(&self, previous: Arc<Option<Arc<super::history::History>>>) {
+        if let Some(view) = Arc::try_unwrap(previous).ok().flatten() {
+            let mut spares = self.side_spares.take().unwrap_or_default();
+            spares.push(view);
+            self.side_spares.put(spares);
+        }
     }
 
     pub(super) fn publish_side_request(
@@ -182,7 +211,12 @@ impl State {
         if let Some(Some(messages)) = live {
             return Ok(messages.to_vec());
         }
-        Ok(self.latest_boundary().await?.conversation.packed_messages())
+        Ok(self
+            .latest_boundary()
+            .await?
+            .conversation
+            .packed_messages()
+            .into_vec())
     }
 }
 
@@ -198,8 +232,16 @@ impl State {
         if let (Some(control), Some((message, block))) =
             (template.cache_control.clone(), breakpoint)
         {
+            let subscription = wire_profile
+                .as_ref()
+                .map_or_else(
+                    || self.client.wire_profile(),
+                    crate::FrozenWireProfile::view,
+                )
+                .uses_subscription()
+                && !crate::openai_responses::is_openai_model(&template.model);
             template
-                .cache_system_prefix_with(&messages)
+                .cache_system_prefix_for(&messages, subscription)
                 .map_err(provider_error)?;
             template.cache_control = None;
             messages[message].make_mut().content[block]
@@ -225,6 +267,7 @@ impl State {
                     journal: None,
                     threaded: false,
                     preempt: None,
+                    stamp: None,
                 },
             )
             .await

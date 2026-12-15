@@ -44,10 +44,12 @@ pub use events::{AgentEventKind, EventError, monotonic_now_ns};
 
 #[doc(hidden)]
 pub use openai::ModelConfig;
+#[doc(hidden)]
+pub use openai::PersistentTurnBudget;
 
 pub use openai::OpenAiError;
 
-pub use openai::CyberAccessProgram;
+pub use openai::{CyberAccessProgram, PromptCacheRetention, PromptCacheTtl};
 
 #[doc(hidden)]
 pub use pricing::{CostStatus, EstimatedUsdCost};
@@ -116,14 +118,18 @@ pub mod __private {
             },
         },
         tower::attempt::{ResponsesAttemptFactory, TransportFallback},
+        tower::stream::{decode_incomplete_end_turn_for_sim, final_message_for_sim},
     };
 
     pub mod compaction {
         pub use crate::client::session::compaction::{
-            auto_compact_token_limit, context_window_compact_token_limit, install_history,
-            local_trigger, remote_compaction, trigger, trim_tool_outputs_to_fit_context_window,
+            SUMMARIZATION_PROMPT, auto_compact_token_limit, context_window_compact_token_limit,
+            default_auto_compact_token_limit, install_history, local_trigger, remote_compaction,
+            trigger, trigger_for, trim_tool_outputs_to_fit_context_window,
         };
     }
 }
 
 pub use nanocode_types::*;
+
+pub const COMPACT_PROMPT: &str = include_str!("../prompts/compact.md");

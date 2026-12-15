@@ -33,24 +33,46 @@ pub const STEP_MS_MAX: u64 = 3_000;
 pub const CRASHES_MAX: u64 = 4;
 pub const CRASH_HORIZON_MS: u64 = 120_000;
 pub const RECOVERY_DELAY: Duration = Duration::from_secs(5);
+const CANCEL_HOLD: Duration = Duration::from_secs(30);
+const CANCEL_HOLD_POLL: Duration = Duration::from_millis(50);
 pub const KILL_AFTER_MS_MAX: u64 = 10_000;
 const QUEUED_SPAWNS_PPM: u64 = 500_000;
+const VOLATILE_PPM: u64 = 250_000;
 const SPAWN_PPM: u64 = 500_000;
 const MESSAGE_PPM: u64 = 500_000;
 const MESSAGE_PEERS: usize = 2;
 const OUTPUT_BUDGET: usize = 16_384;
+const CODEX_CHILD_MODEL: &str = "gpt-6-luna";
+const RESUME_MESSAGE: &str =
+    "The sub-agent runtime restarted while your previous turn was running.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChildMutation {
     None,
     AcksEarly,
     AdoptsTurn,
+    CrossFamilyStaysNative,
     ForgetsNotice,
     ForgetsSpawns,
     RegionKeepsStale,
     RegionSkipsClear,
     RespawnsFresh,
     SettlesLazily,
+    DeliveryFresh,
+    CancelUnretried,
+    ConversationClaimed,
+    ResumeMessaged,
+    TreeUnreopened,
+    RemoteCallsUnlogged,
+    RemoteSendsUnlogged,
+    QueuedSpawnUnlogged,
+    SettleUnlogged,
+    DispatchUnlogged,
+    DropUnlogged,
+    LastOutputDropped,
+    RemoteCallsUnread,
+    CutRerun,
+    CutUnlogged,
 }
 
 impl ChildMutation {
@@ -58,12 +80,28 @@ impl ChildMutation {
         match name {
             "child-acks-early" => Some(Self::AcksEarly),
             "child-adopts-turn" => Some(Self::AdoptsTurn),
+            "cross-family-stays-native" => Some(Self::CrossFamilyStaysNative),
             "child-forgets-notice" => Some(Self::ForgetsNotice),
             "coordinator-forgets-spawns" => Some(Self::ForgetsSpawns),
             "region-keeps-stale" => Some(Self::RegionKeepsStale),
             "region-skips-clear" => Some(Self::RegionSkipsClear),
             "child-respawns-fresh" => Some(Self::RespawnsFresh),
             "child-settles-lazily" => Some(Self::SettlesLazily),
+            "child-delivery-fresh" => Some(Self::DeliveryFresh),
+            "child-cancel-unretried" => Some(Self::CancelUnretried),
+            "child-conversation-claimed" => Some(Self::ConversationClaimed),
+            "child-resume-messaged" => Some(Self::ResumeMessaged),
+            "child-tree-unreopened" => Some(Self::TreeUnreopened),
+            "child-remote-calls-unlogged" => Some(Self::RemoteCallsUnlogged),
+            "child-remote-sends-unlogged" => Some(Self::RemoteSendsUnlogged),
+            "child-queued-spawn-unlogged" => Some(Self::QueuedSpawnUnlogged),
+            "child-settle-unlogged" => Some(Self::SettleUnlogged),
+            "child-dispatch-unlogged" => Some(Self::DispatchUnlogged),
+            "child-drop-unlogged" => Some(Self::DropUnlogged),
+            "child-last-output-dropped" => Some(Self::LastOutputDropped),
+            "child-remote-calls-unread" => Some(Self::RemoteCallsUnread),
+            "child-cut-rerun" => Some(Self::CutRerun),
+            "child-cut-unlogged" => Some(Self::CutUnlogged),
             _ => None,
         }
     }
@@ -73,16 +111,32 @@ impl ChildMutation {
             Self::None => "none",
             Self::AcksEarly => "child-acks-early",
             Self::AdoptsTurn => "child-adopts-turn",
+            Self::CrossFamilyStaysNative => "cross-family-stays-native",
             Self::ForgetsNotice => "child-forgets-notice",
             Self::ForgetsSpawns => "coordinator-forgets-spawns",
             Self::RegionKeepsStale => "region-keeps-stale",
             Self::RegionSkipsClear => "region-skips-clear",
             Self::RespawnsFresh => "child-respawns-fresh",
             Self::SettlesLazily => "child-settles-lazily",
+            Self::DeliveryFresh => "child-delivery-fresh",
+            Self::CancelUnretried => "child-cancel-unretried",
+            Self::ConversationClaimed => "child-conversation-claimed",
+            Self::ResumeMessaged => "child-resume-messaged",
+            Self::TreeUnreopened => "child-tree-unreopened",
+            Self::RemoteCallsUnlogged => "child-remote-calls-unlogged",
+            Self::RemoteSendsUnlogged => "child-remote-sends-unlogged",
+            Self::QueuedSpawnUnlogged => "child-queued-spawn-unlogged",
+            Self::SettleUnlogged => "child-settle-unlogged",
+            Self::DispatchUnlogged => "child-dispatch-unlogged",
+            Self::DropUnlogged => "child-drop-unlogged",
+            Self::LastOutputDropped => "child-last-output-dropped",
+            Self::RemoteCallsUnread => "child-remote-calls-unread",
+            Self::CutRerun => "child-cut-rerun",
+            Self::CutUnlogged => "child-cut-unlogged",
         }
     }
 
-    pub const NAMES: &'static str = "child-acks-early|child-adopts-turn|child-forgets-notice|child-respawns-fresh|child-settles-lazily|coordinator-forgets-spawns|region-keeps-stale|region-skips-clear";
+    pub const NAMES: &'static str = "child-acks-early|child-adopts-turn|child-cancel-unretried|child-conversation-claimed|child-cut-rerun|child-cut-unlogged|child-delivery-fresh|child-dispatch-unlogged|child-drop-unlogged|child-forgets-notice|child-last-output-dropped|child-queued-spawn-unlogged|child-remote-calls-unlogged|child-remote-calls-unread|child-remote-sends-unlogged|child-respawns-fresh|child-resume-messaged|child-settle-unlogged|child-settles-lazily|child-tree-unreopened|coordinator-forgets-spawns|cross-family-stays-native|region-keeps-stale|region-skips-clear";
 }
 
 #[derive(Clone, Debug)]
@@ -94,6 +148,8 @@ pub struct ChildFaults {
     pub crashes: Vec<u64>,
     pub kill_after: Duration,
     pub queued_spawns: bool,
+    pub cancel_unsent_once: bool,
+    pub volatile: bool,
 }
 
 impl ChildFaults {
@@ -107,6 +163,7 @@ impl ChildFaults {
             .collect();
         crashes.sort_unstable();
         let queued_spawns = Rng::derive(seed, "child-queued-spawns").chance(QUEUED_SPAWNS_PPM);
+        let volatile = Rng::derive(seed, "child-volatile").chance(VOLATILE_PPM);
         if calm || rng.chance(CALM_PPM) {
             return Self {
                 unsent_ppm: 0,
@@ -116,6 +173,8 @@ impl ChildFaults {
                 crashes,
                 kill_after,
                 queued_spawns,
+                cancel_unsent_once: false,
+                volatile,
             };
         }
         Self {
@@ -126,6 +185,17 @@ impl ChildFaults {
             crashes,
             kill_after,
             queued_spawns,
+            cancel_unsent_once: false,
+            volatile,
+        }
+    }
+
+    pub fn cancel_unsent_once(seed: u64) -> Self {
+        Self {
+            crashes: Vec::new(),
+            cancel_unsent_once: true,
+            volatile: false,
+            ..Self::of(seed, true)
         }
     }
 
@@ -182,6 +252,7 @@ struct Child {
     aliases: BTreeMap<String, String>,
     received: Vec<String>,
     steers: BTreeSet<String>,
+    deliveries: BTreeMap<String, String>,
 }
 
 impl Child {
@@ -222,6 +293,47 @@ impl Child {
 struct Disk {
     children: BTreeMap<Arc<str>, Child>,
     accepted: Vec<(String, String)>,
+    forced: ForcedCancel,
+    cut: BTreeSet<(Arc<str>, String)>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ForcedCancel {
+    target: Option<Arc<str>>,
+    pub unsent: u64,
+    pub resent: u64,
+    expired: bool,
+}
+
+impl ForcedCancel {
+    fn answer(&mut self, session: &Arc<str>, running: Option<&String>) -> Option<Fate> {
+        if self.target.as_ref() != Some(session) {
+            return None;
+        }
+        if self.unsent == 0 {
+            running?;
+            self.unsent += 1;
+            return Some(Fate::Unsent);
+        }
+        assert_eq!(
+            self.unsent, 1,
+            "the held child answers one cancel as unsent"
+        );
+        self.resent += 1;
+        None
+    }
+
+    fn holds(&self, session: &Arc<str>) -> bool {
+        self.resent == 0 && !self.expired && self.target.as_ref() == Some(session)
+    }
+
+    fn claim(&mut self, session: &Arc<str>) -> bool {
+        if self.target.is_some() {
+            return self.target.as_ref() == Some(session);
+        }
+        self.target = Some(Arc::clone(session));
+        true
+    }
 }
 
 pub struct ChildDisk(Slot<Disk>);
@@ -238,6 +350,24 @@ impl ChildDisk {
         let result = change(&mut disk);
         assert!(self.0.put(disk).is_none(), "the child disk has one home");
         result
+    }
+
+    fn cut_running(&self, world: &World) {
+        self.with(|disk| {
+            for (session, child) in &mut disk.children {
+                let Some(running) = child.running.take() else {
+                    continue;
+                };
+                let request = child.aliases.remove(&running).unwrap_or_else(|| running.clone());
+                let mut cut = vec![running, request];
+                cut.extend(child.queued.drain(..));
+                child.inputs.retain(|input| !cut.contains(&input.request));
+                world.trace(&format!("child {session} loses turns {cut:?} with its parent"));
+                for request in cut {
+                    disk.cut.insert((Arc::clone(session), request));
+                }
+            }
+        });
     }
 
     pub fn lost(&self, completed: &BTreeSet<String>) -> Option<String> {
@@ -306,6 +436,23 @@ fn prompt_text(prompt: &Prompt) -> Result<String, NanocodeError> {
     }
 }
 
+fn deliveries(prompt: &str, label: &str) -> Vec<String> {
+    let mut found: Vec<String> = prompt
+        .match_indices("Message ID: ")
+        .filter_map(|(at, marker)| {
+            let digits: String = prompt[at + marker.len()..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            (!digits.is_empty()).then(|| format!("message {digits}"))
+        })
+        .collect();
+    if found.is_empty() && !label.is_empty() {
+        found.push(format!("task {label}"));
+    }
+    found
+}
+
 fn plan(seed: u64, label: &str, depth: u64) -> Vec<Step> {
     let mut rng = Rng::derive(seed, &format!("child plan {label}"));
     let mut steps = Vec::new();
@@ -341,6 +488,15 @@ impl SimChildren {
         faults: ChildFaults,
         mutation: ChildMutation,
     ) -> Arc<Self> {
+        nanocode::router_sim::mutate(match mutation {
+            ChildMutation::CrossFamilyStaysNative => {
+                nanocode::router_sim::Mutation::CrossFamilyStaysNative
+            }
+            _ => nanocode::router_sim::Mutation::None,
+        });
+        if faults.volatile && epoch > 0 {
+            disk.cut_running(&world);
+        }
         Arc::new(Self {
             seed,
             clock,
@@ -618,11 +774,47 @@ impl SimChildren {
         })
     }
 
+    async fn held(&self, session: &Arc<str>, label: &str) {
+        let Some(prefix) = self.world.cancel_target() else {
+            return;
+        };
+        if !label.starts_with(&prefix) {
+            return;
+        }
+        let claimed = self
+            .disk
+            .with(|disk| disk.forced.claim(session) && disk.forced.holds(session));
+        if !claimed {
+            return;
+        }
+        if !self.world.holds(&prefix) {
+            self.world.hold(label);
+        }
+        let started = self.clock.now_ns();
+        let bound_ns = u64::try_from(CANCEL_HOLD.as_nanos()).unwrap_or(u64::MAX);
+        while self.disk.with(|disk| disk.forced.holds(session)) {
+            if self.clock.now_ns().saturating_sub(started) >= bound_ns {
+                self.world
+                    .trace(&format!("child {label} hold for the forced cancel expired"));
+                self.disk.with(|disk| disk.forced.expired = true);
+                return;
+            }
+            nanocode_platform::sleep(CANCEL_HOLD_POLL).await;
+        }
+    }
+
+    pub fn forced_cancel(&self) -> ForcedCancel {
+        self.disk.with(|disk| disk.forced.clone())
+    }
+
     async fn turns(self: Arc<Self>, session: Arc<str>) {
         loop {
             let Some((request, revision, step, label)) = self.next(&session) else {
                 return;
             };
+            if self.faults.cancel_unsent_once {
+                self.held(&session, &label).await;
+            }
             self.world.count(|counts| counts.child_model_calls += 1);
             self.world.trace(&format!(
                 "child model {label} {request} step {:?}",
@@ -750,7 +942,11 @@ impl SimChildren {
         match step {
             Step::Spawn(tasks) => {
                 for (number, task) in tasks.iter().enumerate() {
-                    let input = json!({"role": "worker", "task": task, "harness": null, "model": null, "thinking": null, "reasoning_mode": null, "output_contract": {"kind": "string"}});
+                    let (harness, model) = match number % 2 {
+                        0 => (Value::Null, Value::Null),
+                        _ => (json!("codex"), json!(CODEX_CHILD_MODEL)),
+                    };
+                    let input = json!({"role": "worker", "task": task, "harness": harness, "model": model, "thinking": null, "reasoning_mode": null, "output_contract": {"kind": "string"}});
                     let spawned = self
                         .tool(
                             session,
@@ -765,6 +961,14 @@ impl SimChildren {
                         "child {label} spawn_agent -> {}",
                         short(&format!("{spawned:?}"))
                     ));
+                    if let Err(error) = &spawned
+                        && error.contains(crate::whole::WORKSPACE)
+                    {
+                        self.world.wrong(format!(
+                            "remote_cross_family_native: {label} built its {} child in the parent: {error}",
+                            harness.as_str().unwrap_or("default")
+                        ));
+                    }
                     let Some(id) = spawned
                         .ok()
                         .and_then(|output| output.get("agent_id").and_then(Value::as_u64))
@@ -892,6 +1096,10 @@ impl SimChildren {
                     })
                 })
                 .flatten();
+            let untasked = (label.is_empty() && !disk.children.contains_key(session)).then(|| {
+                format!("remote_task_lost: remote child {session}'s first turn {request} carries no task")
+            });
+            let respawned = respawned.or(untasked);
             let child = disk.children.entry(Arc::clone(session)).or_insert_with(|| {
                 let depth = number_after(prompt, " depth ").unwrap_or(0);
                 Child {
@@ -902,6 +1110,15 @@ impl SimChildren {
             });
             let known = child.input(request).is_some();
             let notice = child.notice(request);
+            let rerun = (!known
+                && notice.is_none()
+                && disk.cut.contains(&(Arc::clone(session), request.to_owned())))
+            .then(|| {
+                format!(
+                    "remote_cut_rerun: remote child {session} turn {request} was cut by a parent restart and ran again"
+                )
+            });
+            let respawned = respawned.or(rerun);
             if !known && notice.is_none() {
                 let delivered: Vec<String> = child
                     .notices
@@ -931,6 +1148,25 @@ impl SimChildren {
             {
                 child.aliases.insert(running, request.to_owned());
                 return (Reply::Pending, true, respawned);
+            }
+            let mut repeated = None;
+            if !known {
+                for delivery in deliveries(prompt, label) {
+                    match child.deliveries.get(&delivery) {
+                        Some(earlier) if earlier != request => {
+                            repeated = Some(format!(
+                                "remote_delivered_twice: {delivery} reached remote child {session} as turn {earlier} and again as turn {request}"
+                            ));
+                        }
+                        Some(_) => {}
+                        None => {
+                            child.deliveries.insert(delivery, request.to_owned());
+                        }
+                    }
+                }
+            }
+            if let Some(repeated) = repeated {
+                return (Reply::Pending, false, Some(repeated));
             }
             if !known {
                 child.inputs.push(Input {
@@ -999,6 +1235,10 @@ impl SimChildren {
 pub struct Host(pub Arc<SimChildren>);
 
 impl ChildHost for Host {
+    fn reruns_resent_turns(&self) -> bool {
+        self.0.faults.volatile
+    }
+
     fn cancel(
         &self,
         session_id: Arc<str>,
@@ -1009,6 +1249,21 @@ impl ChildHost for Host {
             let Some(request) = request_id else {
                 return Err(failed("a remote child cancels only an identified turn"));
             };
+            let forced = children.faults.cancel_unsent_once.then(|| {
+                children.disk.with(|disk| {
+                    let running = disk
+                        .children
+                        .get(&session_id)
+                        .and_then(|child| child.running.clone());
+                    disk.forced.answer(&session_id, running.as_ref())
+                })
+            });
+            if let Some(Some(fate)) = forced {
+                children.world.trace(&format!(
+                    "child {session_id} cancel {request} forced {fate:?}"
+                ));
+                return Err(failed("child_cancel never reached the child"));
+            }
             let fate = children.link().await;
             if fate == Fate::Unsent {
                 return Err(failed("child_cancel never reached the child"));
@@ -1186,6 +1441,8 @@ impl ChildHost for Host {
                 return Err(NanocodeError::TurnNotSteerable);
             }
             let alive = children.live(|live| live.workers.contains_key(&session_id));
+            let mut repeated = None;
+            let mut restarted = None;
             let steered = alive
                 && children.disk.with(|disk| {
                     let Some(child) = disk.children.get_mut(&session_id) else {
@@ -1199,9 +1456,31 @@ impl ChildHost for Host {
                     {
                         return true;
                     }
+                    for delivery in deliveries(&text, "") {
+                        if let Some(earlier) = child.deliveries.get(&delivery) {
+                            repeated = Some(format!(
+                                "remote_delivered_twice: {delivery} reached remote child {session_id} as turn {earlier} and again as a steer of turn {request_id}"
+                            ));
+                        } else {
+                            child
+                                .deliveries
+                                .insert(delivery, format!("{request_id} (steer)"));
+                        }
+                    }
+                    if text.contains(RESUME_MESSAGE) {
+                        restarted = Some(format!(
+                            "remote_resume_steered: remote child {session_id} kept running turn {request_id} and was told its runtime restarted"
+                        ));
+                    }
                     child.received.push(text.clone());
                     true
                 });
+            if let Some(repeated) = repeated {
+                children.world.wrong(repeated);
+            }
+            if let Some(restarted) = restarted {
+                children.world.wrong(restarted);
+            }
             children.world.trace(&format!(
                 "child {session_id} steer {request_id} id {id:?} -> {steered} {}",
                 short(&text)

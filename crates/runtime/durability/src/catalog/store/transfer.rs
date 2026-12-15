@@ -1,7 +1,4 @@
-use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    sync::Arc,
-};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use nanocode_agent_core::Origin;
 use serde::{Deserialize, Serialize};
@@ -281,9 +278,11 @@ impl Closure {
             }
         }
         if self.absent.contains(root) {
-            return Err(Error::InvalidState(format!(
-                "missing payload record {root}"
-            )));
+            return Err(Error::missing_payload(
+                nanocode_durability_core::PayloadPart::Record,
+                root,
+                None,
+            ));
         }
         Ok(())
     }
@@ -464,7 +463,11 @@ impl SessionStore {
                                 value: value.into(),
                             })
                             .ok_or_else(|| {
-                                Error::InvalidState(format!("missing payload record {key}"))
+                                Error::missing_payload(
+                                    nanocode_durability_core::PayloadPart::Record,
+                                    key.as_str(),
+                                    None,
+                                )
                             })
                     })
                     .collect::<Result<Vec<_>>>()?
@@ -788,7 +791,7 @@ impl BranchImport {
             .into_iter()
             .map(|(key, value)| StoreRecord {
                 key: key.to_owned(),
-                value: Arc::clone(value),
+                value: value.clone(),
             })
             .collect();
         let mut staged = state.clone();

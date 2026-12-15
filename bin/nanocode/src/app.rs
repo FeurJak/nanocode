@@ -6,10 +6,9 @@ use std::{
 };
 
 use nanocode::{
-    AgentStatus, ExecutionPolicyDisposition, ExecutorSelection, HarnessFamily, ModelSelection,
-    PromptRequest, PromptRoute, Runner, RunnerEvent, RunnerInfo, RunnerProtocol, RunnerServer,
-    RunnerServerConfig, RunnerStatus, ScopedAgentUpdate, ServiceTier, SessionCheckpoint, Thinking,
-    TurnControl, TurnResult,
+    AgentStatus, ExecutionPolicyDisposition, ExecutorSelection, ModelSelection, PromptRequest,
+    PromptRoute, Runner, RunnerEvent, RunnerInfo, RunnerProtocol, RunnerServer, RunnerServerConfig,
+    RunnerStatus, ScopedAgentUpdate, ServiceTier, Thinking, TurnControl, TurnResult,
     agent::{
         Agent, AgentEvents,
         events::{AgentEvent, AgentEventKind, SharedTextDelta, TextDeltaRef, TimedAgentEvent},
@@ -31,7 +30,7 @@ use nanocode_tui::{
     queue::{Queue, QueueKind, QueueState, QueuedPrompt},
     scheduler::RenderScheduler,
     spinner::{LABEL_TICK, Spinner},
-    terminal::{SelectionEvent, TerminalSession},
+    terminal::{Blocker, ProgramResume, ProgramStatus, SelectionEvent, TerminalSession},
     theme::Theme,
     transcript::{CellKind, NoticeLevel, ToolStatus, Transcript, TranscriptPolicy},
     tree::{AgentTree, NodeStatus},
@@ -44,7 +43,9 @@ use crate::{
     models, view,
 };
 
+mod listeners;
 mod opening;
+mod program_status;
 pub(crate) mod reload;
 mod running;
 
@@ -56,11 +57,16 @@ pub(crate) enum Redraw {
     Streaming,
     Immediate,
 }
+pub(crate) use crate::models::family_label;
+
 pub const SPINNER_FRAME: Duration = Duration::from_millis(80);
-pub const QUIT_CONFIRMATION: Duration = Duration::from_secs(2);
+pub const QUIT_CONFIRMATION: Duration = Duration::from_secs(3);
+pub const ESCAPE_INTERRUPT_WINDOW: Duration = Duration::from_secs(1);
+pub const ESCAPE_CLEAR_WINDOW: Duration = Duration::from_millis(500);
 pub const AUTOSCROLL_STEP: Duration = Duration::from_millis(50);
 pub const TOOL_PREVIEW_LINES: usize = 6;
 pub const DIFF_PREVIEW_LINES: usize = 40;
+const PROGRAM_STATUS_APP: &str = "nanocode";
 
 pub enum AppEvent {
     Reload,
@@ -77,6 +83,7 @@ pub enum AppEvent {
         control: TurnControl,
     },
     Files(std::result::Result<Vec<String>, String>),
+    RexPanes(std::result::Result<Vec<crate::rex_mentions::Pane>, crate::rex::Error>),
     ShellOutput {
         index: usize,
         bytes: Vec<u8>,
@@ -117,9 +124,21 @@ pub enum AppEvent {
         result: std::result::Result<(), String>,
     },
     RunnerListening(std::result::Result<RunnerServer, String>),
+    ListenersRestored {
+        session: String,
+        saved: Vec<listeners::Listener>,
+        opened: Vec<RunnerServer>,
+        failures: Vec<String>,
+    },
+    SyncListeners,
     AgentReady(Box<Ready>),
     AgentFailed(String),
     Sessions(std::result::Result<Vec<SessionSummary>, String>),
+    RexResume {
+        generation: u64,
+        session_id: String,
+        result: std::result::Result<Option<String>, crate::rex::Error>,
+    },
     Btw {
         id: u64,
         update: BtwUpdate,
@@ -130,6 +149,10 @@ pub enum AppEvent {
     },
     Subagent(ScopedAgentUpdate),
     FocusReady(Box<crate::focus::FocusReady>),
+    Title {
+        session: String,
+        update: crate::naming::TitleUpdate,
+    },
     AgentStopped {
         root: String,
         id: nanocode::subagents::AgentId,
@@ -144,7 +167,6 @@ pub enum AppEvent {
         result: std::result::Result<String, String>,
     },
     Notice(NoticeLevel, String),
-    SignIn(bool),
     Hook(crate::hook::Report),
     Asked(crate::question::Asked),
     CommandChild(String),
@@ -163,6 +185,7 @@ impl AppEvent {
             Self::TurnStarted { .. } => "turn_started",
             Self::RoutedTurn { .. } => "routed_turn",
             Self::Files(_) => "files",
+            Self::RexPanes(_) => "rex_panes",
             Self::ShellOutput { .. } => "shell_output",
             Self::ShellDone { .. } => "shell_done",
             Self::ImagePasted(_) => "image_pasted",
@@ -173,18 +196,21 @@ impl AppEvent {
             Self::OwnerMoved { .. } => "owner_moved",
             Self::SteerSent { .. } => "steer_sent",
             Self::RunnerListening(_) => "runner_listening",
+            Self::ListenersRestored { .. } => "listeners_restored",
+            Self::SyncListeners => "sync_listeners",
             Self::AgentReady(_) => "agent_ready",
             Self::AgentFailed(_) => "agent_failed",
             Self::Sessions(_) => "sessions",
+            Self::RexResume { .. } => "rex_resume",
             Self::Btw { .. } => "btw",
             Self::Side { .. } => "side",
             Self::Subagent(_) => "subagent",
             Self::FocusReady(_) => "focus_ready",
+            Self::Title { .. } => "title",
             Self::AgentStopped { .. } => "agent_stopped",
             Self::AgentDirectory { .. } => "agent_directory",
             Self::AgentsListed { .. } => "agents_listed",
             Self::Notice(..) => "notice",
-            Self::SignIn(_) => "sign_in",
             Self::Hook(_) => "hook",
             Self::Asked(_) => "asked",
             Self::CommandChild(_) => "command_child",
@@ -233,17 +259,52 @@ pub enum TurnState {
     },
 }
 
+pub(crate) enum Unseen {
+    Nothing,
+    Done(String),
+    Failed(String),
+}
+
 pub enum PickerPurpose {
     Model(models::Choices),
     Harness,
     Thinking(ModelSelection, Route),
     Tier(ModelSelection, Thinking, Route),
-    Session(Vec<SessionSummary>),
+    Session(crate::sessions::SessionPicker),
     Recent(Vec<String>),
     Permission,
     Question,
     Theme,
     Skill(Vec<(String, std::path::PathBuf)>),
+    Rewind(Vec<crate::rewind::Rewind>),
+    Help(Vec<Option<crate::slash::HelpEntry>>),
+    StatusLine,
+    Login,
+    Agents(Vec<Option<nanocode::subagents::AgentId>>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Escape {
+    Interrupt,
+    Clear,
+    Rewind,
+}
+
+impl Escape {
+    const fn window(self) -> Duration {
+        match self {
+            Self::Interrupt | Self::Rewind => ESCAPE_INTERRUPT_WINDOW,
+            Self::Clear => ESCAPE_CLEAR_WINDOW,
+        }
+    }
+
+    const fn hint(self) -> &'static str {
+        match self {
+            Self::Interrupt => "esc again to interrupt",
+            Self::Clear => "esc again to clear",
+            Self::Rewind => "esc again to rewind",
+        }
+    }
 }
 
 pub enum Overlay {
@@ -255,7 +316,7 @@ pub enum Overlay {
         then_tier: bool,
         dial: EffortDial,
     },
-    Help,
+    Help(usize),
 }
 
 /// Signalled once the interactive interface has drawn its first frame: work that the
@@ -270,6 +331,7 @@ pub struct Launch {
     pub tier: ServiceTier,
     pub resume: Option<String>,
     pub pick_session: bool,
+    pub name: Option<String>,
     pub prompt: Option<String>,
     pub history_path: Option<PathBuf>,
     pub home: PathBuf,
@@ -278,6 +340,9 @@ pub struct Launch {
     pub reload: Option<reload::State>,
     pub reload_path: Option<PathBuf>,
     pub runner_events: nanocode_sync::mpsc::UnboundedReceiver<RunnerEvent>,
+    pub tab_notice: Option<String>,
+    pub last_session: crate::slash::LastSession,
+    pub style: crate::slash::Style,
 }
 
 pub struct App {
@@ -297,6 +362,7 @@ pub struct App {
     pub overlay: Option<Overlay>,
     pub tree: AgentTree,
     pub show_tree: bool,
+    pub quiet: bool,
     pub show_panel: bool,
     pub(crate) panel_refresh: bool,
     pub theme: Theme,
@@ -308,8 +374,11 @@ pub struct App {
     pub(crate) home: PathBuf,
     pub(crate) finder: Option<crate::extras::Finder>,
     pub(crate) finder_dismissed: Option<usize>,
+    pub(crate) command_choice: Option<crate::commands::Choice>,
     pub(crate) workspace_files: Option<Vec<String>>,
+    pub(crate) workspace_skills: Option<Vec<String>>,
     pub(crate) files_loading: bool,
+    pub(crate) finder_panes: crate::rex_mentions::FinderPanes,
     pub(crate) attachments: Vec<PathBuf>,
     attachments_by_id: HashMap<String, Vec<PathBuf>>,
     next_attachments: Vec<PathBuf>,
@@ -324,7 +393,13 @@ pub struct App {
     thinking_override: Option<Thinking>,
     tier_override: Option<ServiceTier>,
     awaiting_terminal: bool,
+    pub(crate) unseen: Unseen,
+    resumable: Option<String>,
     computer_use_notice: Option<String>,
+    listeners: Option<(String, Vec<listeners::Listener>)>,
+    listener_writes: UnboundedSender<(PathBuf, Vec<listeners::Listener>)>,
+    pub(crate) codex_callbacks: Option<nanocode_sync::mpsc::WeakSender<String>>,
+    pub(crate) claude_callbacks: Option<nanocode_sync::mpsc::WeakSender<String>>,
     pub(crate) google_codes: Option<nanocode_sync::mpsc::WeakUnboundedSender<String>>,
     pub(crate) session_started: bool,
     pub(crate) tx: UnboundedSender<AppEvent>,
@@ -335,15 +410,11 @@ pub struct App {
     reload_side: Option<crate::side::SavedSide>,
     pub(crate) reload_focus: Option<nanocode::subagents::AgentId>,
     quit_armed: Option<Instant>,
-    esc_armed: Option<Instant>,
+    esc_armed: Option<(Escape, Instant)>,
     pub(crate) shells: Vec<crate::extras::Shell>,
     stashed_draft: Option<String>,
     dragging: Option<bool>,
     autoscroll_at: Option<Instant>,
-    herdr: nanocode::herdr::Reporter,
-    outcome: Option<nanocode::herdr::State>,
-    title: Option<String>,
-    signing_in: usize,
     pub(crate) asks: std::collections::VecDeque<crate::hook::Ask>,
     pub(crate) command_span: Option<(String, String)>,
     pub(crate) questioning: Option<crate::question::Pending>,
@@ -358,6 +429,11 @@ pub struct App {
     pub(crate) focus: Option<nanocode::subagents::AgentId>,
     pub(crate) views: HashMap<nanocode::subagents::AgentId, crate::focus::SubagentView>,
     pub(crate) panes: crate::side::Panes,
+    pub(crate) naming: Option<crate::naming::Naming>,
+    pub(crate) rex_tab_titles: Option<nanocode_sync::watch::Sender<String>>,
+    pub(crate) rewinds: Vec<crate::rewind::Rewind>,
+    pub(crate) boundary: Option<crate::rewind::Before>,
+    pub(crate) slash: crate::slash::Slash,
 }
 
 pub async fn run(launch: Launch, terminal: TerminalSession) -> Result<()> {
@@ -404,7 +480,35 @@ fn reload_program() -> std::io::Result<PathBuf> {
     std::env::current_exe()
 }
 
+fn resume_program() -> std::io::Result<std::ffi::OsString> {
+    let name = invoked_name();
+    let on_path = std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(&name).is_file()));
+    if on_path {
+        return Ok(name.into());
+    }
+    std::env::current_exe().map(PathBuf::into_os_string)
+}
+
+fn resume_command(session: &str) -> std::io::Result<Option<(Vec<String>, String)>> {
+    let program = resume_program()?;
+    let cwd = std::env::current_dir()?.into_os_string();
+    let argv = [program, "--resume".into(), session.into()]
+        .into_iter()
+        .chain(session_args(None))
+        .map(|argument| argument.into_string().ok())
+        .collect::<Option<Vec<_>>>();
+    Ok(argv.zip(cwd.into_string().ok()))
+}
+
 fn reload_args(session: Option<&str>, state: PathBuf) -> Vec<std::ffi::OsString> {
+    let mut args = session_args(session);
+    args.push("--reload-state".into());
+    args.push(state.into_os_string());
+    args
+}
+
+fn session_args(session: Option<&str>) -> Vec<std::ffi::OsString> {
     let mut args: Vec<std::ffi::OsString> = Vec::new();
     let mut original = std::env::args_os().skip(1).peekable();
     while let Some(arg) = original.next() {
@@ -447,7 +551,10 @@ fn reload_args(session: Option<&str>, state: PathBuf) -> Vec<std::ffi::OsString>
                 (required || present).then(|| original.next()).flatten()
             })
             .flatten();
-        if matches!(definition.id(), "resume" | "continue_last" | "reload_state") {
+        if matches!(
+            definition.id(),
+            "resume" | "continue_last" | "name" | "reload_state"
+        ) {
             continue;
         }
         args.push(arg);
@@ -457,8 +564,6 @@ fn reload_args(session: Option<&str>, state: PathBuf) -> Vec<std::ffi::OsString>
         args.push("--resume".into());
         args.push(session.into());
     }
-    args.push("--reload-state".into());
-    args.push(state.into_os_string());
     args
 }
 
@@ -469,9 +574,12 @@ fn reload(session: Option<String>, state: PathBuf) -> String {
         Ok(program) => program,
         Err(error) => return format!("reload failed to locate nanocode: {error}"),
     };
-    let error = std::process::Command::new(&program)
-        .args(reload_args(session.as_deref(), state.clone()))
-        .exec();
+    let mut command = std::process::Command::new(&program);
+    command.args(reload_args(session.as_deref(), state.clone()));
+    if let Some(token) = nanocode_sys::environment::taken(crate::RESUME_TOKEN) {
+        command.env(crate::RESUME_TOKEN, token);
+    }
+    let error = command.exec();
     format!(
         "reload failed to start {}: {error}; saved window state: {}",
         program.display(),
@@ -499,15 +607,17 @@ fn runner_status_label(status: &RunnerStatus) -> String {
     }
 }
 
-fn runner_info(info: &RunnerInfo) -> String {
+fn runner_info(info: &RunnerInfo, runs_cells: Option<bool>) -> String {
     let workspace = info
         .workspace
         .as_ref()
         .map(|workspace| workspace.display().to_string())
         .unwrap_or_else(|| "pending workspace".into());
-    let kind = match info.protocol {
-        RunnerProtocol::Tools => "tool runner",
-        RunnerProtocol::CodeMode => "hand",
+    let kind = match (info.protocol, runs_cells) {
+        (RunnerProtocol::CodeMode, Some(true)) => "script-capable hand",
+        (RunnerProtocol::CodeMode, Some(false)) => "tools-only hand",
+        (RunnerProtocol::CodeMode, None) => "hand",
+        (RunnerProtocol::Tools, _) => "legacy mount",
     };
     format!(
         "{} {} ({kind}, {}, {:?}, {} tools, {workspace})",
@@ -526,7 +636,9 @@ fn forward_runners(
     nanocode_platform::spawn_task(async move {
         while let Some(event) = events.recv().await {
             let (level, message) = match event {
-                RunnerEvent::StatusChanged { info } => (NoticeLevel::Info, runner_info(&info)),
+                RunnerEvent::StatusChanged { info } => {
+                    (NoticeLevel::Info, runner_info(&info, None))
+                }
                 RunnerEvent::Failed { name, error } => {
                     (NoticeLevel::Error, format!("runner {name}: {error}"))
                 }
@@ -603,6 +715,15 @@ async fn next_agent_event(
     }
 }
 
+async fn refresh_session_picker(overlay: &mut Option<Overlay>) -> bool {
+    match overlay {
+        Some(Overlay::Picker(PickerPurpose::Session(sessions), picker)) => {
+            sessions.refresh_live(picker).await
+        }
+        _ => std::future::pending().await,
+    }
+}
+
 impl App {
     pub fn session_id(&self) -> Option<String> {
         self.agent
@@ -654,11 +775,6 @@ impl App {
                             return Err(error.into());
                         }
                     };
-                if let Some(sequence) = self.herdr_status()
-                    && let Err(error) = terminal.report(&sequence)
-                {
-                    nanocode_trace::debug!(%error, "the Herdr status was not written");
-                }
                 if !animated {
                     if let Err(error) = terminal.draw(|frame| view::draw(self, frame)) {
                         span.record("otel.status_code", "ERROR");
@@ -708,6 +824,11 @@ impl App {
             if let Some(at) = self.autoscroll_at {
                 scheduler.request_at(at);
             }
+            let status = self.program_status();
+            self.report_program_status(terminal, status)?;
+            terminal.notify(PROGRAM_STATUS_APP, status, self.title())?;
+            terminal.set_window_title(self.title().unwrap_or(PROGRAM_STATUS_APP))?;
+            self.report_resume(terminal)?;
             let deadline = scheduler.deadline();
             nanocode_sync::select! {
                 event = input.next() => {
@@ -803,6 +924,12 @@ impl App {
                         Redraw::None => {}
                     }
                 }
+                changed = refresh_session_picker(&mut self.overlay) => {
+                    if changed {
+                        dirty = true;
+                        scheduler.request_immediate(Instant::now());
+                    }
+                }
                 () = async {
                     match deadline {
                         Some(deadline) => nanocode_platform::sleep_until(deadline).await,
@@ -814,43 +941,80 @@ impl App {
         Ok(())
     }
 
-    fn herdr_status(&self) -> Option<String> {
-        let working = !matches!(self.turn, TurnState::Idle) || self.starting;
-        let asking = self.asks.front();
-        let question = self.asking();
-        let state = match (self.signing_in > 0, working, self.outcome) {
-            _ if asking.is_some() => {
-                nanocode::herdr::State::Blocked(nanocode::herdr::Kind::Permission)
-            }
-            _ if question.is_some() => {
-                nanocode::herdr::State::Blocked(nanocode::herdr::Kind::Question)
-            }
-            (true, _, _) => nanocode::herdr::State::Blocked(nanocode::herdr::Kind::Auth),
-            (false, true, _) => nanocode::herdr::State::Working,
-            (false, false, Some(outcome)) => outcome,
-            (false, false, None) => nanocode::herdr::State::Idle,
+    fn report_resume(&mut self, terminal: &mut TerminalSession) -> std::io::Result<()> {
+        let Some(token) = nanocode_sys::environment::taken(crate::RESUME_TOKEN) else {
+            return Ok(());
+        };
+        let Some(token) = token.to_str() else {
+            return Ok(());
         };
         let session = self
-            .agent
+            .host
+            .config
+            .store
+            .is_some()
+            .then(|| self.session_id())
+            .flatten();
+        if session == self.resumable {
+            return Ok(());
+        }
+        match &session {
+            Some(id) => match resume_command(id)? {
+                Some((argv, cwd)) => terminal.report_resume(
+                    token,
+                    ProgramResume::Command {
+                        argv: &argv,
+                        cwd: &cwd,
+                    },
+                )?,
+                None => terminal.report_resume(token, ProgramResume::Clear)?,
+            },
+            None => terminal.report_resume(token, ProgramResume::Clear)?,
+        }
+        self.resumable = session;
+        Ok(())
+    }
+
+    pub(crate) fn forget_resume(&mut self, terminal: &mut TerminalSession) -> std::io::Result<()> {
+        if self.resumable.is_none() {
+            return Ok(());
+        }
+        self.resumable = None;
+        match nanocode_sys::environment::taken(crate::RESUME_TOKEN).and_then(|token| token.to_str())
+        {
+            Some(token) => terminal.report_resume(token, ProgramResume::Clear),
+            None => Ok(()),
+        }
+    }
+
+    fn program_status(&self) -> ProgramStatus {
+        if !self.asks.is_empty() {
+            return ProgramStatus::Blocked(Blocker::Permission);
+        }
+        if self.asking().is_some() {
+            return ProgramStatus::Blocked(Blocker::Question);
+        }
+        if self
+            .google_codes
             .as_ref()
-            .map(|agent| format!("session {}", agent.session_id()));
-        let message = match (state, asking) {
-            (_, Some(ask)) => format!("allow {}? {}", ask.tool, ask.reason),
-            (_, None) if question.is_some() => question
-                .map(|question| question.question.clone())
-                .unwrap_or_default(),
-            (nanocode::herdr::State::Blocked(_), None) => {
-                "waiting for a sign-in in the browser".to_owned()
-            }
-            _ => self.title.clone().or(session).unwrap_or_default(),
-        };
-        let title = self
-            .title
-            .as_deref()
-            .and_then(|title| self.herdr.retitled(title));
-        match (self.herdr.changed(state, &message), title) {
-            (Some(status), Some(title)) => Some(status + &title),
-            (status, title) => status.or(title),
+            .is_some_and(|codes| codes.upgrade().is_some())
+            || [&self.codex_callbacks, &self.claude_callbacks]
+                .into_iter()
+                .flatten()
+                .any(|callbacks| callbacks.upgrade().is_some())
+        {
+            return ProgramStatus::Blocked(Blocker::Auth);
+        }
+        if self.starting && self.host.runtime.runner_pool().awaiting_replacement() {
+            return ProgramStatus::Blocked(Blocker::Hand);
+        }
+        if self.animating() {
+            return ProgramStatus::Working;
+        }
+        match self.unseen {
+            Unseen::Nothing => ProgramStatus::Idle,
+            Unseen::Done(_) => ProgramStatus::Done,
+            Unseen::Failed(_) => ProgramStatus::Error,
         }
     }
 
@@ -866,12 +1030,20 @@ impl App {
         self.transcript.push(CellKind::Notice(level, text.into()));
     }
 
+    pub(crate) fn trace(&mut self, text: impl Into<String>) {
+        if self.theme.traces() {
+            self.notice(NoticeLevel::Info, text);
+        } else {
+            self.flash(text);
+        }
+    }
+
     pub fn flash(&mut self, text: impl Into<String>) {
         self.status = Some((text.into(), Instant::now() + view::STATUS_VISIBLE));
     }
 
-    pub(crate) fn confirm(&mut self, text: impl Into<String>) {
-        self.status = Some((text.into(), Instant::now() + QUIT_CONFIRMATION));
+    pub(crate) fn confirm(&mut self, text: impl Into<String>, window: Duration) {
+        self.status = Some((text.into(), Instant::now() + window));
     }
 
     pub(crate) fn local_id_pub(&mut self, prefix: &str) -> String {
@@ -971,6 +1143,10 @@ impl App {
                 self.files_loaded(files);
                 Redraw::Immediate
             }
+            AppEvent::RexPanes(panes) => {
+                self.rex_panes_loaded(panes);
+                Redraw::Immediate
+            }
             AppEvent::ShellOutput { index, bytes } => {
                 self.shell_output(index, &bytes);
                 Redraw::Streaming
@@ -1010,6 +1186,18 @@ impl App {
                     return Redraw::None;
                 }
                 self.turn = TurnState::Idle;
+                self.boundary = result
+                    .as_ref()
+                    .ok()
+                    .filter(|result| result.boundary().is_some())
+                    .map(|result| crate::rewind::Before::Turn(result.clone()));
+                self.unseen = match (&result, self.interrupting) {
+                    (_, true) => Unseen::Nothing,
+                    (Ok(result), false) => {
+                        Unseen::Done(program_status::first_line(result.final_message()))
+                    }
+                    (Err(error), false) => Unseen::Failed(program_status::first_line(error)),
+                };
                 if std::mem::take(&mut self.resuming) && result.is_err() && !self.interrupting {
                     self.hold_after_failed_resume();
                 }
@@ -1146,6 +1334,11 @@ impl App {
                 );
                 Redraw::Immediate
             }
+            AppEvent::RexResume {
+                generation,
+                session_id,
+                result,
+            } => self.rex_resume(generation, session_id, result),
             AppEvent::Sessions(result) => {
                 match result {
                     Ok(sessions) if sessions.is_empty() => {
@@ -1155,7 +1348,7 @@ impl App {
                         }
                     }
                     Ok(sessions) => {
-                        let picker = crate::sessions::picker(&sessions);
+                        let (sessions, picker) = crate::sessions::picker(sessions);
                         self.overlay =
                             Some(Overlay::Picker(PickerPurpose::Session(sessions), picker));
                     }
@@ -1186,10 +1379,54 @@ impl App {
                 match result {
                     Ok(server) => {
                         self.notice(NoticeLevel::Info, crate::host::listener_notice(&server));
+                        self.sync_listeners();
                     }
                     Err(error) => self.notice(NoticeLevel::Error, error),
                 }
                 Redraw::Immediate
+            }
+            AppEvent::ListenersRestored {
+                session,
+                saved,
+                opened,
+                failures,
+            } => {
+                let Some(agent) = self
+                    .agent
+                    .clone()
+                    .filter(|agent| agent.session_id() == session)
+                else {
+                    return Redraw::None;
+                };
+                for server in &opened {
+                    self.notice(
+                        NoticeLevel::Info,
+                        format!("reopened runner listener {}", server.endpoint()),
+                    );
+                }
+                if !failures.is_empty() {
+                    let text = format!(
+                        "The runner listener this session opened is gone and was not reopened: {}. Hands dialing it cannot reattach until runners listen is called again.",
+                        failures.join("; ")
+                    );
+                    self.notice(NoticeLevel::Error, text.clone());
+                    let tx = self.tx.clone();
+                    nanocode_platform::spawn_task(async move {
+                        if let Err(error) = agent.append_developer_message(text).await {
+                            drop(tx.send(AppEvent::Notice(
+                                NoticeLevel::Error,
+                                format!("could not tell the session its runner listener is gone: {error}"),
+                            )));
+                        }
+                    });
+                }
+                self.listeners = Some((session, saved));
+                self.sync_listeners();
+                Redraw::Immediate
+            }
+            AppEvent::SyncListeners => {
+                self.sync_listeners();
+                Redraw::None
             }
             AppEvent::Notice(level, text) => {
                 self.notice(level, text);
@@ -1198,10 +1435,20 @@ impl App {
             AppEvent::UserCommand { name, found } => {
                 match found {
                     Ok(Some(invocation)) => self.run_invocation(invocation),
-                    Ok(None) => self.notice(
-                        NoticeLevel::Warning,
-                        format!("unknown command /{name}; try /help, or /commands for your own"),
-                    ),
+                    Ok(None) => {
+                        let extra = self.host.config.clients.panel_command();
+                        self.notice(
+                            NoticeLevel::Warning,
+                            match crate::commands::closest(&name, extra) {
+                                Some(command) => {
+                                    format!("unknown command /{name}; did you mean {command}?")
+                                }
+                                None => format!(
+                                    "unknown command /{name}; try /help, or /commands for your own"
+                                ),
+                            },
+                        );
+                    }
                     Err(error) => self.notice(NoticeLevel::Error, format!("/{name}: {error}")),
                 }
                 Redraw::Immediate
@@ -1223,13 +1470,6 @@ impl App {
                 self.open_ask();
                 Redraw::Immediate
             }
-            AppEvent::SignIn(waiting) => {
-                self.signing_in = match waiting {
-                    true => self.signing_in + 1,
-                    false => self.signing_in.saturating_sub(1),
-                };
-                Redraw::Immediate
-            }
             AppEvent::Compacted { since } => {
                 if !self.transcript.has_notice_since(
                     since,
@@ -1242,6 +1482,10 @@ impl App {
             }
             AppEvent::FocusReady(ready) => {
                 self.focus_ready(*ready);
+                Redraw::Immediate
+            }
+            AppEvent::Title { session, update } => {
+                self.title_update(session, update);
                 Redraw::Immediate
             }
             AppEvent::AgentStopped { root, id, result } => {
@@ -1274,7 +1518,7 @@ impl App {
                         self.model = model;
                         self.thinking = thinking;
                         self.tier = tier;
-                        self.notice(NoticeLevel::Info, notice);
+                        self.trace(notice);
                     }
                     Err(error) => {
                         self.notice(NoticeLevel::Error, format!("failed to switch: {error}"))
@@ -1286,7 +1530,33 @@ impl App {
         }
     }
 
+    fn rex_resume(
+        &mut self,
+        generation: u64,
+        session_id: String,
+        result: std::result::Result<Option<String>, crate::rex::Error>,
+    ) -> Redraw {
+        if generation != self.generation {
+            return Redraw::None;
+        }
+        self.starting = false;
+        match result {
+            Ok(Some(window)) => {
+                self.notice(NoticeLevel::Info, format!("focused Rex tab {window:?}"));
+                self.after_turn();
+            }
+            Ok(None) => self.resume_here(session_id),
+            Err(error) => {
+                self.notice(NoticeLevel::Error, error.to_string());
+                self.after_turn();
+            }
+        }
+        Redraw::Immediate
+    }
+
     fn ready(&mut self, ready: Ready) {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        nanocode_sys::entry::release_file_pages();
         self.starting = false;
         self.moved = false;
         self.generation += 1;
@@ -1299,6 +1569,18 @@ impl App {
             self.tree = AgentTree::default();
             self.reset_focus();
         }
+        if self
+            .agent
+            .as_ref()
+            .is_none_or(|agent| agent.session_id() != ready.agent.session_id())
+        {
+            self.rewinds.clear();
+            self.unseen = Unseen::Nothing;
+            self.boundary = (ready.history.as_ref().is_none_or(Vec::is_empty)
+                && ready.prompts.is_empty()
+                && ready.pending.is_empty())
+            .then_some(crate::rewind::Before::Start);
+        }
         if ready.reset_transcript {
             self.transcript.clear();
             self.mapper.reset();
@@ -1308,7 +1590,6 @@ impl App {
                 self.close_side();
             }
         }
-        self.title = ready.prompts.first().cloned();
         self.session_started = ready
             .history
             .as_ref()
@@ -1335,12 +1616,14 @@ impl App {
         self.turn = TurnState::Idle;
         self.awaiting_terminal = false;
         self.events = Some((self.generation, ready.events));
+        self.read_title(&ready.agent);
         self.agent = Some(ready.agent);
         if let Some(side) = self.reload_side.take() {
             self.restore_side(side);
         }
         self.refresh_agents();
-        self.notice(NoticeLevel::Info, ready.notice);
+        self.restore_listeners();
+        self.trace(ready.notice);
         let unavailable = self.host.runtime.computer_use_unavailable();
         if unavailable.is_some() && unavailable != self.computer_use_notice {
             self.computer_use_notice.clone_from(&unavailable);
@@ -1475,6 +1758,7 @@ impl App {
     }
 
     fn generated_event(&mut self, generation: u64, event: &TimedAgentEvent) -> Redraw {
+        self.slash.stream_events += 1;
         if generation == self.generation {
             self.agent_event(
                 &event.event,
@@ -1499,6 +1783,9 @@ impl App {
             self.mapper
                 .set_runners(crate::events::runner_routes(&self.host.runtime));
         }
+        if event.kind == AgentEventKind::ToolResult {
+            self.sync_listeners();
+        }
         let mapped = self.mapper.apply(&mut self.transcript, event, delta);
         let shown = self.focus.and_then(|id| self.views.get(&id)).is_none();
         let redraw = if mapped.accepted.is_some()
@@ -1517,12 +1804,6 @@ impl App {
             && !self.starting
         {
             self.turn = TurnState::External(Instant::now());
-        }
-        if event.kind == AgentEventKind::RunCompleted {
-            self.outcome = Some(nanocode::herdr::State::Done);
-        }
-        if event.kind == AgentEventKind::RunFailed {
-            self.outcome = Some(nanocode::herdr::State::Error);
         }
         if event.kind.is_terminal() && matches!(self.turn, TurnState::External(_)) {
             self.turn = TurnState::Idle;
@@ -1612,13 +1893,52 @@ impl App {
         self.after_turn();
     }
 
+    fn restore_listeners(&mut self) {
+        let Some(session) = self
+            .agent
+            .as_ref()
+            .map(|agent| agent.session_id().to_owned())
+        else {
+            return;
+        };
+        if self.host.config.store.is_none()
+            || self
+                .listeners
+                .as_ref()
+                .is_some_and(|(current, _)| *current == session)
+        {
+            return;
+        }
+        self.listeners = None;
+        let restored = listeners::restore(self.host.runtime.clone(), self.home.clone(), session);
+        let tx = self.tx.clone();
+        nanocode_platform::spawn_task(async move {
+            drop(tx.send(restored.await));
+        });
+    }
+
+    fn sync_listeners(&mut self) {
+        let Some((session, saved)) = &mut self.listeners else {
+            return;
+        };
+        let current = listeners::of_session(&self.host.runtime.runner_servers(), session);
+        if current == *saved {
+            return;
+        }
+        saved.clone_from(&current);
+        drop(
+            self.listener_writes
+                .send((listeners::path(&self.home, session), current)),
+        );
+    }
+
     fn after_turn(&mut self) {
+        self.sync_listeners();
         if self.quit || !matches!(self.turn, TurnState::Idle) || self.agent.is_none() {
             return;
         }
-        if self.interrupting || self.esc_armed.is_some() {
+        if (self.interrupting || self.esc_armed.take().is_some()) && self.quit_armed.is_none() {
             self.status = None;
-            self.esc_armed = None;
         }
         self.interrupting = false;
         if let Some((model, thinking, tier, route)) = self.pending_switch.take() {
@@ -1693,11 +2013,15 @@ impl App {
         durable: bool,
     ) {
         nanocode_tui::highlight::prewarm();
-        if self.title.is_none() {
-            self.title = Some(text.clone());
-        }
+        self.name_session(&agent, &text);
         if let Some(usage) = &self.host.config.usage {
             usage.command(agent.session_id(), self.command_span.take());
+        }
+        if let Some(before) = self.boundary.take().filter(|_| !durable) {
+            self.rewinds.push(crate::rewind::Rewind {
+                text: text.clone(),
+                before,
+            });
         }
         self.resuming = durable;
         self.resumes.insert(id.clone(), (sent.clone(), durable));
@@ -1716,14 +2040,20 @@ impl App {
         let span = self.spans.begin(&id, Some(agent.session_id()));
         let task = nanocode_trace::Instrument::instrument(
             async move {
+                let sent = crate::extras::attach_rex_prompt(sent, &tx).await;
                 let request = PromptRequest::new(sent.clone()).request_id(id.clone());
                 match agent.prompt(request).await {
                     Ok(turn) => {
+                        let acknowledged = agent.acknowledge().await;
                         drop(tx.send(AppEvent::TurnStarted {
                             generation,
                             control: turn.control(),
                         }));
-                        let result = turn.result().await.map_err(|error| {
+                        let result = match acknowledged {
+                            Ok(()) => turn.result().await,
+                            Err(error) => Err(error),
+                        }
+                        .map_err(|error| {
                             report_owner_moved(&tx, generation, &error);
                             error.to_string()
                         });
@@ -1821,6 +2151,7 @@ impl App {
             let tx = self.tx.clone();
             let generation = self.generation;
             nanocode_platform::spawn_joined(&mut self.submissions, async move {
+                let prompt = crate::extras::attach_rex_prompt(prompt, &tx).await;
                 let result = control
                     .steer_with_id(id.clone(), prompt)
                     .await
@@ -1861,6 +2192,7 @@ impl App {
             let agent = agent.clone();
             let tx = self.tx.clone();
             nanocode_platform::spawn_joined(&mut self.submissions, async move {
+                let prompt = crate::extras::attach_rex_prompt(prompt, &tx).await;
                 match agent.route_prompt(prompt).await {
                     Ok(PromptRoute::Steered) => {
                         drop(tx.send(AppEvent::SteerSent { id, result: Ok(()) }))
@@ -1968,6 +2300,7 @@ impl App {
     fn handle_terminal(&mut self, event: Event, terminal: &mut TerminalSession) -> bool {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
+                self.unseen = Unseen::Nothing;
                 self.handle_key(key, terminal);
                 if let Some((text, copied)) = self.pending_copy.take() {
                     match terminal.copy(&text) {
@@ -1975,6 +2308,7 @@ impl App {
                         Err(error) => self.flash(format!("copy failed: {error}")),
                     }
                 }
+                self.terminal_request(terminal);
                 if std::mem::take(&mut self.toggle_mouse) {
                     let enabled = !terminal.mouse_capture();
                     drop(terminal.set_mouse_capture(enabled));
@@ -2039,7 +2373,21 @@ impl App {
                 };
                 selected || handled
             }
-            Event::Resize(..) => true,
+            Event::Resize(..) => {
+                self.slash.resizes += 1;
+                true
+            }
+            Event::FocusGained | Event::FocusLost => {
+                terminal.set_focused(event == Event::FocusGained);
+                false
+            }
+            Event::ColorScheme(scheme) => {
+                let changed = self.theme.set_system_scheme(scheme);
+                if changed {
+                    self.transcript.invalidate();
+                }
+                changed
+            }
             _ => false,
         }
     }
@@ -2117,6 +2465,14 @@ impl App {
     fn handle_key(&mut self, key: KeyEvent, terminal: &mut TerminalSession) {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if !(control && key.code == KeyCode::Char('c')) && self.quit_armed.take().is_some() {
+            self.status = None;
+        }
+        if control && key.code == KeyCode::Char('z') {
+            self.esc_armed = None;
+            self.suspend();
+            return;
+        }
         if self.overlay.is_some() {
             self.overlay_key(key);
             return;
@@ -2130,20 +2486,24 @@ impl App {
         }
         if self.finder.is_some() {
             match key.code {
-                KeyCode::Up => {
+                KeyCode::Up | KeyCode::Char('k')
+                    if key.code == KeyCode::Up || key.modifiers == KeyModifiers::CONTROL =>
+                {
                     if let Some(finder) = &mut self.finder {
                         finder.finder.select_previous();
                     }
                     return;
                 }
-                KeyCode::Down => {
+                KeyCode::Down | KeyCode::Char('j')
+                    if key.code == KeyCode::Down || key.modifiers == KeyModifiers::CONTROL =>
+                {
                     if let Some(finder) = &mut self.finder {
                         finder.finder.select_next();
                     }
                     return;
                 }
                 KeyCode::Tab | KeyCode::Enter if key.modifiers.is_empty() => {
-                    if self.accept_finder() || key.code == KeyCode::Tab {
+                    if self.accept_finder(key.code == KeyCode::Tab) || key.code == KeyCode::Tab {
                         return;
                     }
                 }
@@ -2154,85 +2514,84 @@ impl App {
                 _ => {}
             }
         }
+        if self.command_popup_key(key) {
+            return;
+        }
         match key.code {
             KeyCode::Char('c')
                 if control && self.panes.side_active() && self.composer.is_empty() =>
             {
                 self.side_ctrl_c();
             }
-            KeyCode::Char('c') if control => {
-                if !self.composer.is_empty() {
-                    self.stashed_draft = Some(self.composer.take());
-                    self.flash("draft cleared · ctrl+z to restore");
-                } else if self
-                    .quit_armed
-                    .is_some_and(|armed| armed.elapsed() < QUIT_CONFIRMATION)
-                {
-                    self.quit = true;
-                } else {
-                    self.quit_armed = Some(Instant::now());
-                    self.confirm(if busy {
-                        "press ctrl+c again to quit · the turn continues when you resume · esc esc interrupts it"
-                    } else {
-                        "press ctrl+c again to quit"
-                    });
-                }
+            KeyCode::Char('c') if control && self.active_transcript().expanded() => {
+                self.close_full_detail();
             }
-            KeyCode::Char('z') if control => match self.stashed_draft.take() {
-                Some(draft) => {
-                    let current = self.composer.take();
-                    self.composer.set_text(if current.is_empty() {
-                        draft
-                    } else {
-                        format!("{draft}\n{current}")
-                    });
-                }
-                None => self.flash("no cleared draft to restore"),
-            },
+            KeyCode::Char('c') if control => self.ctrl_c(busy),
+            KeyCode::Char('d') if control && self.composer.is_empty() && !busy => {
+                self.quit = true;
+            }
+            KeyCode::Char('z') if alt => self.restore_draft(),
+            KeyCode::Esc if self.composer.clear_selection() => {}
             KeyCode::Esc if self.panes.side_active() => self.side_escape(),
-            KeyCode::Esc => {
-                if busy || self.focus.is_some() {
-                    if self
-                        .esc_armed
-                        .is_some_and(|armed| armed.elapsed() < QUIT_CONFIRMATION)
-                    {
-                        self.esc_armed = None;
-                        match self.focus {
-                            Some(id) => self.interrupt_focused(Scope::Main, id),
-                            None => self.interrupt(),
-                        }
-                    } else {
-                        self.esc_armed = Some(Instant::now());
-                        self.confirm("press esc again to interrupt");
-                    }
-                } else if self.queue.selected().is_some() {
-                    self.queue.clear_selection();
+            KeyCode::Esc if self.active_transcript().expanded() => self.close_full_detail(),
+            KeyCode::Esc => self.escape(busy),
+            KeyCode::Char('p') if control => self.command("model"),
+            KeyCode::Char('s') if control => self.command("thinking"),
+            KeyCode::Char('t') if control => self.cycle_thinking(),
+            KeyCode::Char('t') if alt => self.show_tree = !self.show_tree,
+            KeyCode::Char('o') if control => self.toggle_full_detail(),
+            KeyCode::Char('o') if alt => self.cycle_display_mode(),
+            KeyCode::Char('x') if control => self.open_agent_list(),
+            KeyCode::Up if key.modifiers.is_empty() && self.steer_waits() => self.recall_queued(),
+            KeyCode::Down
+                if key.modifiers.is_empty()
+                    && self.composer.is_empty()
+                    && !self.composer.history().is_browsing()
+                    && !self.agent_rows().is_empty() =>
+            {
+                self.open_agent_list();
+            }
+            KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::SUPER) => {
+                if self.composer.is_empty() {
+                    self.command("resume");
+                } else {
+                    self.flash("send or clear your draft first");
                 }
             }
-            KeyCode::Char('d') if control => self.command("model"),
-            KeyCode::Char('s') if control => self.command("thinking"),
-            KeyCode::Char('o') if control => {
-                let mode = self.active_transcript().cycle_mode();
-                self.flash(format!("tools: {} · ctrl+o cycles", mode.label()));
-            }
-            KeyCode::Char('t') if control => self.show_tree = !self.show_tree,
             KeyCode::Char('r') if control => self.open_recent_prompts(),
             KeyCode::Char('g') if control => self.edit_externally(terminal),
             KeyCode::Char('l') if control => drop(terminal.clear()),
             KeyCode::Char('v') if control => self.paste_image(),
-            KeyCode::F(1) => self.overlay = Some(Overlay::Help),
-            KeyCode::PageUp => {
+            KeyCode::F(1) => self.overlay = Some(Overlay::Help(0)),
+            KeyCode::PageUp if !self.composer.overflows() => {
                 let transcript = self.active_transcript();
                 transcript.scroll_up(transcript.page());
             }
-            KeyCode::PageDown => {
+            KeyCode::PageDown if !self.composer.overflows() => {
                 let transcript = self.active_transcript();
                 transcript.scroll_down(transcript.page());
             }
-            KeyCode::Home if control => self.active_transcript().scroll_to_top(),
-            KeyCode::End if control => self.active_transcript().scroll_to_bottom(),
+            KeyCode::Home if control && self.composer.is_empty() => {
+                self.active_transcript().scroll_to_top();
+            }
+            KeyCode::End if control && self.composer.is_empty() => {
+                self.active_transcript().scroll_to_bottom();
+            }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::SUPER) => {
+                if let Some(text) = self.composer.selection() {
+                    self.pending_copy =
+                        Some((text.to_owned(), "copied the selection to the clipboard"));
+                }
+            }
+            KeyCode::Char('x') if key.modifiers.contains(KeyModifiers::SUPER) => {
+                if let Some(text) = self.composer.cut() {
+                    self.pending_copy = Some((text, "cut the selection to the clipboard"));
+                    self.command_choice = None;
+                    self.update_finder();
+                }
+            }
             KeyCode::F(2) => self.cycle_focus(),
-            KeyCode::Up if alt => self.recall_queued(),
+            KeyCode::Up if alt && self.composer.is_empty() => self.recall_queued(),
             KeyCode::Char('u') if alt => self.recall_queued(),
             KeyCode::Tab
                 if self.composer.is_empty()
@@ -2251,14 +2610,7 @@ impl App {
                 self.toggle_pane();
             }
             KeyCode::Tab
-                if self.composer.text().starts_with('/') && !self.composer.text().contains(' ') =>
-            {
-                if let Some(command) = crate::commands::complete(
-                    self.composer.text(),
-                    self.host.config.clients.panel_command(),
-                ) {
-                    self.composer.set_text(format!("{command} "));
-                }
+                if self.composer.text().starts_with('/') && !self.composer.text().contains(' ') => {
             }
             KeyCode::Tab if self.complete_agent_argument() => {}
             KeyCode::Tab if busy && !self.composer.text().trim().is_empty() => {
@@ -2276,9 +2628,247 @@ impl App {
                     self.finder = None;
                     self.submit(text, false);
                 }
-                ComposerAction::Edited | ComposerAction::Moved => self.update_finder(),
+                ComposerAction::Edited => {
+                    self.command_choice = None;
+                    self.update_finder();
+                }
+                ComposerAction::Moved => self.update_finder(),
                 ComposerAction::Ignored => {}
             },
+        }
+    }
+
+    fn ctrl_c(&mut self, busy: bool) {
+        if busy && !self.composer.is_empty() {
+            self.clear_draft();
+            return;
+        }
+        if self
+            .quit_armed
+            .is_some_and(|armed| armed.elapsed() < QUIT_CONFIRMATION)
+        {
+            self.quit = true;
+            return;
+        }
+        let cleared = !busy && !self.composer.is_empty();
+        if busy {
+            self.stop_running();
+        } else if cleared {
+            self.stashed_draft = Some(self.composer.take());
+            self.finder = None;
+        }
+        self.quit_armed = Some(Instant::now());
+        self.confirm(
+            if cleared {
+                "press ctrl+c again to exit · alt+z restores the draft"
+            } else {
+                "press ctrl+c again to exit"
+            },
+            QUIT_CONFIRMATION,
+        );
+    }
+
+    fn escape(&mut self, busy: bool) {
+        if busy || self.focus.is_some() {
+            if self.press_escape(Escape::Interrupt) {
+                self.stop_running();
+            }
+        } else if self.queue.selected().is_some() {
+            self.queue.clear_selection();
+        } else if !self.composer.is_empty() {
+            if self.press_escape(Escape::Clear) {
+                self.clear_draft();
+            }
+        } else if self.press_escape(Escape::Rewind) {
+            self.open_rewind();
+        }
+    }
+
+    fn press_escape(&mut self, gesture: Escape) -> bool {
+        if self
+            .esc_armed
+            .is_some_and(|(armed, at)| armed == gesture && at.elapsed() < gesture.window())
+        {
+            self.esc_armed = None;
+            self.status = None;
+            return true;
+        }
+        self.esc_armed = Some((gesture, Instant::now()));
+        self.confirm(gesture.hint(), gesture.window());
+        false
+    }
+
+    fn stop_running(&mut self) {
+        match self.focus {
+            Some(id) => self.interrupt_focused(Scope::Main, id),
+            None => self.interrupt(),
+        }
+    }
+
+    fn clear_draft(&mut self) {
+        self.stashed_draft = Some(self.composer.take());
+        self.finder = None;
+        self.flash("draft cleared · alt+z restores it");
+    }
+
+    fn restore_draft(&mut self) {
+        let Some(draft) = self.stashed_draft.take() else {
+            self.flash("no cleared draft to restore");
+            return;
+        };
+        let current = self.composer.take();
+        self.composer.set_text(if current.is_empty() {
+            draft
+        } else {
+            format!("{draft}\n{current}")
+        });
+    }
+
+    #[cfg(unix)]
+    fn suspend(&mut self) {
+        use nanocode_sys::unix::{process_group, session_of, signal};
+
+        let result = match session_of(0) {
+            Ok(session) if process_group() == session => {
+                self.flash("to suspend, start nanocode from a shell with job control");
+                return;
+            }
+            Ok(_) => signal::raise(nanocode_sys::libc::SIGTSTP),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            self.flash(format!("suspend failed: {error}"));
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn suspend(&mut self) {
+        self.flash("ctrl+z suspends to the shell only on unix");
+    }
+
+    fn toggle_full_detail(&mut self) {
+        let transcript = self.active_transcript();
+        transcript.toggle_expanded();
+        let open = transcript.expanded();
+        self.flash(if open {
+            "full detail · ctrl+o or esc closes · alt+o cycles beautified and raw"
+        } else {
+            "full detail closed"
+        });
+    }
+
+    fn close_full_detail(&mut self) {
+        self.active_transcript()
+            .set_mode(nanocode_tui::transcript::DisplayMode::Collapsed);
+        self.flash("full detail closed");
+    }
+
+    fn cycle_display_mode(&mut self) {
+        let transcript = self.active_transcript();
+        let mode = transcript.cycle_mode();
+        let label = if transcript.is_quiet() && !transcript.expanded() {
+            "quiet"
+        } else {
+            mode.label()
+        };
+        self.flash(format!("tools: {label} · alt+o cycles"));
+    }
+
+    fn cycle_thinking(&mut self) {
+        let (model, thinking, tier, route) = self
+            .pending_switch
+            .clone()
+            .unwrap_or_else(|| (self.model.clone(), self.thinking, self.tier, self.route));
+        let levels = model
+            .capabilities(nanocode::ModelTransport::Native)
+            .thinking()
+            .collect::<Vec<_>>();
+        if levels.is_empty() {
+            self.flash(format!("{model} reports no thinking levels"));
+            return;
+        }
+        let next = levels
+            .iter()
+            .position(|level| *level == thinking)
+            .map_or_else(
+                || model.default_thinking(),
+                |index| levels[(index + 1) % levels.len()],
+            );
+        self.request_switch(model, next, tier, route);
+        self.flash(if self.pending_switch.is_some() {
+            format!("thinking: {next} after this turn · ctrl+t cycles")
+        } else {
+            format!("thinking: {next} · ctrl+t cycles")
+        });
+    }
+
+    fn steer_waits(&self) -> bool {
+        self.composer.is_empty()
+            && !self.composer.history().is_browsing()
+            && self
+                .recallable()
+                .is_some_and(|item| item.kind == QueueKind::Steer)
+    }
+
+    fn command_popup_key(&mut self, key: KeyEvent) -> bool {
+        let code = match key.code {
+            KeyCode::Char('k') if key.modifiers == KeyModifiers::CONTROL => KeyCode::Up,
+            KeyCode::Char('j') if key.modifiers == KeyModifiers::CONTROL => KeyCode::Down,
+            code @ (KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::Enter)
+                if key.modifiers.is_empty() =>
+            {
+                code
+            }
+            _ => return false,
+        };
+        let Some(crate::commands::Popup::Choices {
+            mut candidates,
+            selected,
+        }) = self.command_popup()
+        else {
+            return false;
+        };
+        match (code, selected) {
+            (KeyCode::Up | KeyCode::Down, _) if !self.composer.history().is_browsing() => {
+                let count = candidates.len();
+                let index = match (selected, code == KeyCode::Down) {
+                    (Some(index), true) => (index + 1) % count,
+                    (Some(index), false) => (index + count - 1) % count,
+                    (None, true) => 0,
+                    (None, false) => count - 1,
+                };
+                self.choose_command(&candidates[index]);
+                true
+            }
+            (KeyCode::Tab, None) => {
+                if !self.complete_agent_argument() {
+                    self.composer.set_text(candidates.swap_remove(0).completion);
+                }
+                true
+            }
+            (KeyCode::Tab, Some(index)) => {
+                self.composer
+                    .set_text(candidates.swap_remove(index).completion);
+                true
+            }
+            (KeyCode::Enter, Some(index)) => {
+                let text = candidates
+                    .swap_remove(index)
+                    .completion
+                    .trim_end()
+                    .to_owned();
+                if crate::commands::needs_argument(&text) {
+                    self.composer.set_text(format!("{text} "));
+                    return true;
+                }
+                drop(self.composer.take());
+                self.composer.history_mut().push(text.clone());
+                self.quit_armed = None;
+                self.finder = None;
+                self.submit(text, false);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -2596,8 +3186,9 @@ impl App {
                         _ => Ok((route, model)),
                     }) {
                     Ok((route, model)) => {
-                        let model = match crate::host::follows_harness(route, &model) {
-                            true => crate::host::on_harness(&model, &self.model.family()),
+                        let family = self.model.family();
+                        let model = match crate::host::follows_harness(route, &model, &family) {
+                            true => crate::host::on_harness(&model, &family),
                             false => model,
                         };
                         let picker = models::thinking_picker(&model, route, self.thinking);
@@ -2619,6 +3210,9 @@ impl App {
                 }
                 Err(error) => self.notice(NoticeLevel::Error, error.to_string()),
             },
+            "fast" if argument == "on" => self.switch_tier(ServiceTier::Fast),
+            "fast" if argument == "off" => self.switch_tier(ServiceTier::Standard),
+            "ultrafast" => self.ultrafast(argument),
             "fast" | "tier" => {
                 let capabilities = self.model.capabilities(nanocode::ModelTransport::Native);
                 let tiers = capabilities.service_tiers().collect::<Vec<_>>();
@@ -2640,11 +3234,13 @@ impl App {
                 self.request_switch(self.model.clone(), self.thinking, tier, self.route);
             }
             "btw" => self.btw(argument.to_owned()),
+            "rename" => self.rename(argument),
             "collapse" => self.collapse_side(),
             "split" => self.split_side(),
             "close" => self.close_side(),
             "zoom" => self.zoom_pane(),
-            "login" => self.login(argument),
+            "login" | "provider" if argument.is_empty() => self.open_login(),
+            "login" | "provider" => self.login(argument),
             "fund" => self.fund(argument),
             "default" | "defaults" => self.save_defaults(argument),
             "account" => self.account(),
@@ -2652,6 +3248,8 @@ impl App {
             "pass" => self.pass(argument),
             "resume" | "sessions" => self.open_session_picker(),
             "new" | "clear" => self.new_session(),
+            "reset" => self.reset_session(),
+            "fork" => self.open_rewind(),
             "agents" => self.agents_command(argument),
             name if self
                 .host
@@ -2664,32 +3262,12 @@ impl App {
             }
             "stop" | "stop-agent" => self.stop_command(Scope::Main, argument),
             "compact" => self.compact(),
-            "runner" => self.runner_command(argument),
-            "session" | "status" => {
-                let session = self.session_id().unwrap_or_else(|| "not started".into());
-                let store = if self.host.config.store.is_some() {
-                    "durable"
-                } else {
-                    "ephemeral"
-                };
-                let remote = self.runner_status();
-                let route = self
-                    .host
-                    .config
-                    .gateway
-                    .as_ref()
-                    .map_or_else(String::new, |gateway| format!(" · {}", gateway.describe()));
-                self.notice(
-                    NoticeLevel::Info,
-                    format!(
-                        "session {session} ({store}) · {} · thinking {} · {} · {} · {remote}{route}",
-                        self.route.label(&self.model),
-                        self.thinking,
-                        self.tier.as_str(),
-                        self.host.config.workspace.display()
-                    ),
-                );
-            }
+            "hands" | "runner" => self.runner_command(argument),
+            "session" | "status" => self.status_report(),
+            "stats" => self.slash.terminal = Some(crate::slash::TerminalRequest::Stats),
+            "version" => self.version(),
+            "sound" => self.sound(argument),
+            "statusline" => self.statusline(argument),
             "id" => match self.session_id() {
                 Some(session) => {
                     self.notice(NoticeLevel::Info, format!("session {session}"));
@@ -2698,20 +3276,20 @@ impl App {
                 None => self.flash("no session yet; send a message to start one"),
             },
             "expand" => self.active_transcript().toggle_expanded(),
+            "quiet" => self.toggle_quiet(),
             "agent" | "focus" => self.focus_command(Scope::Main, argument),
             "theme" if argument.is_empty() => self.open_theme_picker(),
             "theme" => self.set_theme(argument),
             "copy" => self.copy_last_reply(),
-            "context" => self.context_report(),
+            "context" | "usage" => self.context_report(),
             "skills" | "skill" => self.open_skills(),
-            "image" | "paste" => self.paste_image(),
-            "detach" => {
-                let count = self.attachments.len();
-                self.attachments.clear();
-                self.flash(format!("removed {count} attachment(s)"));
-            }
+            "image" | "img" => self.attach_image(argument),
+            "paste" => self.paste_image(),
+            "images" => self.images(argument),
+            "detach" => self.images("clear"),
             "mouse" => self.toggle_mouse = true,
-            "help" | "keys" | "?" => self.overlay = Some(Overlay::Help),
+            "help" => self.open_help(),
+            "keys" | "?" => self.overlay = Some(Overlay::Help(0)),
             "quit" | "exit" | "q" => self.quit = true,
             "reload" | "restart" => self.request_reload(true),
             "commands" => self.list_user_commands(),
@@ -2754,14 +3332,62 @@ impl App {
         lines.join(" · ")
     }
 
+    fn runner_list(&self) -> String {
+        let pool = self.host.runtime.runner_pool();
+        let executors = pool.code_mode_executors();
+        let (label, snapshot) = match &self.agent {
+            Some(agent) => (
+                "Session exec target",
+                executors
+                    .for_session(
+                        agent.session_id(),
+                        &agent.session().lineage.root_session_id,
+                        None,
+                    )
+                    .selection_snapshot(Some(agent.session_id())),
+            ),
+            None => (
+                "New session exec target",
+                executors.selection_snapshot(None),
+            ),
+        };
+        let readiness = snapshot.readiness();
+        let placement = match snapshot.target() {
+            Some(target) => {
+                let target = match target {
+                    ExecutorSelection::Local => "this machine",
+                    ExecutorSelection::Executor(name) => name,
+                };
+                format!("{label} {target} ({}, {readiness})", snapshot.reason())
+            }
+            None => format!("{label} pending ({readiness})"),
+        };
+        let mut lines = vec![placement];
+        let runners = pool.list();
+        let servers = pool.servers();
+        if runners.is_empty() && servers.is_empty() {
+            lines.push("no runners or listeners".to_owned());
+        }
+        lines.extend(runners.iter().map(|runner| {
+            let runs_cells = executors.get(&runner.name).map(|host| host.runs_cells());
+            runner_info(runner, runs_cells)
+        }));
+        lines.extend(
+            servers
+                .iter()
+                .map(|server| format!("listening {}", server.endpoint())),
+        );
+        lines.join("\n")
+    }
+
     fn runner_command(&mut self, argument: &str) {
         let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "runner_command", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
         let Some(words) = shlex_words(argument) else {
-            self.notice(NoticeLevel::Error, "unterminated quote in /runner command");
+            self.notice(NoticeLevel::Error, "unterminated quote in /hands command");
             return;
         };
         let parsed = crate::commands::RunnerCommand::try_parse_from(
-            std::iter::once("/runner".to_owned()).chain(words),
+            std::iter::once("/hands".to_owned()).chain(words),
         );
         let action = match parsed {
             Ok(command) => command
@@ -2781,25 +3407,7 @@ impl App {
         let tx = self.tx.clone();
         match action {
             crate::commands::RunnerAction::List => {
-                let mut lines = runtime
-                    .list_runners()
-                    .iter()
-                    .map(runner_info)
-                    .collect::<Vec<_>>();
-                lines.extend(
-                    runtime
-                        .runner_servers()
-                        .iter()
-                        .map(|server| format!("listening {}", server.endpoint())),
-                );
-                self.notice(
-                    NoticeLevel::Info,
-                    if lines.is_empty() {
-                        "no runners or listeners".into()
-                    } else {
-                        lines.join("\n")
-                    },
-                );
+                self.notice(NoticeLevel::Info, self.runner_list());
             }
             crate::commands::RunnerAction::Connect {
                 url,
@@ -2837,7 +3445,7 @@ impl App {
                             }
                             (
                                 NoticeLevel::Info,
-                                format!("connected runner {}", runner_info(&info)),
+                                format!("connected runner {}", runner_info(&info, None)),
                             )
                         }
                         Err(error) => (
@@ -2851,6 +3459,9 @@ impl App {
             }
             crate::commands::RunnerAction::Listen { address, token } => {
                 let mut config = RunnerServerConfig::listen(address.to_string());
+                if let Some(agent) = &self.agent {
+                    config = config.session(agent.session_id());
+                }
                 if let Some(token) = token {
                     config = config.token(token);
                 }
@@ -2918,6 +3529,7 @@ impl App {
                         NoticeLevel::Info,
                         "stopped runner listeners".into(),
                     )));
+                    drop(tx.send(AppEvent::SyncListeners));
                 });
             }
         }
@@ -2925,16 +3537,46 @@ impl App {
 
     fn overlay_key(&mut self, key: KeyEvent) {
         let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "overlay_key", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        if control && key.code == KeyCode::Char('c') {
+            self.close_overlay();
+            return;
+        }
+        let toggled = match (&self.overlay, key.code) {
+            (
+                Some(
+                    Overlay::Picker(
+                        PickerPurpose::Model(_)
+                        | PickerPurpose::Thinking(..)
+                        | PickerPurpose::Tier(..),
+                        _,
+                    )
+                    | Overlay::Dial { .. },
+                ),
+                KeyCode::Char('p'),
+            )
+            | (Some(Overlay::Picker(PickerPurpose::Agents(_), _)), KeyCode::Char('x')) => control,
+            _ => false,
+        };
+        if toggled {
+            self.overlay = None;
+            return;
+        }
         let Some(overlay) = &mut self.overlay else {
             return;
         };
         let action = match overlay {
-            Overlay::Help => {
-                if matches!(
-                    key.code,
-                    KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::F(1)
-                ) {
-                    self.overlay = None;
+            Overlay::Help(section) => {
+                let sections = crate::help::SECTIONS.len();
+                match key.code {
+                    KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::F(1) => {
+                        self.overlay = None;
+                    }
+                    KeyCode::Tab | KeyCode::Right => *section = (*section + 1) % sections,
+                    KeyCode::BackTab | KeyCode::Left => {
+                        *section = (*section + sections - 1) % sections;
+                    }
+                    _ => {}
                 }
                 return;
             }
@@ -2969,21 +3611,17 @@ impl App {
         };
         match action {
             PickerAction::Cancelled => {
-                let Some(Overlay::Picker(purpose, _)) = self.overlay.take() else {
-                    return;
-                };
-                if matches!(purpose, PickerPurpose::Permission) {
+                if let Some(Overlay::Picker(PickerPurpose::Permission, _)) = &self.overlay {
+                    self.overlay = None;
                     self.answer_ask(false);
+                    return;
                 }
-                if matches!(purpose, PickerPurpose::Question) {
+                if let Some(Overlay::Picker(PickerPurpose::Question, _)) = &self.overlay {
+                    self.overlay = None;
                     self.decline_questions();
+                    return;
                 }
-                if matches!(purpose, PickerPurpose::Session(_))
-                    && self.agent.is_none()
-                    && !self.starting
-                {
-                    self.quit = true;
-                }
+                self.close_overlay();
             }
             PickerAction::Selected(index) => {
                 let Some(Overlay::Picker(purpose, picker)) = self.overlay.take() else {
@@ -2992,6 +3630,15 @@ impl App {
                 self.picked(purpose, &picker, index);
             }
             PickerAction::Changed | PickerAction::Ignored => {}
+        }
+    }
+
+    fn close_overlay(&mut self) {
+        if let Some(Overlay::Picker(PickerPurpose::Session(_), _)) = self.overlay.take()
+            && self.agent.is_none()
+            && !self.starting
+        {
+            self.quit = true;
         }
     }
 
@@ -3027,7 +3674,7 @@ impl App {
         Ok(match self.route {
             _ if *family == self.model.family() => (self.route, self.model.clone()),
             Route::Tempo => (Route::Tempo, crate::host::on_harness(&self.model, family)),
-            Route::Native | Route::Boundless => (
+            Route::Native | Route::Boundless | Route::OpenCodeGo => (
                 Route::Native,
                 self.host.config.clients.default_model(family)?,
             ),
@@ -3074,8 +3721,9 @@ impl App {
                 let Some((route, model)) = choices.get(index).cloned().flatten() else {
                     return;
                 };
-                let model = match crate::host::follows_harness(route, &model) {
-                    true => crate::host::on_harness(&model, &self.model.family()),
+                let family = self.model.family();
+                let model = match crate::host::follows_harness(route, &model, &family) {
+                    true => crate::host::on_harness(&model, &family),
                     false => model,
                 };
                 let thinking = if model.supports_thinking(self.thinking) {
@@ -3117,16 +3765,32 @@ impl App {
                     ));
                 }
             }
+            PickerPurpose::Rewind(rewinds) => {
+                if let Some(rewind) = rewinds.get(index) {
+                    self.rewind(rewind.clone());
+                }
+            }
+            PickerPurpose::Help(entries) => {
+                if let Some(Some(entry)) = entries.get(index) {
+                    self.help_picked(entry);
+                }
+            }
+            PickerPurpose::StatusLine => self.statusline_picked(index),
+            PickerPurpose::Login => self.login_picked(index),
+            PickerPurpose::Agents(ids) => {
+                if let Some(id) = ids.get(index) {
+                    self.switch_agent(*id);
+                }
+            }
             PickerPurpose::Recent(entries) => {
                 if let Some(entry) = entries.get(index) {
                     self.composer.set_text(entry.clone());
                 }
             }
             PickerPurpose::Session(sessions) => {
-                let Some(session) = crate::sessions::session_at(&sessions, picker, index) else {
-                    return;
-                };
-                self.resume(session.record.session_id.clone());
+                if let Some(id) = sessions.session_id(index) {
+                    self.resume(id.to_owned());
+                }
             }
         }
     }
@@ -3236,16 +3900,6 @@ pub fn subagent_status(status: &AgentStatus) -> (NodeStatus, String) {
         AgentStatus::Interrupted => (NodeStatus::Idle, "interrupted".into()),
         AgentStatus::Failed { error } => (NodeStatus::Failed, error.clone()),
         AgentStatus::Closing | AgentStatus::Closed => (NodeStatus::Closed, String::new()),
-    }
-}
-
-pub fn family_label(family: &HarnessFamily) -> &'static str {
-    if *family == HarnessFamily::Claude {
-        "Claude"
-    } else if family.as_str() == nanocode::antigravity::FAMILY {
-        "Antigravity"
-    } else {
-        "Codex"
     }
 }
 

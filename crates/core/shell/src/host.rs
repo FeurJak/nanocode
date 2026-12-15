@@ -46,6 +46,7 @@ pub(crate) struct Vfs {
     pub(crate) answers: Option<Answers>,
     pub(crate) unanswered: RefCell<Option<String>>,
     pub(crate) control: OnceCell<ControlHandle>,
+    pub(crate) memory: OnceCell<Rc<psh_engine::Memory>>,
     pub(crate) spawned: Cell<u32>,
     pub(crate) without: Vec<Vec<u8>>,
     pub(crate) children: Cell<u64>,
@@ -92,6 +93,10 @@ impl Vfs {
     }
 
     fn charge(&self) -> io::Result<()> {
+        if self.control.get().is_some_and(ControlHandle::exceeded) {
+            self.refuse(Limit::Memory);
+            return Err(io::Error::other("the command held too much memory"));
+        }
         let used = self.operations.get() + 1;
         if used > self.limits.operations {
             self.refuse(Limit::Operations);

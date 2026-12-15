@@ -1,17 +1,28 @@
 use crate::postgres::{DatabaseError, PgError};
-use nanocode_durability_core::SqlRow;
+use nanocode_durability_core::{SqlParam, SqlRow};
 use std::ops::Range;
 
 pub(super) const PROTOCOL_VERSION: i32 = 196_608;
 pub(super) const SSL_REQUEST: i32 = 80_877_103;
 const CANCEL_REQUEST: i32 = 80_877_102;
 pub(super) const TEXT_OID: u32 = 25;
+const INT8_OID: u32 = 20;
+const BYTEA_OID: u32 = 17;
+const BYTEA_ARRAY_OID: u32 = 1001;
+const ARRAY_DIMENSIONS: i32 = 1;
+const ARRAY_FIELDS: usize = 3;
+const DIMENSION_FIELDS: usize = 2;
+const ARRAY_LOWER_BOUND: i32 = 1;
+const ARRAY_WITHOUT_NULLS: i32 = 0;
 const MESSAGE_BYTES_MAX: usize = 0x3fff_ffff;
 const LENGTH_BYTES: usize = 4;
-const HEADER_BYTES: usize = 1 + LENGTH_BYTES;
+pub(super) const HEADER_BYTES: usize = 1 + LENGTH_BYTES;
 pub(super) const READ_BUFFER_BYTES: usize = 8192;
+const STACK_PARAMS: usize = 16;
+pub(super) const STACK_COLUMNS: usize = 16;
 const TEXT_FORMAT: i16 = 0;
-const NULL_LENGTH: i32 = -1;
+const BINARY_FORMAT: i16 = 1;
+pub(super) const NULL_LENGTH: i32 = -1;
 
 pub(super) mod tag {
     pub const AUTHENTICATION: u8 = b'R';
@@ -21,6 +32,7 @@ pub(super) mod tag {
     pub const CLOSE_COMPLETE: u8 = b'3';
     pub const COMMAND_COMPLETE: u8 = b'C';
     pub const DATA_ROW: u8 = b'D';
+    pub const DESCRIBE: u8 = b'D';
     pub const EMPTY_QUERY: u8 = b'I';
     pub const ERROR: u8 = b'E';
     pub const EXECUTE: u8 = b'E';
@@ -32,6 +44,7 @@ pub(super) mod tag {
     pub const PARSE: u8 = b'P';
     pub const PARSE_COMPLETE: u8 = b'1';
     pub const PASSWORD: u8 = b'p';
+    pub const PORTAL_SUSPENDED: u8 = b's';
     pub const QUERY: u8 = b'Q';
     pub const READY: u8 = b'Z';
     pub const ROW_DESCRIPTION: u8 = b'T';
@@ -142,17 +155,113 @@ pub(super) fn parse(
     out: &mut Vec<u8>,
     name: &str,
     sql: &str,
-    parameters: usize,
+    types: impl ExactSizeIterator<Item = u32>,
 ) -> Result<(), PgError> {
     checked(sql)?;
-    let declared = count(parameters, "parameters")?;
+    let declared = count(types.len(), "parameters")?;
     frame(out, Some(tag::PARSE), |out| {
         cstr(out, name);
         cstr(out, sql);
         out.extend_from_slice(&declared.to_be_bytes());
-        for _ in 0..parameters {
-            out.extend_from_slice(&TEXT_OID.to_be_bytes());
+        for oid in types {
+            out.extend_from_slice(&oid.to_be_bytes());
         }
+    });
+    Ok(())
+}
+
+pub(super) const fn oid(param: &SqlParam<'_>) -> u32 {
+    match param {
+        SqlParam::Text(_) => TEXT_OID,
+        SqlParam::Int(_) => INT8_OID,
+        SqlParam::Bytes(_) => BYTEA_OID,
+        SqlParam::BytesArray(_) => BYTEA_ARRAY_OID,
+    }
+}
+
+const fn format(param: &SqlParam<'_>) -> i16 {
+    match param {
+        SqlParam::Text(_) => TEXT_FORMAT,
+        SqlParam::Int(_) | SqlParam::Bytes(_) | SqlParam::BytesArray(_) => BINARY_FORMAT,
+    }
+}
+
+fn encoded_length(param: &SqlParam<'_>) -> Result<i32, PgError> {
+    match param {
+        SqlParam::Text(text) => length(text.len()),
+        SqlParam::Int(_) => length(size_of::<i64>()),
+        SqlParam::Bytes(bytes) => length(bytes.len()),
+        SqlParam::BytesArray(values) => {
+            let fields = ARRAY_FIELDS + DIMENSION_FIELDS * usize::from(!values.is_empty());
+            length(values.iter().fold(fields * LENGTH_BYTES, |total, value| {
+                total.saturating_add(LENGTH_BYTES.saturating_add(value.len()))
+            }))
+        }
+    }
+}
+
+fn encode(out: &mut Vec<u8>, param: &SqlParam<'_>) {
+    match param {
+        SqlParam::Text(text) => out.extend_from_slice(text.as_bytes()),
+        SqlParam::Int(value) => out.extend_from_slice(&value.to_be_bytes()),
+        SqlParam::Bytes(bytes) => out.extend_from_slice(bytes),
+        SqlParam::BytesArray(values) => {
+            let dimensions = if values.is_empty() {
+                0
+            } else {
+                ARRAY_DIMENSIONS
+            };
+            out.extend_from_slice(&dimensions.to_be_bytes());
+            out.extend_from_slice(&ARRAY_WITHOUT_NULLS.to_be_bytes());
+            out.extend_from_slice(&BYTEA_OID.to_be_bytes());
+            if !values.is_empty() {
+                let elements = i32::try_from(values.len()).expect("checked by encoded_length");
+                out.extend_from_slice(&elements.to_be_bytes());
+                out.extend_from_slice(&ARRAY_LOWER_BOUND.to_be_bytes());
+            }
+            for value in *values {
+                let bytes = i32::try_from(value.len()).expect("checked by encoded_length");
+                out.extend_from_slice(&bytes.to_be_bytes());
+                out.extend_from_slice(value);
+            }
+        }
+    }
+}
+
+pub(super) fn bind_typed(
+    out: &mut Vec<u8>,
+    statement: &str,
+    parameters: &[SqlParam<'_>],
+) -> Result<(), PgError> {
+    let declared = count(parameters.len(), "parameters")?;
+    let mut inline = [0_i32; STACK_PARAMS];
+    let mut overflow = Vec::new();
+    let lengths: &[i32] = if parameters.len() <= STACK_PARAMS {
+        for (slot, parameter) in inline.iter_mut().zip(parameters) {
+            *slot = encoded_length(parameter)?;
+        }
+        &inline[..parameters.len()]
+    } else {
+        overflow.reserve_exact(parameters.len());
+        for parameter in parameters {
+            overflow.push(encoded_length(parameter)?);
+        }
+        &overflow
+    };
+    frame(out, Some(tag::BIND), |out| {
+        cstr(out, "");
+        cstr(out, statement);
+        out.extend_from_slice(&declared.to_be_bytes());
+        for parameter in parameters {
+            out.extend_from_slice(&format(parameter).to_be_bytes());
+        }
+        out.extend_from_slice(&declared.to_be_bytes());
+        for (parameter, &bytes) in parameters.iter().zip(lengths) {
+            out.extend_from_slice(&bytes.to_be_bytes());
+            encode(out, parameter);
+        }
+        out.extend_from_slice(&1_i16.to_be_bytes());
+        out.extend_from_slice(&BINARY_FORMAT.to_be_bytes());
     });
     Ok(())
 }
@@ -179,10 +288,21 @@ pub(super) fn bind(out: &mut Vec<u8>, statement: &str, parameters: &[&str]) -> R
     Ok(())
 }
 
+pub(super) fn describe_portal(out: &mut Vec<u8>) {
+    frame(out, Some(tag::DESCRIBE), |out| {
+        out.push(b'P');
+        cstr(out, "");
+    });
+}
+
 pub(super) fn execute(out: &mut Vec<u8>) {
+    execute_limit(out, 0);
+}
+
+pub(super) fn execute_limit(out: &mut Vec<u8>, max_rows: i32) {
     frame(out, Some(tag::EXECUTE), |out| {
         cstr(out, "");
-        out.extend_from_slice(&0_i32.to_be_bytes());
+        out.extend_from_slice(&max_rows.to_be_bytes());
     });
 }
 
@@ -197,18 +317,21 @@ pub(super) fn terminate(out: &mut Vec<u8>) {
 pub(super) struct Inbox {
     bytes: Vec<u8>,
     start: usize,
+    end: usize,
 }
 
 impl Inbox {
     pub(super) fn new() -> Self {
         Self {
-            bytes: Vec::with_capacity(READ_BUFFER_BYTES),
+            bytes: vec![0; READ_BUFFER_BYTES],
             start: 0,
+            end: 0,
         }
     }
 
-    pub(super) fn next(&mut self) -> Result<Option<(u8, Range<usize>)>, PgError> {
-        let available = &self.bytes[self.start..];
+    /// The tag and body length of the message whose header the inbox holds.
+    fn header(&self) -> Result<Option<(u8, usize)>, PgError> {
+        let available = &self.bytes[self.start..self.end];
         let Some(header) = available.get(..HEADER_BYTES) else {
             return Ok(None);
         };
@@ -224,7 +347,14 @@ impl Inbox {
                     tag as char
                 ))
             })?;
-        if available.len() < HEADER_BYTES + body {
+        Ok(Some((tag, body)))
+    }
+
+    pub(super) fn next(&mut self) -> Result<Option<(u8, Range<usize>)>, PgError> {
+        let Some((tag, body)) = self.header()? else {
+            return Ok(None);
+        };
+        if self.end - self.start < HEADER_BYTES + body {
             return Ok(None);
         }
         let begin = self.start + HEADER_BYTES;
@@ -236,15 +366,65 @@ impl Inbox {
         Body(&self.bytes[range])
     }
 
-    pub(super) fn room(&mut self) -> &mut Vec<u8> {
+    pub(super) fn room(&mut self) -> &mut [u8] {
         if self.start > 0 {
-            self.bytes.drain(..self.start);
+            self.bytes.copy_within(self.start..self.end, 0);
+            self.end -= self.start;
             self.start = 0;
         }
-        if self.bytes.capacity() == self.bytes.len() {
-            self.bytes.reserve(READ_BUFFER_BYTES);
+        if self.end == self.bytes.len() {
+            let message = self
+                .bytes
+                .get(1..HEADER_BYTES)
+                .map(|length| i32::from_be_bytes(length.try_into().expect("four length bytes")))
+                .and_then(|declared| usize::try_from(declared).ok())
+                .map_or(0, |declared| declared + 1);
+            self.bytes
+                .resize(message.max(self.end + READ_BUFFER_BYTES), 0);
         }
-        &mut self.bytes
+        &mut self.bytes[self.end..]
+    }
+
+    /// The body length of a data row too large for the base read buffer whose header is next and
+    /// whose body the inbox does not hold whole: a call reads it column by column into its own
+    /// allocations instead of growing the inbox to hold it.
+    pub(super) fn large_row(&self) -> Result<Option<usize>, PgError> {
+        if crate::postgres::sim::rows_buffered() {
+            return Ok(None);
+        }
+        Ok(self.header()?.and_then(|(tag, body)| {
+            (tag == tag::DATA_ROW
+                && HEADER_BYTES + body > READ_BUFFER_BYTES
+                && self.end - self.start < HEADER_BYTES + body)
+                .then_some(body)
+        }))
+    }
+
+    pub(super) const fn available(&self) -> usize {
+        self.end - self.start
+    }
+
+    /// The next bytes the inbox holds, consumed.
+    pub(super) fn split(&mut self, bytes: usize) -> &[u8] {
+        assert!(
+            bytes <= self.available(),
+            "an inbox splits only the bytes it holds"
+        );
+        let start = self.start;
+        self.start += bytes;
+        &self.bytes[start..self.start]
+    }
+
+    pub(super) const fn filled(&mut self, read: usize) {
+        self.end += read;
+    }
+
+    pub(super) fn shrink_if_idle(&mut self) {
+        if self.start == self.end && self.bytes.capacity() > READ_BUFFER_BYTES {
+            self.bytes = vec![0; READ_BUFFER_BYTES];
+            self.start = 0;
+            self.end = 0;
+        }
     }
 }
 
@@ -295,6 +475,19 @@ impl<'a> Body<'a> {
         self.0
     }
 
+    pub(super) fn row_description(mut self) -> Result<Vec<String>, PgError> {
+        let count = usize::try_from(self.i16()?).map_err(|_| {
+            PgError::Protocol("a row description with a negative column count".to_owned())
+        })?;
+        let mut names = Vec::with_capacity(count);
+        for _ in 0..count {
+            let name = self.cstr()?.to_owned();
+            let _ = self.take(18)?;
+            names.push(name);
+        }
+        Ok(names)
+    }
+
     pub(super) fn row(mut self) -> Result<SqlRow, PgError> {
         let columns = usize::try_from(self.i16()?)
             .map_err(|_| PgError::Protocol("a data row with a negative column count".to_owned()))?;
@@ -312,6 +505,39 @@ impl<'a> Body<'a> {
             row.push(Some(value.to_owned()));
         }
         Ok(row)
+    }
+
+    pub(super) fn visit_columns<R>(
+        mut self,
+        visit: impl FnOnce(&[Option<&'a [u8]>]) -> R,
+    ) -> Result<R, PgError> {
+        let columns = usize::try_from(self.i16()?)
+            .map_err(|_| PgError::Protocol("a data row with a negative column count".to_owned()))?;
+        if columns <= STACK_COLUMNS {
+            let mut inline: [Option<&'a [u8]>; STACK_COLUMNS] = [None; STACK_COLUMNS];
+            for slot in inline.iter_mut().take(columns) {
+                let declared = self.i32()?;
+                if declared == NULL_LENGTH {
+                    continue;
+                }
+                let bytes = usize::try_from(declared)
+                    .map_err(|_| PgError::Protocol(format!("a column of length {declared}")))?;
+                *slot = Some(self.take(bytes)?);
+            }
+            return Ok(visit(&inline[..columns]));
+        }
+        let mut row = Vec::with_capacity(columns);
+        for _ in 0..columns {
+            let declared = self.i32()?;
+            if declared == NULL_LENGTH {
+                row.push(None);
+                continue;
+            }
+            let bytes = usize::try_from(declared)
+                .map_err(|_| PgError::Protocol(format!("a column of length {declared}")))?;
+            row.push(Some(self.take(bytes)?));
+        }
+        Ok(visit(&row))
     }
 
     pub(super) fn error(mut self) -> Result<DatabaseError, PgError> {

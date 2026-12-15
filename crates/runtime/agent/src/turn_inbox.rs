@@ -9,7 +9,9 @@ use std::{
     time::Duration,
 };
 
-use nanocode_subagents::{AgentId, AgentUpdate, COMPLETION_REQUEST_PREFIX, ScopedAgentUpdate};
+use crate::durability::facts::COMPLETION_REQUEST_PREFIX;
+#[cfg(feature = "full")]
+use nanocode_subagents::{AgentId, AgentUpdate, Restoration, ScopedAgentUpdate};
 use nanocode_sync::future::{Either, select};
 use nanocode_sync::{Atom, Mailbox, Signal, oneshot};
 use nanocode_tool_host::embedded::HostFuture;
@@ -18,7 +20,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     Agent, AgentEvents, AgentRuntime, DurableOutcome, EventSink, NanocodeError, PromptRequest,
-    SessionEvent, SessionEvents, SteerReceiptStatus, SubagentUpdates, TurnControl, TurnResult,
+    SessionEvent, SessionEvents, SteerReceiptStatus, TurnControl, TurnResult,
     durability::{SessionRecord, SessionStore, StoreError},
     events::{
         AGENT_EVENT_PROTOCOL_VERSION, AcceptedInput, AgentEvent, AgentEventKind, AgentEventTiming,
@@ -26,7 +28,7 @@ use crate::{
     input::{Prompt, PromptInput},
     session_log::{LoggedEvent, Replaced, Started, TurnRecord, TurnState, now},
     stored_event::Stored,
-    turn_log::{EventLog, Guarded, Recording, TurnLog},
+    turn_log::{Dispatch, EventLog, Guarded, Recording, TurnLog},
 };
 
 pub mod sim {
@@ -38,6 +40,12 @@ pub mod sim {
         None,
         OwnedRequestHeld,
         OwnedCancelCloses,
+        PassEndSkipsSteerRead,
+        LatePassReplacesAnswer,
+        BlindRestart,
+        RejectedTurnRetries,
+        UnloggedCancelIgnored,
+        ResumeReplaysActive,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -216,6 +224,16 @@ impl Delivery {
         self.with(|delivered| delivered != Delivered::Ungiven)
     }
 
+    fn offer(&mut self, id: &str) {
+        self.0.entry(id.to_owned()).or_insert(Delivered::Ungiven);
+    }
+
+    fn unread(&self) -> Vec<String> {
+        let mut unread = self.with(|delivered| delivered != Delivered::Read);
+        unread.sort_unstable();
+        unread
+    }
+
     fn with(&self, keep: impl Fn(Delivered) -> bool) -> Vec<String> {
         self.0
             .iter()
@@ -292,6 +310,7 @@ struct Requests {
     requests: HashMap<String, Request>,
     turns: HashMap<String, String>,
     usage: HashMap<String, nanocode_agent_core::TurnUsage>,
+    cost_usd: HashMap<String, f64>,
     holder: Option<String>,
 }
 
@@ -328,10 +347,78 @@ impl Requests {
 
     fn finished(&mut self, id: &str) {
         self.usage.remove(id);
+        self.cost_usd.remove(id);
+        self.turns.retain(|_, request| request != id);
         if let Some(request) = self.requests.get_mut(id) {
             request.cancelled = false;
         }
         self.tidy(id);
+    }
+
+    fn resolve_owner(&self, attributed: Option<&str>, event_request_id: &str) -> Option<String> {
+        if let Some(id) = attributed {
+            return Some(id.to_owned());
+        }
+        if !event_request_id.is_empty() {
+            let mapped = self
+                .turns
+                .get(event_request_id)
+                .cloned()
+                .unwrap_or_else(|| self.owner(event_request_id));
+            if self.requests.contains_key(&mapped) {
+                return Some(mapped);
+            }
+        }
+        let mut running = self
+            .requests
+            .iter()
+            .filter(|(_, request)| request.running.is_some())
+            .map(|(id, _)| id);
+        if let Some(only) = running.next() {
+            if running.next().is_none() {
+                return Some(only.clone());
+            }
+        }
+        (!event_request_id.is_empty()).then(|| self.owner(event_request_id))
+    }
+
+    fn record_run_costs(&mut self, events: &[SessionEvent], request_ids: &[Option<String>]) {
+        for (event, request_id) in events.iter().zip(request_ids) {
+            #[allow(irrefutable_let_patterns)]
+        let SessionEvent::Agent { event, .. } = event else {
+                continue;
+            };
+            if !matches!(
+                event.kind,
+                AgentEventKind::RunCompleted | AgentEventKind::RunFailed
+            ) {
+                continue;
+            }
+            let Ok(payload) = serde_json::from_str::<RunCost>(event.payload.get()) else {
+                continue;
+            };
+            let Some(cost_usd) = payload.cost_usd.filter(|cost| cost.is_finite()) else {
+                continue;
+            };
+            if let Some(owner) = self.resolve_owner(request_id.as_deref(), &event.request_id) {
+                self.cost_usd.insert(owner, cost_usd);
+            }
+        }
+    }
+
+    fn attach_run_cost(&self, id: &str, state: TurnState, outcome: &mut Map<String, Value>) {
+        let has_estimated_cost = outcome
+            .get("ok")
+            .and_then(|ok| ok.get("usage"))
+            .and_then(|usage| usage.get("estimated_cost"))
+            .is_some();
+        if !outcome.contains_key("cost_usd")
+            && (!matches!(state, TurnState::Completed) || !has_estimated_cost)
+        {
+            if let Some(cost_usd) = self.cost_usd.get(id).copied() {
+                outcome.insert("cost_usd".into(), serde_json::json!(cost_usd));
+            }
+        }
     }
 }
 
@@ -422,6 +509,7 @@ impl<L: ?Sized> Shared<L> {
         for (request_id, control) in agent.turn_controls() {
             if target.is_some_and(|target| target != request_id)
                 || self.state.read(|state| state.cancelled(&request_id))
+                || agent.is_request_cancelled(&request_id)
             {
                 continue;
             }
@@ -442,13 +530,17 @@ enum Streamed {
     Reasoning,
 }
 
+#[cfg(feature = "full")]
 type Scope = Option<(String, AgentId)>;
+#[cfg(not(feature = "full"))]
+type Scope = Option<(String, u64)>;
 
 enum Origin {
     Agent {
         timing: AgentEventTiming,
         received_ns: u64,
     },
+    #[cfg(feature = "full")]
     Subagent {
         detach: bool,
         root_session_id: String,
@@ -471,6 +563,7 @@ impl Origin {
                 },
                 event,
             )),
+            #[cfg(feature = "full")]
             SessionEvent::Subagent(ScopedAgentUpdate {
                 detach,
                 root_session_id,
@@ -484,6 +577,7 @@ impl Origin {
                 },
                 event,
             )),
+            #[cfg(feature = "full")]
             event @ SessionEvent::Subagent(_) => Err(event),
         }
     }
@@ -498,6 +592,7 @@ impl Origin {
                 timing: *timing,
                 received_ns: *received_ns,
             },
+            #[cfg(feature = "full")]
             Self::Subagent {
                 detach,
                 root_session_id,
@@ -521,9 +616,13 @@ struct Stream {
     kind: Streamed,
     key: String,
     origin: Origin,
+    offset: usize,
+    pending: Option<Pending>,
+}
+
+struct Pending {
     event: AgentEvent,
     text: String,
-    offset: usize,
 }
 
 enum Role {
@@ -550,11 +649,13 @@ struct StreamFields {
 fn role(event: &SessionEvent) -> Role {
     let (scope, event) = match event {
         SessionEvent::Agent { event, .. } => (None, event),
+        #[cfg(feature = "full")]
         SessionEvent::Subagent(ScopedAgentUpdate {
             root_session_id,
             update: AgentUpdate::Event { id, event, .. },
             ..
         }) => (Some((root_session_id.clone(), *id)), event),
+        #[cfg(feature = "full")]
         SessionEvent::Subagent(_) => return Role::Other,
     };
     let streamed = match event.kind {
@@ -628,16 +729,8 @@ fn rewritten(
     }
     fields.insert("offset".into(), Value::from(offset));
     let mut event = event.clone();
-    event.payload = Arc::from(serde_json::value::to_raw_value(&fields)?);
+    event.payload = serde_json::value::to_raw_value(&fields)?.into();
     Ok(event)
-}
-
-impl Stream {
-    fn merged(&self) -> Result<SessionEvent, serde_json::Error> {
-        Ok(self
-            .origin
-            .event(rewritten(&self.event, Some(&self.text), self.offset)?))
-    }
 }
 
 fn stream(
@@ -663,18 +756,31 @@ fn stream(
                 kind,
                 key,
                 origin,
-                event: event.clone(),
-                text: String::new(),
                 offset: 0,
+                pending: None,
             });
             streams.len() - 1
         }
     };
     let entry = &mut streams[index];
-    let offset = entry.offset + utf16_len(&entry.text);
-    entry.text.push_str(text);
+    let offset = entry.offset
+        + entry
+            .pending
+            .as_ref()
+            .map_or(0, |pending| utf16_len(&pending.text));
     let live = rewritten(&event, None, offset)?;
-    entry.event = event;
+    match &mut entry.pending {
+        Some(pending) => {
+            pending.text.push_str(text);
+            pending.event = event;
+        }
+        None => {
+            entry.pending = Some(Pending {
+                event,
+                text: text.to_owned(),
+            })
+        }
+    }
     Ok(entry.origin.event(live))
 }
 
@@ -685,14 +791,24 @@ fn flush(
     ends_run: bool,
 ) -> Result<Vec<SessionEvent>, serde_json::Error> {
     let mut merged = Vec::new();
-    for entry in streams.iter_mut().filter(|entry| {
-        entry.scope == *scope
-            && kind.is_none_or(|kind| entry.kind == kind)
-            && !entry.text.is_empty()
-    }) {
-        merged.push(entry.merged()?);
-        entry.offset += utf16_len(&entry.text);
-        entry.text.clear();
+    for entry in streams
+        .iter_mut()
+        .filter(|entry| entry.scope == *scope && kind.is_none_or(|kind| entry.kind == kind))
+    {
+        let Some(pending) = entry
+            .pending
+            .as_ref()
+            .filter(|pending| !pending.text.is_empty())
+        else {
+            continue;
+        };
+        merged.push(entry.origin.event(rewritten(
+            &pending.event,
+            Some(&pending.text),
+            entry.offset,
+        )?));
+        entry.offset += utf16_len(&pending.text);
+        entry.pending = None;
     }
     if ends_run {
         streams.retain(|entry| entry.scope != *scope);
@@ -765,6 +881,12 @@ struct Identifiers {
     request_id: Option<String>,
 }
 
+#[derive(Default, Deserialize)]
+struct RunCost {
+    #[serde(default)]
+    cost_usd: Option<f64>,
+}
+
 #[derive(Serialize)]
 pub(crate) struct Envelope<'a> {
     #[serde(flatten)]
@@ -815,9 +937,12 @@ pub(crate) fn accepted_bytes(
 
 impl<L: ?Sized> Shared<L> {
     fn boundary(&self, event: &SessionEvent, request_id: Option<&str>) -> bool {
+        #[cfg(feature = "full")]
         let SessionEvent::Agent { event, .. } = event else {
             return false;
         };
+        #[cfg(not(feature = "full"))]
+        let SessionEvent::Agent { event, .. } = event;
         match event.kind {
             AgentEventKind::ToolCall => serde_json::from_str::<Nested>(event.payload.get())
                 .is_ok_and(|nested| nested.parent_call_id.is_none()),
@@ -837,6 +962,7 @@ impl<L: ?Sized> Shared<L> {
     }
 
     fn attribute(&self, event: &SessionEvent) -> Option<String> {
+        #[cfg(feature = "full")]
         let (event, agent) = match event {
             SessionEvent::Agent { event, .. } => (event, true),
             SessionEvent::Subagent(ScopedAgentUpdate {
@@ -844,6 +970,10 @@ impl<L: ?Sized> Shared<L> {
                 ..
             }) => (event, false),
             SessionEvent::Subagent(_) => return None,
+        };
+        #[cfg(not(feature = "full"))]
+        let (event, agent) = match event {
+            SessionEvent::Agent { event, .. } => (event, true),
         };
         let ids: Identifiers = serde_json::from_str(event.payload.get()).unwrap_or_default();
         let accepted = ids
@@ -888,6 +1018,9 @@ impl<L: EventLog + ?Sized> LogSink<L> {
         }
         let annotation = self.0.host.annotate();
         let request_ids: Vec<_> = events.iter().map(|event| self.0.attribute(event)).collect();
+        self.0
+            .state
+            .update(|state| state.record_run_costs(&events, &request_ids));
         let boundary = self.0.log.tick().is_none()
             || events
                 .iter()
@@ -1041,7 +1174,8 @@ pub struct Attach {
     pub runtime: AgentRuntime,
     pub agent: Agent,
     pub events: AgentEvents,
-    pub subagents: Option<SubagentUpdates>,
+    #[cfg(feature = "full")]
+    pub subagents: Option<crate::SubagentUpdates>,
     pub model: String,
 }
 
@@ -1066,6 +1200,7 @@ impl<L: EventLog + ?Sized> TurnInbox<L> {
             runtime,
             agent,
             events,
+            #[cfg(feature = "full")]
             subagents,
             model,
         } = attach;
@@ -1078,8 +1213,12 @@ impl<L: EventLog + ?Sized> TurnInbox<L> {
             delivery: Atom::default(),
             recording: AtomicBool::new(true),
         });
+        #[cfg(feature = "full")]
         let (events, pump) =
             SessionEvents::start(events, subagents, window, LogSink(Arc::clone(&shared)));
+        #[cfg(not(feature = "full"))]
+        let (events, pump) =
+            SessionEvents::start(events, window, LogSink(Arc::clone(&shared)));
         (
             Self {
                 shared,
@@ -1115,8 +1254,9 @@ impl<L: EventLog + ?Sized> TurnInbox<L> {
     }
 
     pub async fn deliver_completions(&self) {
+        #[cfg(feature = "full")]
         if let Some(delegates) = self.runtime.delegates() {
-            delegates
+            let _ = delegates
                 .deliver_completions(&self.agent, self.agent.session_id())
                 .await;
         }
@@ -1210,6 +1350,12 @@ impl<L: EventLog + ?Sized> TurnInbox<L> {
             }
         }
         self.stop_recording().await;
+        if let Err(error) = self.confirm_reads().await {
+            return PassEnd::Stopped {
+                reason: format!("reading which steers the pass read failed: {error}"),
+                control,
+            };
+        }
         match halt {
             Some(Halt::Stop(reason)) => PassEnd::Stopped { reason, control },
             _ => PassEnd::Left { control },
@@ -1225,11 +1371,32 @@ impl<L: EventLog + ?Sized> TurnInbox<L> {
             self.stop_recording().await;
             return PassEnd::Stopped { reason, control };
         }
+        if let Err(error) = self.confirm_reads().await {
+            return PassEnd::Stopped {
+                reason: format!("reading which steers the pass read failed: {error}"),
+                control,
+            };
+        }
         self.shared.delivery.update(Delivery::ended);
         match value {
             Ok(result) => PassEnd::Completed(result),
             Err(error) => PassEnd::Failed(error),
         }
+    }
+
+    async fn confirm_reads(&self) -> Result<(), NanocodeError> {
+        if sim::mutated(sim::Mutation::PassEndSkipsSteerRead) {
+            return Ok(());
+        }
+        let unread = self.shared.delivery.read(Delivery::unread);
+        let read = self.runtime.steers_read(self.session_id(), &unread).await?;
+        assert!(read.len() <= unread.len());
+        self.shared.delivery.update(|delivery| {
+            for id in &read {
+                assert!(delivery.mark(id, Delivered::Read));
+            }
+        });
+        Ok(())
     }
 
     async fn stop_recording(&self) {
@@ -1239,6 +1406,11 @@ impl<L: EventLog + ?Sized> TurnInbox<L> {
 
     async fn deliver(&self, request_id: &str, control: &TurnControl) -> Result<(), ()> {
         let inputs = self.shared.host.inputs(request_id).await.map_err(drop)?;
+        self.shared.delivery.update(|delivery| {
+            for id in &inputs {
+                delivery.offer(id);
+            }
+        });
         for id in inputs {
             if self
                 .shared
@@ -1289,19 +1461,25 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
     ) -> Result<(Self, HostFuture<'static, ()>), InboxError> {
         let session_id = record.session_id.clone();
         let catalog = |error| InboxError::Agent(crate::runtime::catalog_error(error));
-        if store.summary(&session_id).await.map_err(catalog)?.is_none() {
-            store.session(record).await.map_err(catalog)?;
-        }
+        let model = match store.summary(&session_id).await.map_err(catalog)? {
+            Some(summary) => summary.record.model,
+            None => {
+                let model = record.model.clone();
+                store.session(record).await.map_err(catalog)?;
+                model
+            }
+        };
+        let model = model.as_str().to_owned();
+        #[cfg(feature = "full")]
         let subagents = runtime.take_subagent_updates();
-        let stored = store.load(&session_id).await.map_err(catalog)?;
-        let model = stored.summary.record.model.as_str().to_owned();
-        let (agent, events) = runtime.open_loaded_owned(store, stored).await?;
+        let (agent, events) = runtime.open(store, &session_id).await?;
         agent.leave_interrupted_turns_to_host();
         Ok(Self::attach(
             Attach {
                 runtime,
                 agent,
                 events,
+                #[cfg(feature = "full")]
                 subagents,
                 model,
             },
@@ -1330,6 +1508,7 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
         let _hold = open
             .as_ref()
             .map(|open| Hold::new(&self.shared, &open.request_id));
+        #[cfg(feature = "full")]
         if let Some(delegates) = self.runtime.delegates() {
             delegates.await_restored(&self.agent, root).await;
         }
@@ -1405,6 +1584,24 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
             }))
             .await?;
         let Some((record, event)) = cancelled else {
+            if !sim::mutated(sim::Mutation::UnloggedCancelIgnored)
+                && (self.agent.active_request_settled(request_id).is_some()
+                    || self
+                        .runtime
+                        .request_pending(self.session_id(), request_id)
+                        .await?)
+            {
+                let cancelled_active = self.agent.cancel_request(request_id).await?;
+                if !cancelled_active
+                    && self.agent.active_request_settled(request_id).is_none()
+                    && !self
+                        .runtime
+                        .request_pending(self.session_id(), request_id)
+                        .await?
+                {
+                    self.agent.clear_request_cancelled(request_id);
+                }
+            }
             return Ok(Guarded::Ready(None));
         };
         let dequeued = event.is_some();
@@ -1518,6 +1715,7 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
                     }
                     SteerReceiptStatus::Unknown => return Ok((MovedQueued::Unknown, None)),
                 }
+                shared.log.acknowledge().await?;
                 let event = if runtime.steer_read(agent.session_id(), &id).await? == Some(true) {
                     shared
                         .log
@@ -1566,10 +1764,16 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
         }
         let id = id.to_owned();
         let started = admission
-            .commit(Box::pin(async move { Ok(log.start(&id).await?) }))
+            .commit(Box::pin(async move { Ok(log.start_unacked(&id).await?) }))
             .await?;
         Ok(match started {
-            Some(started) => Admitted::Started(started),
+            Some(started) => {
+                self.shared
+                    .log
+                    .acknowledge_start(&started.record.request_id)
+                    .await?;
+                Admitted::Started(started)
+            }
             None => Admitted::Missing,
         })
     }
@@ -1597,6 +1801,30 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
         } else {
             None
         };
+        if stored.is_none()
+            && previous == TurnState::Running
+            && self.runtime.durable_turns()
+            && !sim::mutated(sim::Mutation::BlindRestart)
+        {
+            let error = match self.shared.log.dispatch(id).await? {
+                Dispatch::Undispatched => None,
+                Dispatch::Dispatched => Some(
+                    "the turn's durable state is missing after it dispatched tool calls whose outcome is unknown",
+                ),
+                Dispatch::Untracked => Some(
+                    "the turn's durable state is missing and its log cannot tell whether it dispatched tool calls",
+                ),
+            };
+            if let Some(error) = error {
+                return self
+                    .finish(
+                        id,
+                        TurnState::Failed,
+                        fields(serde_json::json!({ "error": error })),
+                    )
+                    .await;
+            }
+        }
         let cancel = record.cancel_requested;
         let owned = self.shared.host.owns_completion_turns();
         let held = !owned || sim::mutated(sim::Mutation::OwnedRequestHeld);
@@ -1619,11 +1847,19 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
             };
         };
         let outcome = match self.execute(id, prompt, cancel, Run::Inbox).await {
-            DurableOutcome::Completed(message) if held => self.children(id, message).await,
+            DurableOutcome::Completed(message) if held => {
+                self.children(id, message, previous != TurnState::Running)
+                    .await
+            }
             outcome => outcome,
         };
         let closes = !owned || sim::mutated(sim::Mutation::OwnedCancelCloses);
-        if closes && matches!(outcome, DurableOutcome::Cancelled) {
+        let cancelled = match outcome {
+            DurableOutcome::Cancelled => true,
+            DurableOutcome::Interrupted => self.shared.state.read(|state| state.cancelled(id)),
+            _ => false,
+        };
+        if closes && cancelled {
             self.abandon_children().await?;
         }
         match outcome {
@@ -1657,63 +1893,110 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
                 .await
             }
             DurableOutcome::Waiting => Ok(Driven::Waiting(id.to_owned())),
-            DurableOutcome::Interrupted => Ok(Driven::Interrupted(id.to_owned())),
+            DurableOutcome::Interrupted => {
+                if self.shared.state.read(|state| state.cancelled(id)) {
+                    self.finish(
+                        id,
+                        TurnState::Cancelled,
+                        fields(serde_json::json!({"cancelled": true})),
+                    )
+                    .await
+                } else {
+                    Ok(Driven::Interrupted(id.to_owned()))
+                }
+            }
         }
     }
 
-    async fn children(&self, id: &str, message: String) -> DurableOutcome {
-        let Some(delegates) = self.runtime.delegates() else {
-            return DurableOutcome::Completed(message);
-        };
-        let root = self.session_id();
-        loop {
-            if self.shared.state.read(|state| state.cancelled(id)) {
-                return DurableOutcome::Cancelled;
-            }
-            if !self.completion_turns().is_empty() {
-                self.agent.requests_settled().await;
-                continue;
-            }
-            let activity = delegates.activity(root).await;
-            if activity.is_quiescent() && self.completion_turns().is_empty() {
-                break;
-            }
-            delegates.activity_after(root, activity.revision).await;
-        }
-        let Ok(completed) = self.runtime.completed_after(root, id).await else {
-            return DurableOutcome::Interrupted;
-        };
-        let Some(last) = completed
-            .into_iter()
-            .rfind(|pass| pass.starts_with(COMPLETION_REQUEST_PREFIX))
-        else {
-            return DurableOutcome::Completed(message);
-        };
-        match self
-            .runtime
-            .durable_outcome(root, &last, Err(NanocodeError::TurnStopped))
-            .await
+    async fn children(&self, id: &str, message: String, live: bool) -> DurableOutcome {
+        #[cfg(feature = "full")]
         {
-            DurableOutcome::Completed(text) => DurableOutcome::Completed(text),
-            DurableOutcome::Waiting | DurableOutcome::Interrupted => DurableOutcome::Interrupted,
-            _ => DurableOutcome::Completed(message),
+            let Some(delegates) = self.runtime.delegates() else {
+                return DurableOutcome::Completed(message);
+            };
+            let root = self.session_id();
+            let answered = live && {
+                let activity = delegates.activity(root).await;
+                activity.active.is_empty()
+                    && activity.resuming.is_empty()
+                    && activity.pending_messages.is_empty()
+                    && !matches!(activity.restoration, Restoration::Restoring)
+            };
+            loop {
+                if self.shared.state.read(|state| state.cancelled(id)) {
+                    return DurableOutcome::Cancelled;
+                }
+                if !self.completion_turns().is_empty() {
+                    self.agent.requests_settled().await;
+                    continue;
+                }
+                let activity = delegates.activity(root).await;
+                if activity.is_quiescent() && self.completion_turns().is_empty() {
+                    break;
+                }
+                if !activity.pending_completions.is_empty()
+                    && activity.active.is_empty()
+                    && activity.resuming.is_empty()
+                    && self.completion_turns().is_empty()
+                    && delegates.deliver_completions(&self.agent, root).await
+                {
+                    continue;
+                }
+                delegates.activity_after(root, activity.revision).await;
+            }
+            let replaces = !answered || sim::mutated(sim::Mutation::LatePassReplacesAnswer);
+            if replaces && let Ok(Some(answers)) = self.runtime.answers_after(root, id).await {
+                return DurableOutcome::Completed(
+                    answers
+                        .into_iter()
+                        .rfind(|(pass, _)| pass.starts_with(COMPLETION_REQUEST_PREFIX))
+                        .map_or(message, |(_, text)| text),
+                );
+            }
+            let Ok(completed) = self.runtime.completed_after(root, id).await else {
+                return DurableOutcome::Interrupted;
+            };
+            let Some(last) = completed
+                .into_iter()
+                .rfind(|pass| pass.starts_with(COMPLETION_REQUEST_PREFIX))
+            else {
+                return DurableOutcome::Completed(message);
+            };
+            if answered && !sim::mutated(sim::Mutation::LatePassReplacesAnswer) {
+                return DurableOutcome::Completed(message);
+            }
+            match self
+                .runtime
+                .durable_outcome(root, &last, Err(NanocodeError::TurnStopped))
+                .await
+            {
+                DurableOutcome::Completed(text) => DurableOutcome::Completed(text),
+                DurableOutcome::Waiting | DurableOutcome::Interrupted => DurableOutcome::Interrupted,
+                _ => DurableOutcome::Completed(message),
+            }
+        }
+        #[cfg(not(feature = "full"))]
+        {
+            let _ = (id, live);
+            DurableOutcome::Completed(message)
         }
     }
 
     async fn abandon_children(&self) -> Result<(), InboxError> {
-        let Some(delegates) = self.runtime.delegates() else {
-            return Ok(());
-        };
-        delegates
-            .control()
-            .close_all(self.session_id())
-            .await
-            .map_err(|error| {
-                InboxError::Events(format!("closing the request's subagents failed: {error}"))
-            })?;
+        #[cfg(feature = "full")]
+        if let Some(delegates) = self.runtime.delegates() {
+            delegates
+                .control()
+                .close_all(self.session_id())
+                .await
+                .map_err(|error| {
+                    InboxError::Events(format!("closing the request's subagents failed: {error}"))
+                })?;
+        }
         Ok(())
     }
 
+    #[cfg(feature = "full")]
     fn completion_turns(&self) -> Vec<String> {
         self.agent
             .turn_controls()
@@ -1723,17 +2006,59 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
             .collect()
     }
 
+    async fn join_active(
+        &self,
+        id: String,
+        cancel: bool,
+        settled: impl std::future::Future<Output = bool>,
+    ) -> Result<Driven, InboxError> {
+        if cancel && self.agent.cancel_request(&id).await.is_err() {
+            return Ok(Driven::Interrupted(id));
+        }
+        let retry = settled.await;
+        if self.events.drained().await.is_err() {
+            return Ok(Driven::Interrupted(id));
+        }
+        self.shared.state.update(|state| state.finished(&id));
+        Ok(
+            if self.runtime.request_pending(self.session_id(), &id).await? {
+                if retry {
+                    Driven::Waiting(id)
+                } else {
+                    Driven::Interrupted(id)
+                }
+            } else {
+                Driven::Resumed(id)
+            },
+        )
+    }
+
     async fn resume(
         &self,
         id: String,
         hand: Option<String>,
         abandoned: bool,
     ) -> Result<Driven, InboxError> {
+        let cancel = abandoned
+            || self.shared.state.read(|state| state.cancelled(&id))
+            || self.agent.is_request_cancelled(&id);
+        let join = !sim::mutated(sim::Mutation::ResumeReplaysActive);
+        if join {
+            if let Some(settled) = self.agent.active_request_settled(&id) {
+                return self.join_active(id, cancel, settled).await;
+            }
+            if !self.runtime.request_pending(self.session_id(), &id).await? {
+                self.shared.state.update(|state| state.finished(&id));
+                return Ok(Driven::Resumed(id));
+            }
+        }
         let Some(prompt) = self.runtime.durable_prompt(&self.agent, &id).await? else {
             return Ok(Driven::Resumed(id));
         };
+        if join && let Some(settled) = self.agent.active_request_settled(&id) {
+            return self.join_active(id, cancel, settled).await;
+        }
         self.shared.host.place(self.session_id(), hand.as_deref());
-        let cancel = abandoned || self.shared.state.read(|state| state.cancelled(&id));
         let outcome = self.execute(&id, prompt, cancel, Run::Resumed).await;
         self.shared.state.update(|state| state.finished(&id));
         Ok(match outcome {
@@ -1749,6 +2074,9 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
         state: TurnState,
         mut outcome: Map<String, Value>,
     ) -> Result<Driven, InboxError> {
+        self.shared
+            .state
+            .read(|requests| requests.attach_run_cost(id, state, &mut outcome));
         outcome.extend(self.shared.host.finishing(id).await);
         let finished = self.shared.log.finish(id, state, &outcome).await?;
         self.shared.state.update(|state| state.finished(id));
@@ -1813,5 +2141,102 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
         let message = result.into_final_message();
         self.agent.flush().await?;
         Ok(message)
+    }
+}
+
+#[cfg(test)]
+mod run_cost_tests {
+    use super::*;
+
+    fn run_event(kind: AgentEventKind, request_id: &str, payload: Value) -> SessionEvent {
+        SessionEvent::Agent {
+            event: AgentEvent {
+                protocol_version: AGENT_EVENT_PROTOCOL_VERSION,
+                request_id: request_id.into(),
+                seq: 1,
+                kind,
+                payload: serde_json::value::to_raw_value(&payload).unwrap().into(),
+            },
+            timing: AgentEventTiming {
+                emitted_ns: 0,
+                source_received_ns: None,
+            },
+            received_ns: 0,
+        }
+    }
+
+    #[test]
+    fn failed_and_cancelled_turns_attach_recorded_run_cost() {
+        let mut state = Requests::default();
+        state.requests.insert(
+            "attempt-1".into(),
+            Request {
+                running: Some(Run::Inbox),
+                cancelled: false,
+            },
+        );
+        let events = vec![run_event(
+            AgentEventKind::RunFailed,
+            "internal-turn-id",
+            serde_json::json!({"status": "failed", "cost_usd": 0.00425}),
+        )];
+        state.record_run_costs(&events, &[None]);
+
+        let mut failed_outcome = fields(serde_json::json!({"error": "budget"}));
+        state.attach_run_cost("attempt-1", TurnState::Failed, &mut failed_outcome);
+        assert_eq!(
+            failed_outcome.get("cost_usd").and_then(Value::as_f64),
+            Some(0.00425)
+        );
+
+        let mut cancelled_outcome = fields(serde_json::json!({"cancelled": true}));
+        state.attach_run_cost("attempt-1", TurnState::Cancelled, &mut cancelled_outcome);
+        assert_eq!(
+            cancelled_outcome.get("cost_usd").and_then(Value::as_f64),
+            Some(0.00425)
+        );
+
+        let mut completed_with_usage = fields(serde_json::json!({
+            "ok": {
+                "usage": {
+                    "estimated_cost": {"usd": 0.01}
+                }
+            }
+        }));
+        state.attach_run_cost("attempt-1", TurnState::Completed, &mut completed_with_usage);
+        assert!(!completed_with_usage.contains_key("cost_usd"));
+
+        state.finished("attempt-1");
+        assert!(!state.cost_usd.contains_key("attempt-1"));
+    }
+
+    #[test]
+    fn attributed_or_mapped_request_id_wins_with_concurrent_requests() {
+        let mut state = Requests::default();
+        for id in ["req-a", "req-b"] {
+            state.requests.insert(
+                id.into(),
+                Request {
+                    running: Some(Run::Inbox),
+                    cancelled: false,
+                },
+            );
+        }
+        state.turns.insert("turn-b".into(), "req-b".into());
+        let events = vec![
+            run_event(
+                AgentEventKind::RunFailed,
+                "turn-b",
+                serde_json::json!({"status": "failed", "cost_usd": 0.12}),
+            ),
+            run_event(
+                AgentEventKind::RunCompleted,
+                "other",
+                serde_json::json!({"status": "completed", "cost_usd": 0.34}),
+            ),
+        ];
+        state.record_run_costs(&events, &[None, Some("req-a".into())]);
+        assert_eq!(state.cost_usd.get("req-b").copied(), Some(0.12));
+        assert_eq!(state.cost_usd.get("req-a").copied(), Some(0.34));
     }
 }

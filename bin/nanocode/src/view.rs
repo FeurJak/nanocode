@@ -3,8 +3,8 @@ use std::time::{Duration, Instant};
 use nanocode::subagents::AgentId;
 use nanocode_observability::TUI_TARGET;
 use nanocode_tui::{
-    keybindings::{self, Binding},
-    spinner::{self, SPINNER_SLOT, elapsed_label, elapsed_label_deadline},
+    keybindings,
+    spinner::{self, LABEL_TICK, SPINNER_SLOT, elapsed_label, elapsed_label_deadline},
     terminal::Canvas,
     theme::Theme,
     transcript::Transcript,
@@ -19,157 +19,12 @@ use nanocode_tui::{
 
 use crate::{
     app::{App, Overlay, TurnState},
+    commands::Popup,
+    extras::Mention,
     focus::{Scope, SubagentView},
 };
 
 pub const STATUS_VISIBLE: Duration = Duration::from_secs(4);
-
-pub const BINDINGS: [Binding; 36] = [
-    Binding {
-        keys: "enter",
-        action: "send · steer into the running turn",
-    },
-    Binding {
-        keys: "tab",
-        action: "queue a follow-up for after the running turn",
-    },
-    Binding {
-        keys: "tab on empty prompt",
-        action: "take back the latest queued or steer message to edit",
-    },
-    Binding {
-        keys: "enter on empty prompt",
-        action: "steer the latest queued message into the running turn",
-    },
-    Binding {
-        keys: "shift+enter / ctrl+j",
-        action: "insert a newline",
-    },
-    Binding {
-        keys: "esc esc",
-        action: "interrupt the running turn",
-    },
-    Binding {
-        keys: "f2",
-        action: "focus the next subagent; past the last returns to the main thread",
-    },
-    Binding {
-        keys: "alt+u / alt+up",
-        action: "take back the latest queued or steer message",
-    },
-    Binding {
-        keys: "@path",
-        action: "fuzzy file finder (tab/enter inserts)",
-    },
-    Binding {
-        keys: "!command",
-        action: "run a shell command locally",
-    },
-    Binding {
-        keys: "ctrl+v",
-        action: "attach an image from the clipboard",
-    },
-    Binding {
-        keys: "up / down",
-        action: "prompt history",
-    },
-    Binding {
-        keys: "ctrl+r",
-        action: "recent prompts",
-    },
-    Binding {
-        keys: "ctrl+g",
-        action: "edit the prompt in $EDITOR",
-    },
-    Binding {
-        keys: "ctrl+z",
-        action: "restore the cleared draft",
-    },
-    Binding {
-        keys: "ctrl+d",
-        action: "model picker",
-    },
-    Binding {
-        keys: "ctrl+s",
-        action: "thinking dial",
-    },
-    Binding {
-        keys: "ctrl+o",
-        action: "cycle tools and reasoning: collapsed → beautified → raw",
-    },
-    Binding {
-        keys: "ctrl+t · /agents",
-        action: "toggle the tree of active subagents; /agents all lists finished ones too",
-    },
-    Binding {
-        keys: "/agent #id",
-        action: "focus a subagent, including finished ones; /agent alone returns",
-    },
-    Binding {
-        keys: "/stop [#id|role]",
-        action: "close a subagent and its children (not resumable); alone closes the focused one",
-    },
-    Binding {
-        keys: "pgup / pgdn · wheel",
-        action: "scroll the transcript",
-    },
-    Binding {
-        keys: "drag",
-        action: "select transcript rows (scrolls at the edges) · release copies them, as raw markdown where whole blocks are selected",
-    },
-    Binding {
-        keys: "click",
-        action: "open the link under the pointer",
-    },
-    Binding {
-        keys: "ctrl+home / ctrl+end",
-        action: "transcript top / follow",
-    },
-    Binding {
-        keys: "ctrl+l",
-        action: "redraw",
-    },
-    Binding {
-        keys: "ctrl+c",
-        action: "clear draft · twice to quit",
-    },
-    Binding {
-        keys: "/model /thinking /fast",
-        action: "harness, model, thinking, speed",
-    },
-    Binding {
-        keys: "/btw [question]",
-        action: "side pane: a forked side thread beside the chat",
-    },
-    Binding {
-        keys: "/btw agent #id · /btw stop #id",
-        action: "side pane: focus or close a subagent the side thread spawned; /btw agent alone returns",
-    },
-    Binding {
-        keys: "shift+tab · tab · click",
-        action: "switch chat and side pane; tab takes back queued messages first",
-    },
-    Binding {
-        keys: "/collapse /split /close /zoom",
-        action: "side pane: merge into its thread, open in a terminal pane, close, full width",
-    },
-    Binding {
-        keys: "/resume · /new",
-        action: "switch sessions",
-    },
-    Binding {
-        keys: "/theme /copy /context /skills",
-        action: "theme, copy reply, usage, skills",
-    },
-    Binding {
-        keys: "/runner",
-        action: "list, connect, listen, disconnect, stop-listening",
-    },
-    Binding {
-        keys: "F1 · /help",
-        action: "this help",
-    },
-];
 
 struct Animation {
     spinner: &'static str,
@@ -273,6 +128,7 @@ pub fn draw(app: &mut App, frame: &mut Canvas<'_>) {
     let panel_height = u16::try_from(panel_lines.len()).unwrap_or(u16::MAX);
     let queue_height = u16::try_from(queue_lines.len()).unwrap_or(u16::MAX);
     let fixed = [
+        1,
         tree_height,
         panel_height,
         queue_height,
@@ -285,6 +141,7 @@ pub fn draw(app: &mut App, frame: &mut Canvas<'_>) {
     .filter(|fixed| *fixed < area.height);
     let [
         transcript_area,
+        _,
         tree_area,
         panel_area,
         queue_area,
@@ -296,6 +153,7 @@ pub fn draw(app: &mut App, frame: &mut Canvas<'_>) {
             area,
             [
                 area.height - fixed,
+                1,
                 tree_height,
                 panel_height,
                 queue_height,
@@ -306,6 +164,7 @@ pub fn draw(app: &mut App, frame: &mut Canvas<'_>) {
         ),
         None => Layout::vertical([
             Constraint::Min(1),
+            Constraint::Length(1),
             Constraint::Length(tree_height),
             Constraint::Length(panel_height),
             Constraint::Length(queue_height),
@@ -331,7 +190,7 @@ pub fn draw(app: &mut App, frame: &mut Canvas<'_>) {
         };
         let mut lines = vec![Line::styled(
             format!(
-                "agents · {} running{interrupted}{finished} · /stop #id · ctrl+t to hide",
+                "agents · {} running{interrupted}{finished} · ctrl+x switches · /stop #id · alt+t hides",
                 app.tree.active()
             ),
             Style::default()
@@ -376,7 +235,7 @@ pub fn draw(app: &mut App, frame: &mut Canvas<'_>) {
     let cursor = app
         .composer
         .render(inner, buffer, &theme, app.overlay.is_none());
-    footer(app).render(footer_area, buffer);
+    footer(app, footer_area.width).render(footer_area, buffer);
     command_popup(app, composer_area, transcript_area, frame);
     finder_popup(app, composer_area, transcript_area, frame);
     if let Some(cursor) = cursor {
@@ -384,7 +243,13 @@ pub fn draw(app: &mut App, frame: &mut Canvas<'_>) {
     }
     match &mut app.overlay {
         Some(Overlay::Picker(_, picker)) => picker.render(area, frame.buffer_mut(), &theme),
-        Some(Overlay::Help) => keybindings::render(&BINDINGS, area, frame.buffer_mut(), &theme),
+        Some(Overlay::Help(section)) => keybindings::render(
+            &crate::help::SECTIONS,
+            *section,
+            area,
+            frame.buffer_mut(),
+            &theme,
+        ),
         Some(Overlay::Dial { dial, .. }) => dial.render(area, frame.buffer_mut(), &theme),
         None => frame.selectable(inner),
     }
@@ -593,9 +458,20 @@ fn finder_popup(app: &App, composer_area: Rect, transcript_area: Rect, frame: &m
     };
     let buffer = frame.buffer_mut();
     Clear.render(popup, buffer);
+    let (kind, keys) = match finder.mention {
+        Mention::File if matches!(&app.finder_panes, crate::rex_mentions::FinderPanes::Listed(panes) if !panes.is_empty()) => {
+            ("files and Rex panes", "tab/enter insert · esc close")
+        }
+        Mention::File => (
+            "files",
+            "tab complete or open a folder · enter insert · esc close",
+        ),
+        Mention::Skill => ("skills", "tab/enter insert · esc close"),
+    };
     let mut all = vec![Line::styled(
         format!(
-            "  files matching @{} · {} of {} · tab/enter insert · esc close",
+            "  {kind} matching {}{} · {} of {} · {keys}",
+            finder.mention.sigil(),
             finder.finder.query(),
             finder.finder.matches(),
             finder.finder.len()
@@ -607,63 +483,86 @@ fn finder_popup(app: &App, composer_area: Rect, transcript_area: Rect, frame: &m
 }
 
 fn command_popup(app: &App, composer_area: Rect, transcript_area: Rect, frame: &mut Canvas<'_>) {
-    let text = app.composer.text();
-    if app.overlay.is_some() || !text.starts_with('/') || text.contains('\n') {
+    let Some(popup) = app.command_popup() else {
         return;
-    }
-    let theme = &app.theme;
-    let matches = if text.contains(' ') {
-        app.agent_argument_candidates(text).unwrap_or_default()
-    } else {
-        crate::commands::matching(text, app.host.config.clients.panel_command())
-            .map(|(command, description)| (command.to_owned(), description.to_owned()))
-            .collect::<Vec<_>>()
     };
-    if matches.is_empty() {
-        return;
-    }
-    let _span =
-        nanocode_trace::info_span!(target: TUI_TARGET, "nc.commands.render", matches = matches.len())
-            .entered();
-    let height = u16::try_from(matches.len())
-        .unwrap_or(u16::MAX)
-        .min(transcript_area.height);
+    let theme = &app.theme;
+    let width = usize::from(composer_area.width);
+    let lines = match popup {
+        Popup::Usage {
+            command,
+            usage,
+            about,
+        } => {
+            let mut line = Line::from(vec![
+                Span::styled(
+                    format!("  {command} "),
+                    Style::default()
+                        .fg(theme.accent())
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("{usage}  "), Style::default().fg(theme.text())),
+            ]);
+            let about = nanocode_tui::unicode::ellipsize(about, width.saturating_sub(line.width()));
+            line.push_span(Span::styled(about, Style::default().fg(theme.muted())));
+            vec![line]
+        }
+        Popup::Choices {
+            candidates,
+            selected,
+        } => {
+            let _span = nanocode_trace::info_span!(target: TUI_TARGET, "nc.commands.render", matches = candidates.len()).entered();
+            let rows = candidates
+                .len()
+                .min(usize::from(transcript_area.height.saturating_sub(1)));
+            let offset = selected.map_or(0, |index| (index + 1).saturating_sub(rows));
+            let mut lines = vec![Line::styled(
+                "  ↑↓ or ctrl+k/j select · tab complete · enter run",
+                Style::default().fg(theme.muted()),
+            )];
+            lines.extend(
+                candidates
+                    .into_iter()
+                    .enumerate()
+                    .skip(offset)
+                    .take(rows)
+                    .map(|(index, candidate)| {
+                        let chosen = selected == Some(index);
+                        let label = format!("{:<12} ", candidate.label);
+                        let detail = nanocode_tui::unicode::ellipsize(
+                            &candidate.detail,
+                            width.saturating_sub(2 + nanocode_tui::unicode::width(&label)),
+                        );
+                        let style = if chosen {
+                            Style::default()
+                                .fg(theme.accent())
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(theme.text())
+                        };
+                        Line::from(vec![
+                            Span::styled(
+                                if chosen { "› " } else { "  " },
+                                Style::default().fg(theme.accent()),
+                            ),
+                            Span::styled(label, style),
+                            Span::styled(detail, Style::default().fg(theme.muted())),
+                        ])
+                    }),
+            );
+            lines
+        }
+    };
+    let height = u16::try_from(lines.len()).unwrap_or(u16::MAX);
     let popup = Rect {
         x: composer_area.x,
-        y: composer_area.y.saturating_sub(height + 1),
+        y: composer_area.y.saturating_sub(height),
         width: composer_area.width,
-        height: height + 1,
+        height,
     };
-    let lines = matches
-        .into_iter()
-        .enumerate()
-        .map(|(index, (command, description))| {
-            let command = format!("  {command:<12}");
-            let description = nanocode_tui::unicode::ellipsize(
-                &description,
-                usize::from(popup.width).saturating_sub(nanocode_tui::unicode::width(&command)),
-            );
-            let style = if index == 0 {
-                Style::default()
-                    .fg(theme.accent())
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(theme.text())
-            };
-            Line::from(vec![
-                Span::styled(command, style),
-                Span::styled(description, Style::default().fg(theme.muted())),
-            ])
-        })
-        .collect::<Vec<_>>();
     let buffer = frame.buffer_mut();
     Clear.render(popup, buffer);
-    let mut all = vec![Line::styled(
-        "  tab to complete",
-        Style::default().fg(theme.muted()),
-    )];
-    all.extend(lines);
-    Paragraph::new(all).render(popup, buffer);
+    Paragraph::new(lines).render(popup, buffer);
 }
 
 fn spinning(style: Style, rest: impl IntoIterator<Item = Span<'static>>) -> Line<'static> {
@@ -786,6 +685,54 @@ fn status_line(app: &App, now: Instant, animation: &mut Animation) -> Line<'stat
         );
     }
     match &app.turn {
+        TurnState::Running { .. } | TurnState::Starting(_) | TurnState::External(_)
+            if let Some(retry) = app.mapper.retry() =>
+        {
+            let wait = retry.at.saturating_duration_since(now);
+            let when = if wait.is_zero() {
+                "Retrying now".to_owned()
+            } else {
+                let whole = Duration::from_secs(wait.as_secs());
+                let shown = if whole == wait {
+                    whole
+                } else {
+                    whole + LABEL_TICK
+                };
+                animation.until(Some(now + wait - (shown - LABEL_TICK)));
+                format!("Retrying in {}", elapsed_label(shown))
+            };
+            let attempt = match retry.attempts {
+                Some(attempts) => format!("attempt {} of {attempts}", retry.attempt),
+                None => format!("attempt {}", retry.attempt),
+            };
+            let reason = match retry.reason.chars().next() {
+                Some(first) => format!(
+                    "{}{}",
+                    first.to_uppercase(),
+                    &retry.reason[first.len_utf8()..]
+                ),
+                None => "Request failed".to_owned(),
+            };
+            spinning(
+                Style::default().fg(theme.thinking_high()),
+                [
+                    Span::styled(
+                        format!("{when} · {attempt} · "),
+                        Style::default().fg(theme.muted()),
+                    ),
+                    Span::styled(
+                        reason,
+                        Style::default()
+                            .fg(theme.text())
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        " · esc esc to interrupt",
+                        Style::default().fg(theme.muted()),
+                    ),
+                ],
+            )
+        }
         TurnState::Running { since, .. }
         | TurnState::Starting(since)
         | TurnState::External(since) => {
@@ -822,90 +769,157 @@ fn status_line(app: &App, now: Instant, animation: &mut Animation) -> Line<'stat
             )],
         ),
         TurnState::Idle => Line::styled(
-            " F1 for keys · / for commands",
+            if app.agent_rows().is_empty() {
+                " F1 for keys · / for commands"
+            } else {
+                " F1 for keys · / for commands · ↓ or ctrl+x for agents"
+            },
             Style::default().fg(theme.muted()),
         ),
     }
 }
 
-fn footer(app: &App) -> Line<'static> {
+fn footer(app: &App, width: u16) -> Line<'static> {
     let _span = nanocode_trace::info_span!(target: TUI_TARGET, "nc.footer.render").entered();
     let theme = &app.theme;
-    let mut spans = vec![
-        Span::styled(
-            format!(" {} ", crate::app::family_label(&app.model.family())),
-            Style::default()
-                .fg(theme.code_background())
-                .bg(theme.accent())
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!(" {}", app.route.label(&app.model)),
-            Style::default()
-                .fg(theme.text())
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!(" · {}", app.thinking),
-            Style::default().fg(theme.muted()),
-        ),
-    ];
-    if app.tier != nanocode::ServiceTier::Standard {
-        spans.push(Span::styled(
-            format!(" · {}", app.tier.as_str()),
-            Style::default().fg(theme.thinking_high()),
-        ));
-    }
-    if let Some(gateway) = &app.host.config.gateway
-        && app.route == crate::host::Route::Native
-        && app.model.as_codex().is_some()
-    {
-        spans.push(Span::styled(
-            format!(" · via {}", gateway.name()),
-            Style::default().fg(theme.muted()),
-        ));
-    }
+    let statusline = &app.slash.statusline;
+    let mut left: Vec<Span<'static>> = statusline
+        .left
+        .iter()
+        .enumerate()
+        .flat_map(|(index, field)| status_field(app, *field, index == 0))
+        .collect();
     if let Some(status) = app.host.config.clients.describe() {
-        spans.push(Span::styled(
+        left.push(Span::styled(
             format!(" · {status}"),
             Style::default().fg(theme.accent()),
         ));
     }
-    if let Some((model, thinking, _, route)) = &app.pending_switch {
-        spans.push(Span::styled(
-            format!(" → {} {thinking} after turn", route.label(model)),
-            Style::default().fg(theme.thinking_medium()),
-        ));
-    }
-    if let Some(session) = app.session_id() {
-        let short = session
-            .get(session.len().saturating_sub(8)..)
-            .unwrap_or(&session)
-            .to_owned();
-        spans.push(Span::styled(
-            format!(" · {short}"),
-            Style::default().fg(theme.muted()),
-        ));
-    }
     if app.host.config.store.is_none() {
-        spans.push(Span::styled(
+        left.push(Span::styled(
             " · ephemeral",
             Style::default().fg(theme.muted()),
         ));
     }
     let runner_status = app.runner_status();
     if runner_status != "local tools" {
-        spans.push(Span::styled(
+        left.push(Span::styled(
             format!(" · {runner_status}"),
             Style::default().fg(theme.muted()),
         ));
     }
-    spans.push(Span::styled(
-        format!(
+    let mut right: Vec<Span<'static>> = statusline
+        .right
+        .iter()
+        .flat_map(|field| status_field(app, *field, false))
+        .collect();
+    for (side, lead) in [(&mut left, " "), (&mut right, "")] {
+        if let Some(first) = side.first_mut()
+            && let Some(rest) = first.content.strip_prefix(" · ")
+        {
+            first.content = format!("{lead}{rest}").into();
+        }
+    }
+    if !right.is_empty() {
+        right.push(Span::raw(" "));
+        let used: usize = left.iter().chain(&right).map(Span::width).sum();
+        left.push(Span::raw(
+            " ".repeat(usize::from(width).saturating_sub(used).max(1)),
+        ));
+        left.append(&mut right);
+    }
+    Line::from(left)
+}
+
+fn status_field(app: &App, field: crate::slash::Field, first: bool) -> Vec<Span<'static>> {
+    use crate::slash::Field;
+    let theme = &app.theme;
+    let muted = |text: String| vec![Span::styled(text, Style::default().fg(theme.muted()))];
+    match field {
+        Field::Model => {
+            let family = crate::app::family_label(&app.model.family());
+            let bold = Style::default()
+                .fg(theme.text())
+                .add_modifier(Modifier::BOLD);
+            let mut spans = if first {
+                vec![
+                    Span::styled(
+                        format!(" {family} "),
+                        Style::default()
+                            .fg(theme.code_background())
+                            .bg(theme.accent())
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(" "),
+                ]
+            } else {
+                vec![
+                    Span::styled(" · ", Style::default().fg(theme.muted())),
+                    Span::styled(format!("({}) ", family.to_lowercase()), bold),
+                ]
+            };
+            spans.extend([
+                Span::styled(app.route.label(&app.model), bold),
+                Span::styled(
+                    format!(" · {}", app.thinking),
+                    Style::default().fg(theme.muted()),
+                ),
+            ]);
+            if app.tier != nanocode::ServiceTier::Standard {
+                spans.push(Span::styled(
+                    format!(" · {}", app.tier.as_str()),
+                    Style::default().fg(theme.tier()),
+                ));
+            }
+            if let Some(gateway) = &app.host.config.gateway
+                && app.route == crate::host::Route::Native
+                && app.model.as_codex().is_some()
+            {
+                spans.push(Span::styled(
+                    format!(" · via {}", gateway.name()),
+                    Style::default().fg(theme.muted()),
+                ));
+            }
+            if let Some((model, thinking, _, route)) = &app.pending_switch {
+                spans.push(Span::styled(
+                    format!(" → {} {thinking} after turn", route.label(model)),
+                    Style::default().fg(theme.thinking_medium()),
+                ));
+            }
+            spans
+        }
+        Field::Context => muted(format!(
+            " · ctx: {}",
+            crate::events::tokens(app.mapper.last_usage().input)
+        )),
+        Field::Tokens => {
+            let usage = app.mapper.session_usage();
+            let mut text = format!(
+                " · ↑{} ↓{}",
+                crate::events::tokens(usage.input),
+                crate::events::tokens(usage.output)
+            );
+            if usage.cached > 0 {
+                text.push_str(&format!(" R{}", crate::events::tokens(usage.cached)));
+            }
+            muted(text)
+        }
+        Field::Cost => {
+            let usage = app.mapper.session_usage();
+            crate::events::cost_label(usage.cost, usage.unpriced)
+                .map_or_else(Vec::new, |label| muted(format!(" · {label}")))
+        }
+        Field::Session => app.session_id().map_or_else(Vec::new, |session| {
+            muted(format!(
+                " · {}",
+                session
+                    .get(session.len().saturating_sub(8)..)
+                    .unwrap_or(&session)
+            ))
+        }),
+        Field::Workspace => muted(format!(
             " · {}",
             nanocode_tui::format::shorten_home(&app.host.config.workspace)
-        ),
-        Style::default().fg(theme.muted()),
-    ));
-    Line::from(spans)
+        )),
+    }
 }

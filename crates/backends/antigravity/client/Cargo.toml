@@ -6,10 +6,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Gemini generateContent wire format, SSE streaming, retries and context caching for the Antigravity backend"
 
 [dependencies]
+nanocode-bytes.workspace = true
 nanocode-digest.workspace = true
 nanocode-google-auth.workspace = true
 nanocode-home.workspace = true
@@ -17,6 +19,7 @@ nanocode-http.workspace = true
 nanocode-platform.workspace = true
 nanocode-sync.workspace = true
 nanocode-sys.workspace = true
+nanocode-tempo.workspace = true
 nanocode-url.workspace = true
 serde.workspace = true
 serde_json.workspace = true

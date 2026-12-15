@@ -5,27 +5,41 @@ pub(super) fn call_tool<'a>(
     state: &'a State,
     id: &'a str,
     name: &'a str,
-    input: &'a Value,
+    input: (Value, Option<nanocode_sync::SharedStr>),
     handler: &'a Handler,
     events: &'a AgentEventPublisher,
-    control: (&'a Cursor, &'a Cancellation, Option<ClaudeToolReply>),
+    control: (&'a Cursor, &'a Cancellation, Option<ClaudeToolReply>, bool),
 ) -> AgentFuture<'a, Result<ContentBlock>> {
     Box::pin(async move {
-        let (cursor, cancel, recovered) = control;
+        let (cursor, cancel, recovered, cell) = control;
         let index = cursor.index;
-        state.emit(
-            events,
-            AgentEventKind::ToolCall,
-            event::ToolCall {
-                call_id: id,
-                tool: name,
-                arguments: std::borrow::Cow::Borrowed(input),
-                model_call_index: index,
-                parent_call_id: None,
-                truncated: None,
-                original_bytes: None,
-            },
-        );
+        let (input, recorded) = input;
+        let call = |arguments| event::ToolCall {
+            call_id: id,
+            tool: name,
+            arguments,
+            model_call_index: index,
+            parent_call_id: None,
+            truncated: None,
+            original_bytes: None,
+        };
+        // A recorded input's bytes already lie in the response record, so the event shares them
+        // rather than encoding a second copy of a large call's arguments.
+        let shared = recorded.as_ref().is_some_and(|recorded| {
+            state.emit_shared(
+                events,
+                AgentEventKind::ToolCall,
+                call(std::borrow::Cow::Owned(event::spliced_arguments())),
+                recorded,
+            )
+        });
+        if !shared {
+            state.emit(
+                events,
+                AgentEventKind::ToolCall,
+                call(std::borrow::Cow::Borrowed(&input)),
+            );
+        }
         let began = nanocode_platform::now();
         let mut started = StartedToolCall {
             state,
@@ -35,7 +49,8 @@ pub(super) fn call_tool<'a>(
             began,
             open: true,
         };
-        let invocation = state.invocation(id, events, cursor);
+        let mut invocation = state.invocation(id, events, cursor);
+        invocation.recorded_input = recorded;
 
         let mut live = LiveNestedCalls {
             state,
@@ -48,7 +63,9 @@ pub(super) fn call_tool<'a>(
         };
         let mut stopped = false;
         if recovered.is_none() {
-            state.fact_intent(cursor.operation.as_deref(), id).await?;
+            state
+                .fact_intent(cursor.operation.as_deref(), id, cell)
+                .await?;
         }
         let outcome = if let Some(reply) = recovered {
             Ok(reply)
@@ -57,7 +74,7 @@ pub(super) fn call_tool<'a>(
             let stopper = sender.clone();
             let mut invocation = invocation;
             invocation.progress = Some(ClaudeToolProgress(sender));
-            let mut call = handler(input.clone(), invocation);
+            let mut call = handler(input, invocation);
             let outcome = loop {
                 nanocode_sync::select! {
                     Some(update) = updates.recv() => live.publish(update),
@@ -125,7 +142,7 @@ pub(super) fn call_tool<'a>(
                 }
             }
         } else {
-            handler(input.clone(), invocation).await
+            handler(input, invocation).await
         };
         let (mut content, mut is_error, metadata, structured_result) = match outcome {
             Ok(reply) => (
@@ -155,8 +172,27 @@ pub(super) fn call_tool<'a>(
             content = settled;
             is_error = settled_error.unwrap_or(false);
         }
+        let tool_duration_ns = u64::try_from(nanocode_platform::elapsed(began).as_nanos()).ok();
+        images::prepare_tool_images_tracking(
+            &mut content,
+            crate::prompt::ImageResolution::of(&cursor.template.model),
+            &state.images,
+            Some(&state.blob_sizes),
+        )
+        .await?;
+        let structured_result = structured_result.filter(|value| {
+            !matches!((&content, value), (ToolResultContent::Text(text), Value::String(value)) if text == value)
+        });
         state
-            .fact_result(id, &content, is_error, metadata.as_ref())
+            .fact_result(
+                id,
+                &content,
+                is_error,
+                metadata.as_ref(),
+                Some(name),
+                tool_duration_ns,
+                structured_result.as_ref(),
+            )
             .await?;
 
         started.open = false;
@@ -209,13 +245,6 @@ pub(super) fn call_tool<'a>(
                 });
             }
         }
-        let mut content = content;
-        images::prepare_tool_images(
-            &mut content,
-            crate::prompt::ImageResolution::of(&cursor.template.model),
-            &state.images,
-        )
-        .await?;
         let (content, original_bytes) = crate::agent::bounded_result(
             name,
             content,
@@ -224,6 +253,12 @@ pub(super) fn call_tool<'a>(
                 .direct_tool_result_tokens
                 .map(std::num::NonZeroU64::get),
         );
+        let code_truncated = metadata
+            .as_ref()
+            .and_then(|value| value.get("_nanocode_code"))
+            .and_then(|code| code.get("truncated"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         state.emit(
             events,
             AgentEventKind::ToolResult,
@@ -244,10 +279,23 @@ pub(super) fn call_tool<'a>(
                 },
                 &content,
                 original_bytes,
+                code_truncated,
                 structured_result.as_ref(),
                 metadata.as_ref(),
             ),
         );
+        let content = match super::async_tools::result(
+            state,
+            (events, cursor),
+            id,
+            name,
+            content,
+            is_error,
+            metadata.as_ref(),
+        ) {
+            Ok(block) => return Ok(block),
+            Err(content) => content,
+        };
         Ok(ContentBlock::ToolResult {
             tool_use_id: id.to_owned(),
             content,
@@ -255,6 +303,69 @@ pub(super) fn call_tool<'a>(
             extra: std::collections::BTreeMap::new(),
         })
     })
+}
+
+#[derive(Serialize)]
+struct Packed<'a> {
+    messages: &'a [HistoryMessage],
+    system: Option<&'a Arc<Value>>,
+    tools: &'a [ClaudeToolSpec],
+}
+
+struct Utf16Counter(u64);
+
+impl std::io::Write for Utf16Counter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += utf16_units(buf) as u64;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(super) fn packed_tokens(
+    system: Option<&Arc<Value>>,
+    tools: &[ClaudeToolSpec],
+    messages: &[HistoryMessage],
+) -> u64 {
+    let mut counter = Utf16Counter(0);
+    serde_json::to_writer(
+        &mut counter,
+        &Packed {
+            messages,
+            system,
+            tools,
+        },
+    )
+    .expect("a packed context encodes");
+    counter.0.div_ceil(4)
+}
+
+const AUTO_COMPACT_KEEP_RECENT_TOKENS: u64 = 20_000;
+const AUTO_COMPACT_MIN_SUMMARIZED_MESSAGES: usize = 4;
+
+pub(super) fn auto_compact_retain_start(messages: &[HistoryMessage]) -> Option<usize> {
+    if messages.len() <= AUTO_COMPACT_MIN_SUMMARIZED_MESSAGES {
+        return None;
+    }
+    let mut kept_tokens = 0_u64;
+    let mut assistant_best = None;
+    for index in (AUTO_COMPACT_MIN_SUMMARIZED_MESSAGES..messages.len()).rev() {
+        let message = &messages[index];
+        kept_tokens = kept_tokens.saturating_add((message.json_len() as u64).div_ceil(4));
+        if kept_tokens > AUTO_COMPACT_KEEP_RECENT_TOKENS {
+            return assistant_best;
+        }
+        if message.user_turn_start() {
+            return Some(index);
+        }
+        if message.role() == Role::Assistant && messages[index - 1].role() != Role::Assistant {
+            assistant_best = Some(index);
+        }
+    }
+    assistant_best
 }
 
 pub(super) fn summarize_locked<'a>(
@@ -267,9 +378,15 @@ pub(super) fn summarize_locked<'a>(
 ) -> AgentFuture<'a, Result<Usage>> {
     Box::pin(async move {
         let summarized_notices = context.recovery_notices.len();
+        state.load_all(&[&context.messages]).await?;
         let mut messages = context.packed_messages();
         if messages.is_empty() {
             return Err(unsupported("Claude cannot compact empty history"));
+        }
+        if !crate::sim::mutated(crate::sim::Mutation::CompactionUnrendered) {
+            state
+                .render_round(cursor.operation.as_deref().unwrap_or_default(), &messages)
+                .await?;
         }
         let trigger = match mode {
             CompactionMode::Manual => "manual",
@@ -306,13 +423,18 @@ pub(super) fn summarize_locked<'a>(
                         .rposition(|message| message.role() == Role::Assistant)
                 })
                 .unwrap_or(messages.len());
-            messages.split_off(start)
+            messages.vec_mut().split_off(start)
+        } else if matches!(mode, CompactionMode::Automatic) {
+            auto_compact_retain_start(&messages)
+                .map(|start| messages[start..].to_vec())
+                .unwrap_or_default()
         } else {
             Vec::new()
         };
         let retained_count = retained.len();
         let tools = cursor.template.tools.clone();
         let mut template = cursor.template.clone();
+        let mut inline_effort_low = false;
         if matches!(mode, CompactionMode::ContextRecovery) {
             template.effort_updates = false;
             match recovery_thinking(&template.model) {
@@ -326,13 +448,34 @@ pub(super) fn summarize_locked<'a>(
                         "block_binding":{"prefix_mismatch_behavior":"drop_block"},
                     }));
                     template.output_config = Some(crate::OutputConfig {
-                        effort: crate::Effort::Low,
+                        effort: Some(crate::Effort::Low),
+                        format: None,
                     });
                 }
                 RecoveryThinking::BetweenTools => {
                     template.thinking = Some(json!({"type":"between_tools"}));
                     template.output_config = Some(crate::OutputConfig {
-                        effort: crate::Effort::Low,
+                        effort: Some(crate::Effort::Low),
+                        format: None,
+                    });
+                }
+            }
+        } else if matches!(mode, CompactionMode::Automatic) {
+            if template.effort_updates
+                && !crate::sim::mutated(crate::sim::Mutation::CompactionDropsEffortUpdates)
+            {
+                inline_effort_low = true;
+            } else {
+                template.effort_updates = false;
+                if let Some(output_config) = &mut template.output_config {
+                    output_config.effort = Some(crate::Effort::Low);
+                } else if !matches!(
+                    recovery_thinking(&template.model),
+                    RecoveryThinking::Disabled
+                ) {
+                    template.output_config = Some(crate::OutputConfig {
+                        effort: Some(crate::Effort::Low),
+                        format: None,
                     });
                 }
             }
@@ -380,11 +523,19 @@ pub(super) fn summarize_locked<'a>(
                 (response, kept, String::new(), summary)
             }
             None => {
-                history::media_placeholders(&mut messages);
+                if matches!(mode, CompactionMode::ContextRecovery)
+                    || crate::sim::mutated(crate::sim::Mutation::CompactionRewritesCachedMedia)
+                {
+                    history::media_placeholders(&mut messages);
+                }
+                if inline_effort_low {
+                    messages.push(Message::effort(crate::Effort::Low).into());
+                }
                 messages.push(Message::text(Role::User, COMPACTION_INSTRUCTIONS).into());
                 let forced = format!("{step}-text");
                 let mut response = None;
                 let mut stripped_thinking = false;
+                let mut stripped_binding = false;
                 for (force_text, step) in [(false, step), (true, forced.as_str())] {
                     let outcome = loop {
                         let effect = cursor.effect(state, step);
@@ -403,14 +554,21 @@ pub(super) fn summarize_locked<'a>(
                                     previous_message_id: context.previous_message_id.as_deref(),
                                     template: Some(&template),
                                     wire_profile: cursor.wire_profile.as_ref(),
-                                    effect: if stripped_thinking {
-                                        effect.map(|effect| effect.scoped("unsigned-thinking"))
-                                    } else {
-                                        effect
+                                    effect: match (stripped_thinking, stripped_binding) {
+                                        (true, true) => effect.map(|effect| {
+                                            effect.scoped("unsigned-thinking-no-thinking-binding")
+                                        }),
+                                        (true, false) => {
+                                            effect.map(|effect| effect.scoped("unsigned-thinking"))
+                                        }
+                                        (false, true) => effect
+                                            .map(|effect| effect.scoped("no-thinking-binding")),
+                                        (false, false) => effect,
                                     },
                                     journal: None,
                                     threaded: false,
                                     preempt: None,
+                                    stamp: None,
                                 },
                             )
                             .await;
@@ -419,9 +577,19 @@ pub(super) fn summarize_locked<'a>(
                                 if !stripped_thinking && unsigned_thinking(&failure.error) =>
                             {
                                 history::strip_thinking(&mut messages);
-                                history::strip_thinking(&mut retained);
+                                let mut held =
+                                    history::History::from(std::mem::take(&mut retained));
+                                history::strip_thinking(&mut held);
+                                retained = held.into_vec();
                                 history::strip_thinking(&mut context.messages);
                                 stripped_thinking = true;
+                            }
+                            Err(failure)
+                                if !stripped_binding
+                                    && refused_thinking_binding(&failure.error)
+                                    && strip_thinking_binding(&mut template.thinking) =>
+                            {
+                                stripped_binding = true;
                             }
                             outcome => break outcome.map_err(|failure| failure.error)?,
                         }
@@ -497,26 +665,21 @@ pub(super) fn summarize_locked<'a>(
 
         state.kept.set(None);
         state.kept_changed.notify_waiters();
-        let replaced = std::mem::replace(&mut context.messages, kept);
-        let dropped = replaced.len().saturating_sub(retained_count);
-        context.compacted.extend(
-            replaced
-                .into_iter()
-                .take(dropped)
-                .filter(|message| !summary_message(message)),
-        );
-        context.previous_message_id = Some(response.id);
+        let replaced = std::mem::replace(&mut context.messages, kept.into());
+        if state.archives_compacted() {
+            let dropped = replaced.len().saturating_sub(retained_count);
+            context.compacted.extend(
+                replaced
+                    .into_iter()
+                    .take(dropped)
+                    .filter(|message| !summary_message(message)),
+            );
+        } else {
+            context.admitted_tool_ids = context.admitted_tool_ids.listed(&context.messages);
+        }
+        context.previous_message_id = Some(response.id.clone());
         context.summary = continued;
         context.recovery_notices.drain(..summarized_notices);
-
-        let packed = json!({
-            "system": cursor.template.system,
-            "tools": tools,
-            "messages": context.packed_messages(),
-        });
-        context.active_context_tokens = estimate_text_tokens(&packed.to_string());
-        context.auto_compaction_suppressed = true;
-
         context.rapid_compactions = match mode {
             CompactionMode::Automatic if context.rounds_since_compaction < 3 => {
                 context.rapid_compactions.saturating_add(1)
@@ -525,6 +688,25 @@ pub(super) fn summarize_locked<'a>(
             CompactionMode::Manual => 0,
         };
         context.rounds_since_compaction = 0;
+        state
+            .fact_compacted(
+                cursor.operation.as_deref().unwrap_or_default(),
+                &response,
+                &context.packed_messages(),
+                (
+                    context.container.as_deref(),
+                    context.rapid_compactions,
+                    state.course(context),
+                ),
+            )
+            .await?;
+
+        context.active_context_tokens = packed_tokens(
+            cursor.template.system.as_ref(),
+            &tools,
+            &context.packed_messages(),
+        );
+        context.auto_compaction_suppressed = true;
         let outcome = state
             .lifecycle(
                 cursor,
@@ -707,4 +889,86 @@ pub(super) fn accept_steer<'a>(
             .send_modify(|generation| *generation = generation.wrapping_add(1));
         Ok(true)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user_msg(text: &str) -> HistoryMessage {
+        Message::text(Role::User, text).into()
+    }
+
+    fn asst_msg(text: &str) -> HistoryMessage {
+        Message::text(Role::Assistant, text).into()
+    }
+
+    fn tool_result_msg(id: &str, text: &str) -> HistoryMessage {
+        Message::tool_results(vec![ContentBlock::tool_result_content(
+            id,
+            ToolResultContent::Text(text.to_owned()),
+            false,
+        )])
+        .into()
+    }
+
+    #[test]
+    fn auto_compact_retain_start_keeps_recent_user_boundary_and_min_four_prefix() {
+        let short = vec![
+            user_msg("u0"),
+            asst_msg("a1"),
+            user_msg("u2"),
+            asst_msg("a3"),
+        ];
+        assert_eq!(auto_compact_retain_start(&short), None);
+
+        let msgs = vec![
+            user_msg("u0"),
+            asst_msg("a1"),
+            user_msg("u2"),
+            asst_msg("a3"),
+            user_msg("u4"),
+            asst_msg("a5"),
+            tool_result_msg("t1", "ok"),
+            asst_msg("a7"),
+        ];
+        assert_eq!(auto_compact_retain_start(&msgs), Some(4));
+    }
+
+    #[test]
+    fn auto_compact_retain_start_never_splits_on_tool_result_and_respects_budget() {
+        let only_tool_results = vec![
+            user_msg("u0"),
+            asst_msg("a1"),
+            tool_result_msg("t1", "r1"),
+            asst_msg("a3"),
+            tool_result_msg("t2", "r2"),
+            asst_msg("a5"),
+        ];
+        assert_eq!(auto_compact_retain_start(&only_tool_results[..5]), None);
+        assert_eq!(auto_compact_retain_start(&only_tool_results), Some(5));
+        let single_turn_mid = vec![
+            user_msg("u0"),
+            asst_msg("a1"),
+            tool_result_msg("t1", "r1"),
+            asst_msg("a3"),
+            tool_result_msg("t2", "r2"),
+            asst_msg("a5"),
+            tool_result_msg("t3", "r3"),
+        ];
+        assert_eq!(auto_compact_retain_start(&single_turn_mid), Some(5));
+
+        let big = "x".repeat(25_000 * 4);
+        let over_budget = vec![
+            user_msg("u0"),
+            asst_msg("a1"),
+            user_msg("u2"),
+            asst_msg("a3"),
+            user_msg(&big),
+            asst_msg("a5"),
+            user_msg("recent"),
+            asst_msg("done"),
+        ];
+        assert_eq!(auto_compact_retain_start(&over_budget), Some(6));
+    }
 }

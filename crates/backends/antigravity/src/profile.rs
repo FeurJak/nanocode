@@ -14,6 +14,7 @@ pub struct Profile {
     pub gemini: bool,
     pub max_output_tokens: u32,
     pub thinking: Thinking,
+    pub context_window: u64,
     pub compaction_limit: u64,
     pub compaction_output_tokens: u32,
     pub max_user_requests: usize,
@@ -33,6 +34,7 @@ impl Profile {
             gemini: true,
             max_output_tokens: 65_536,
             thinking: Thinking::Level("HIGH"),
+            context_window: 1_048_576,
             compaction_limit: 512_000,
             compaction_output_tokens: 32_768,
             max_user_requests: 10,
@@ -45,6 +47,7 @@ impl Profile {
                 gemini: false,
                 max_output_tokens: 8_192,
                 thinking: Thinking::Budget(4_096),
+                context_window: 256_000,
                 compaction_limit: 256_000,
                 claude_read_file: true,
                 skip_signature: false,
@@ -57,9 +60,17 @@ impl Profile {
                 ..base
             };
         }
-        if lower.starts_with("gemini-3") || lower.starts_with("gemini-2") {
+        if lower.starts_with("gemini-3") {
             return Self {
                 display: display_name(model),
+                compaction_limit: 256_000,
+                ..base
+            };
+        }
+        if lower.starts_with("gemini-2") {
+            return Self {
+                display: display_name(model),
+                thinking: Thinking::Budget(4_096),
                 compaction_limit: 256_000,
                 ..base
             };
@@ -71,16 +82,31 @@ impl Profile {
     }
 
     pub fn with_level(mut self, level: Option<&'static str>) -> Self {
-        if let (Some(level), Thinking::Level(_)) = (level, &self.thinking) {
-            self.thinking = Thinking::Level(level);
-            if self.model.to_ascii_lowercase().starts_with("gemini-4-neon") {
-                let label = match level {
-                    "LOW" | "MINIMAL" => "Low",
-                    "MEDIUM" => "Medium",
-                    "XHIGH" => "Extra High",
-                    _ => "High",
+        let Some(level) = level else {
+            return self;
+        };
+        match &self.thinking {
+            Thinking::Level(_) => {
+                self.thinking = Thinking::Level(level);
+                if self.model.to_ascii_lowercase().starts_with("gemini-4-neon") {
+                    let label = match level {
+                        "LOW" | "MINIMAL" => "Low",
+                        "MEDIUM" => "Medium",
+                        "XHIGH" => "Extra High",
+                        _ => "High",
+                    };
+                    self.display = format!("Gemini 4 Neon ({label})");
+                }
+            }
+            Thinking::Budget(_) => {
+                let budget = match level {
+                    "MINIMAL" => 0,
+                    "LOW" => 1_024,
+                    "MEDIUM" => 2_048,
+                    "XHIGH" => 6_144,
+                    _ => 4_096,
                 };
-                self.display = format!("Gemini 4 Neon ({label})");
+                self.thinking = Thinking::Budget(budget);
             }
         }
         self
@@ -91,6 +117,10 @@ impl Profile {
             Thinking::Level(level) => Json::object([
                 ("includeThoughts", Json::Bool(true)),
                 ("thinkingLevel", Json::str(*level)),
+            ]),
+            Thinking::Budget(0) => Json::object([
+                ("includeThoughts", Json::Bool(false)),
+                ("thinkingBudget", Json::int(0)),
             ]),
             Thinking::Budget(budget) => Json::object([
                 ("includeThoughts", Json::Bool(true)),

@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use nanocode::antigravity::GoogleBuilder;
+use nanocode::antigravity::{AntigravityHarness, DEFAULT_MODEL, FAMILY, GoogleBuilder};
+use nanocode::pi::PiBuilder;
 use nanocode::{
     ClaudeHarness, ClaudeModel, CodexHarness, Model, ModelSelection, Nanocode, OpenAi, Runner,
     RunnerServerConfig, ServiceTier, Thinking,
@@ -11,6 +12,7 @@ use nanocode::{
 
 use crate::{
     cli::{GatewayArg, GatewayArgs, RemoteArgs, RunnerModeArg},
+    opencode_go::{Api, OpenCodeGo},
     tempo::Tempo,
 };
 
@@ -48,6 +50,7 @@ pub struct ModelClients {
     models: Option<Served>,
     unlisted: Option<nanocode::HarnessFamily>,
     tempo: Option<Tempo>,
+    opencode_go: Option<OpenCodeGo>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -56,6 +59,7 @@ pub enum Route {
     Native,
     Tempo,
     Boundless,
+    OpenCodeGo,
 }
 
 impl Route {
@@ -64,6 +68,7 @@ impl Route {
             Self::Native => None,
             Self::Tempo => Some(Tempo::NAME),
             Self::Boundless => Some(Tempo::BOUNDLESS),
+            Self::OpenCodeGo => Some(OpenCodeGo::NAME),
         }
     }
 
@@ -72,6 +77,7 @@ impl Route {
             None => Ok(Self::Native),
             Some(Tempo::NAME) => Ok(Self::Tempo),
             Some(Tempo::BOUNDLESS) => Ok(Self::Boundless),
+            Some(OpenCodeGo::NAME) => Ok(Self::OpenCodeGo),
             Some(other) => Err(format!("this build does not route models through {other}").into()),
         }
     }
@@ -81,28 +87,50 @@ impl Route {
             Self::Native => model.to_string(),
             Self::Tempo => format!("{}{model}", Tempo::PREFIX),
             Self::Boundless => format!("{}{}/{model}", Tempo::PREFIX, Tempo::BOUNDLESS),
+            Self::OpenCodeGo => format!("{}{model}", OpenCodeGo::PREFIX),
         }
     }
 }
 
-pub fn follows_harness(route: Route, model: &ModelSelection) -> bool {
-    route != Route::Boundless
-        && model.as_claude().is_none()
-        && model
-            .as_codex()
-            .is_none_or(|model| !Model::ALL.contains(&model))
+pub fn follows_harness(
+    route: Route,
+    model: &ModelSelection,
+    family: &nanocode::HarnessFamily,
+) -> bool {
+    match route {
+        Route::Native if model.family().as_str() == FAMILY || family.as_str() == FAMILY => false,
+        Route::Native if family.as_str() == nanocode::pi::FAMILY => true,
+        Route::Native if *family == nanocode::HarnessFamily::Claude && model.is_openai_model() => {
+            CrossProvider::openai().is_some()
+        }
+        Route::Native
+            if *family == nanocode::HarnessFamily::Codex && model.is_anthropic_model() =>
+        {
+            CrossProvider::anthropic().is_some()
+        }
+        Route::Native => true,
+        Route::Tempo => {
+            model.as_claude().is_none()
+                && model
+                    .as_codex()
+                    .is_none_or(|model| !Model::ALL.contains(&model))
+        }
+        Route::Boundless | Route::OpenCodeGo => false,
+    }
 }
 
 fn native_model(model: &ModelSelection) -> bool {
-    model.as_claude().is_some()
-        || model
-            .as_codex()
-            .is_some_and(|model| Model::ALL.contains(&model))
+    model.family().as_str() == FAMILY
+        || model.as_str().parse::<ClaudeModel>().is_ok()
+        || Model::known(model.as_str()).is_some_and(|known| Model::ALL.contains(&known))
 }
 
 pub fn on_harness(model: &ModelSelection, family: &nanocode::HarnessFamily) -> ModelSelection {
     let moved = ModelSelection::new(family.clone(), model.as_str());
-    match (moved.as_codex(), moved.as_claude()) {
+    match (
+        moved.as_codex().filter(|known| !known.is_custom()),
+        moved.as_claude(),
+    ) {
         (Some(model), _) => ModelSelection::Codex(model),
         (_, Some(model)) => ModelSelection::Claude(model),
         _ => moved,
@@ -276,6 +304,16 @@ impl ModelClients {
         self
     }
 
+    pub fn mcp_server_names(&self) -> impl Iterator<Item = &str> {
+        self.mcp_servers.iter().map(|(name, _)| name.as_str())
+    }
+
+    #[must_use]
+    pub fn without_mcp_server(mut self, name: &str) -> Self {
+        self.mcp_servers.retain(|(listed, _)| listed != name);
+        self
+    }
+
     #[must_use]
     pub fn mcp_server(
         mut self,
@@ -299,6 +337,9 @@ impl ModelClients {
     }
 
     pub(crate) async fn listed(&self) -> Result<()> {
+        if let Some(go) = &self.opencode_go {
+            go.load().await?;
+        }
         match &self.models {
             Some(Served::Listed(_, listing)) => listing
                 .wait()
@@ -361,8 +402,34 @@ impl ModelClients {
         self.tempo.as_ref()
     }
 
+    #[must_use]
+    pub(crate) fn opencode_go(mut self, opencode_go: OpenCodeGo) -> Self {
+        self.opencode_go = Some(opencode_go);
+        self
+    }
+
+    pub(crate) const fn opencode_go_models(&self) -> Option<&OpenCodeGo> {
+        self.opencode_go.as_ref()
+    }
+
+    pub(crate) fn serves_route(&self, route: Route) -> bool {
+        match route {
+            Route::Native => true,
+            Route::Tempo | Route::Boundless => self.tempo.is_some(),
+            Route::OpenCodeGo => self.opencode_go.is_some(),
+        }
+    }
+
     pub(crate) fn resolve(&self, value: &str) -> Result<(Route, ModelSelection)> {
         let value = value.trim();
+        if let Some(id) = value.strip_prefix(OpenCodeGo::PREFIX) {
+            let go = self.opencode_go.as_ref().ok_or_else(|| {
+                format!(
+                    "{value} runs on OpenCode Go; set OPENCODE_API_KEY to your OpenCode Go API key"
+                )
+            })?;
+            return Ok((Route::OpenCodeGo, go.model(id.trim())?));
+        }
         let Some(id) = value.strip_prefix(Tempo::PREFIX) else {
             return Ok((Route::Native, self.parse_model(value)?));
         };
@@ -401,6 +468,9 @@ impl ModelClients {
     }
 
     pub fn parse_model(&self, value: &str) -> Result<ModelSelection> {
+        if value.trim().eq_ignore_ascii_case(DEFAULT_MODEL) {
+            return Ok(AntigravityHarness::selection(DEFAULT_MODEL));
+        }
         let listed = self.listed_model(value);
         let decided = self.codex_models().is_none_or(|served| served.is_ok())
             || (self.unlisted == Some(nanocode::HarnessFamily::Codex)
@@ -489,13 +559,12 @@ pub struct HostConfig {
     pub herdr: Option<bool>,
     pub workspace: PathBuf,
     pub store: Option<SessionStore>,
-    pub archiver: Option<nanocode_store_jsonl::JsonlArchiver>,
+    pub gates: Option<nanocode_agent_host::GateLogs>,
     pub subagents: Subagents,
     pub runners: Vec<Runner>,
     pub runner_servers: Vec<RunnerServerConfig>,
-    pub tab: Option<String>,
     pub gateway: Option<Gateway>,
-    pub google: nanocode::antigravity::GoogleConfig,
+    pub google: crate::cli::GoogleArgs,
     pub clients: ModelClients,
     pub headless: bool,
     pub cyber_access_program: Option<nanocode::codex::CyberAccessProgram>,
@@ -504,6 +573,7 @@ pub struct HostConfig {
     pub compact_instructions: bool,
     pub codex_direct: bool,
     pub claude_direct: bool,
+    pub direct_tools: Vec<String>,
     pub codesign: bool,
     pub no_reasoning_replay: bool,
     pub tool_output_token_limit: Option<usize>,
@@ -567,6 +637,65 @@ fn env_secret(name: &'static str) -> Option<(&'static str, String)> {
         .ok()
         .filter(|value| !value.trim().is_empty())
         .map(|value| (name, value))
+}
+
+enum CrossProvider {
+    ApiKey(String),
+    Endpoint,
+}
+
+impl CrossProvider {
+    fn from_env(keys: [&'static str; 2], bases: [&'static str; 2]) -> Option<Self> {
+        match keys.into_iter().find_map(env_secret) {
+            Some((_, key)) => Some(Self::ApiKey(key.trim().to_owned())),
+            None => bases
+                .into_iter()
+                .find_map(env_secret)
+                .map(|_| Self::Endpoint),
+        }
+    }
+
+    fn openai() -> Option<Self> {
+        Self::from_env(
+            ["OPENAI_API_KEY", "NANOCODE_OPENAI_API_KEY"],
+            ["OPENAI_BASE_URL", "NANOCODE_OPENAI_BASE_URL"],
+        )
+    }
+
+    fn anthropic() -> Option<Self> {
+        Self::from_env(
+            ["ANTHROPIC_API_KEY", "NANOCODE_ANTHROPIC_API_KEY"],
+            ["ANTHROPIC_BASE_URL", "NANOCODE_ANTHROPIC_BASE_URL"],
+        )
+    }
+}
+
+fn native_openai_responses_endpoint() -> String {
+    match env_secret("OPENAI_BASE_URL").or_else(|| env_secret("NANOCODE_OPENAI_BASE_URL")) {
+        Some((_, base)) => {
+            let trimmed = base.trim().trim_end_matches('/');
+            if trimmed.ends_with("/responses") {
+                trimmed.to_owned()
+            } else {
+                format!("{trimmed}/responses")
+            }
+        }
+        None => "https://api.openai.com/v1/responses".to_owned(),
+    }
+}
+
+fn native_anthropic_base_url() -> String {
+    match env_secret("ANTHROPIC_BASE_URL").or_else(|| env_secret("NANOCODE_ANTHROPIC_BASE_URL")) {
+        Some((_, base)) => {
+            let trimmed = base.trim().trim_end_matches('/');
+            if let Some(stripped) = trimmed.strip_suffix("/messages") {
+                stripped.to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        }
+        None => "https://api.anthropic.com/v1".to_owned(),
+    }
 }
 
 pub fn gateway(args: &GatewayArgs) -> Result<Option<Gateway>> {
@@ -771,6 +900,25 @@ impl Host {
             ),
             None => (None, None, None),
         };
+        let (go_chat, go_responses, go_claude) = match &config.clients.opencode_go {
+            Some(go) => (
+                Some(
+                    go.chat()
+                        .raw_api_events(false)
+                        .hedging(std::sync::Arc::clone(&hedging))
+                        .build()?,
+                ),
+                Some(
+                    go.responses()
+                        .raw_api_events(false)
+                        .hedging(std::sync::Arc::clone(&hedging))
+                        .build()?,
+                ),
+                Some(identified(go.claude()?)),
+            ),
+            None => (None, None, None),
+        };
+        let go_api = config.clients.opencode_go.clone();
         let route = |request: &nanocode::HarnessRequest| {
             Route::of(request.options.selected_provider()).ok()
         };
@@ -828,10 +976,47 @@ impl Host {
                 ),
             ),
         };
+        let go_windows = config.clients.opencode_go.clone();
+        let claude_go_windows = config.clients.opencode_go.clone();
+        let codex_anthropic = CrossProvider::anthropic()
+            .map(|credential| {
+                OpenAi::builder(match credential {
+                    CrossProvider::ApiKey(key) => nanocode::codex::OpenAiAuth::api_key(key),
+                    CrossProvider::Endpoint => nanocode::codex::OpenAiAuth::gateway_managed(),
+                })
+                .api_base_url(native_anthropic_base_url())
+                .transport(nanocode::codex::transport::ResponsesTransport::Https)
+                .history(nanocode::codex::transport::ResponsesHistory::FullReplay)
+                .store(false)
+                .raw_api_events(false)
+                .hedging(std::sync::Arc::clone(&hedging))
+                .build()
+            })
+            .transpose()?;
+        let claude_openai = CrossProvider::openai().map(|credential| match credential {
+            CrossProvider::ApiKey(key) => {
+                ClaudeClient::with_api_key(native_openai_responses_endpoint(), key)
+            }
+            CrossProvider::Endpoint => ClaudeClient::with_auth_headers(
+                ClaudeClient::http_client(),
+                native_openai_responses_endpoint(),
+                Default::default(),
+            ),
+        });
         let codex = CodexHarness::new(openai)
             .client_for(move |request| match route(request) {
                 Some(Route::Tempo) => tempo_openai.clone(),
                 Some(Route::Boundless) => boundless.clone(),
+                Some(Route::OpenCodeGo) => match go_api
+                    .as_ref()
+                    .and_then(|go| go.api(request.model.as_str()))
+                {
+                    Some(Api::Responses) => go_responses.clone(),
+                    _ => go_chat.clone(),
+                },
+                Some(Route::Native) | None if request.model.is_anthropic_model() => {
+                    codex_anthropic.clone()
+                }
                 _ => None,
             })
             .direct_tools_for(move |_| codex_direct)
@@ -846,7 +1031,12 @@ impl Host {
                     None => builder,
                 };
                 let window = context_window
-                    .or_else(|| listed_window(listed.as_ref(), builder.selected_model().as_str()));
+                    .or_else(|| listed_window(listed.as_ref(), builder.selected_model().as_str()))
+                    .or_else(|| {
+                        go_windows
+                            .as_ref()
+                            .and_then(|go| go.window(builder.selected_model().as_str()))
+                    });
                 let builder = match window {
                     Some(tokens) => builder.context_window_tokens(tokens),
                     None => builder,
@@ -888,10 +1078,11 @@ impl Host {
                 .as_ref()
                 .map_or_else(ClaudeClient::default, |claude| claude()),
         ))
-        .client_for(move |request| {
-            tempo_claude
-                .clone()
-                .filter(|_| route(request) == Some(Route::Tempo))
+        .client_for(move |request| match route(request) {
+            Some(Route::Tempo) => tempo_claude.clone(),
+            Some(Route::OpenCodeGo) => go_claude.clone(),
+            Some(Route::Native) | None if request.model.is_openai_model() => claude_openai.clone(),
+            _ => None,
         })
         .direct_tools_for(move |_| claude_direct)
         .direct_subagents(config.subagents == Subagents::AllModels)
@@ -920,8 +1111,13 @@ impl Host {
                 None if builder.knows_max_tokens() => builder,
                 None => builder.max_tokens(Tempo::OUTPUT_TOKENS),
             };
-            let window =
-                context_window.or_else(|| listed_window(listed.as_ref(), builder.selected_model()));
+            let window = context_window
+                .or_else(|| listed_window(listed.as_ref(), builder.selected_model()))
+                .or_else(|| {
+                    claude_go_windows
+                        .as_ref()
+                        .and_then(|go| go.window(builder.selected_model()))
+                });
             let builder = match window {
                 Some(tokens) => builder.context_window_tokens(tokens),
                 None => builder,
@@ -931,12 +1127,32 @@ impl Host {
                 None => builder,
             })
         });
+        let mut pi = nanocode::pi::PiHarness::new().headless(config.headless);
+        if let Some(tokens) = config.max_output_tokens {
+            pi = pi.max_output_tokens(tokens);
+        }
+        if let Some(tokens) = config.context_window {
+            pi = pi.context_window_tokens(tokens);
+        }
+        let google_args = config.google.clone();
+        let google = AntigravityHarness::new()
+            .resolve_google(move || {
+                let args = google_args.clone();
+                Box::pin(async move {
+                    args.resolved_config()
+                        .await
+                        .map_err(nanocode::NanocodeError::InvalidRequest)
+                })
+            })
+            .direct_subagents(config.subagents == Subagents::AllModels);
         let mut builder = Nanocode::builder()
             .openai(codex)
             .claude(claude)
-            .google(config.google.clone())
+            .google(google)
+            .pi(pi)
             .workspace(config.workspace.clone())
-            .tool_environment(config.clients.tool_environment.clone());
+            .tool_environment(config.clients.tool_environment.clone())
+            .direct_code_tools(config.direct_tools.clone());
         let mut mcp_handle = None;
         if !config.clients.mcp_servers.is_empty() {
             let mcp = config
@@ -973,6 +1189,9 @@ impl Host {
             Some(store) => builder.durability(store.clone()),
             None => builder.durability(nanocode::durability::MemoryStore::new()?),
         };
+        if let Some(gates) = &config.gates {
+            builder = builder.gate_turns(std::sync::Arc::clone(gates.facts()));
+        }
         if config.subagents == Subagents::Off {
             builder = builder.without_subagents();
         }
@@ -1015,14 +1234,35 @@ impl Host {
             .await?)
     }
 
+    pub async fn reopen_gates(
+        &self,
+        session_id: &str,
+        model: &ModelSelection,
+        thinking: Thinking,
+        route: Route,
+    ) -> Result<(Agent, AgentEvents)> {
+        self.window_listed(model).await?;
+        self.replacement_hand().await;
+        let spawn = match route.provider() {
+            Some(provider) => self.runtime.spawn().provider(provider),
+            None => self.runtime.spawn(),
+        };
+        Ok(spawn
+            .session_id(session_id)
+            .harness_model(model.clone())
+            .thinking(thinking)
+            .build()
+            .await?)
+    }
+
     pub async fn open(
         &self,
         store: &SessionStore,
-        stored: &nanocode::durability::StoredSession,
+        stored: nanocode::durability::StoredSession,
     ) -> Result<(Agent, AgentEvents)> {
         self.window_listed(&stored.summary.record.model).await?;
         self.replacement_hand().await;
-        Ok(self.runtime.open_loaded(store, stored).await?)
+        Ok(self.runtime.open_loaded_owned(store, stored).await?)
     }
 
     async fn window_listed(&self, model: &ModelSelection) -> Result<()> {
@@ -1130,31 +1370,64 @@ pub fn home_dir(explicit: Option<&Path>) -> Result<PathBuf> {
     Ok(home.nanocode_home().to_path_buf())
 }
 
-pub async fn open_store(
-    home: &Path,
-) -> Result<(SessionStore, nanocode_store_jsonl::JsonlArchiver)> {
-    let store = nanocode_store_jsonl::JsonlStore::open_home_in_background(home)?;
-    let archiver = store.archiver();
-    Ok((nanocode::session_store(store)?, archiver))
+async fn home_gates(home: &Path) -> Result<nanocode::gates::SharedGates> {
+    Ok(nanocode_store_sqlite::home_gates(home).await?)
 }
 
-pub async fn open_headless_store(
+pub async fn open_gate_listing(
     home: &Path,
-) -> Result<(SessionStore, nanocode_store_jsonl::JsonlArchiver)> {
-    let store = nanocode_store_jsonl::JsonlStore::open_home_in_background_inline(home)?;
-    let archiver = store.archiver();
-    Ok((
-        nanocode::session_store(store)?.with_deferred_start(),
-        archiver,
-    ))
+    model: Option<&ModelSelection>,
+) -> Result<SessionStore> {
+    let extract: std::sync::Arc<dyn nanocode::gates::Extract> = match model {
+        Some(model) => gate_extract(model)?,
+        None => std::sync::Arc::new(nanocode::gates::ClaudeExtract::new(Vec::new())),
+    };
+    let (store, _) = nanocode_agent_host::gate_sessions(home_gates(home).await?, extract);
+    Ok(nanocode::session_store(store)?)
 }
 
-pub async fn archive(config: &HostConfig) -> Result<()> {
-    if let (Some(store), Some(archiver)) = (&config.store, &config.archiver) {
-        store.summarize(&archiver.written().await?).await?;
-        archiver.archive().await?;
+fn gate_extract(model: &ModelSelection) -> Result<std::sync::Arc<dyn nanocode::gates::Extract>> {
+    let family = model.family();
+    family_extract(&family).ok_or_else(|| {
+        format!(
+            "sessions keep a gate log for Codex, Claude and Antigravity, and {} runs on {family}",
+            model.as_str()
+        )
+        .into()
+    })
+}
+
+pub async fn open_gate_store(
+    home: &Path,
+    model: &ModelSelection,
+    headless: bool,
+) -> Result<(SessionStore, nanocode_agent_host::GateLogs)> {
+    let extract = gate_extract(model)?;
+    let (store, gates) = nanocode_agent_host::gate_sessions(home_gates(home).await?, extract);
+    let store = nanocode::session_store(store)?;
+    let store = if headless {
+        store.with_deferred_start()
+    } else {
+        store
+    };
+    Ok((store, gates))
+}
+
+fn family_extract(
+    family: &nanocode::HarnessFamily,
+) -> Option<std::sync::Arc<dyn nanocode::gates::Extract>> {
+    match family {
+        family if *family == nanocode::HarnessFamily::Codex => Some(std::sync::Arc::new(
+            nanocode::gates::CodexExtract::new(false, Vec::new()),
+        )),
+        family if *family == nanocode::HarnessFamily::Claude => Some(std::sync::Arc::new(
+            nanocode::gates::ClaudeExtract::new(Vec::new()),
+        )),
+        family if family.as_str() == FAMILY => Some(std::sync::Arc::new(
+            nanocode::gates::AntigravityExtract::new(Vec::new()),
+        )),
+        _ => None,
     }
-    Ok(())
 }
 
 const HAND_RELAY: &str = "wss://nanocode.xyz/api/hands";
@@ -1162,7 +1435,8 @@ const HAND_PAGE: &str = "https://nanocode.xyz/hand";
 
 pub fn tab_notice(link: &str) -> String {
     format!(
-        "Make a browser tab this session's hand: open {link} and click Attach. The session starts once the tab attaches."
+        "Make a browser tab this session's hand. Open the link and click Attach. \
+         The session starts once the tab attaches.\n{link}"
     )
 }
 
@@ -1217,6 +1491,9 @@ pub fn runner_configs(args: &RemoteArgs) -> Result<RunnerConfigs> {
             }
             if let Some(ms) = args.runner_call_timeout_ms {
                 runner = runner.call_timeout(std::time::Duration::from_millis(ms));
+            }
+            if let Some(ms) = args.runner_connect_timeout_ms {
+                runner = runner.connect_within(std::time::Duration::from_millis(ms));
             }
             runners.push(runner);
         }

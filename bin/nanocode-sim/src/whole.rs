@@ -12,20 +12,18 @@ use nanocode::{
     ClaudeClient, Nanocode, PromptRequest, Thinking, Tools,
     durability::{MemoryStore, SessionStore, TurnStatus},
 };
-use nanocode_durability_core::KeyValueStore;
+use nanocode_gatelog::{Codec, MemoryGates};
+use nanocode_gates::{GateConfig, GateFacts, GateStateStore, SharedGates, Window};
 use serde_json::{Value, json};
 
 use crate::{
     children::{ChildDisk, ChildFaults, ChildMutation, Host, SimChildren},
-    disk::Disk,
     executor::{Clock, Ended, Executor, Task},
-    faults::Profile,
     httpd::{Connector, HttpFaults, HttpServer, WireMutation},
     network::{Network, NetworkFaults, Transport},
     rng::Rng,
     server::{CHILD_MARK, EFFECT_TOOL, final_text, root_prompt, word_after},
-    store::{Mutation, SimKv},
-    turnlog::SimHost,
+    sqlstore::SimSql,
     world::{World, WorldCounts},
 };
 
@@ -43,6 +41,7 @@ pub const RESUBMITS_MAX: u64 = 8;
 pub const RESUBMIT_DELAY: Duration = Duration::from_secs(5);
 pub const CANCEL_TURN_PPM: u64 = 300_000;
 pub const CANCEL_POLL: Duration = Duration::from_millis(100);
+const FORCED_CANCEL_WAIT: Duration = Duration::from_secs(600);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const ENDPOINT: &str = "http://model.sim/v1";
@@ -52,16 +51,16 @@ const EPOCHS_MAX: u64 = CRASHES_MAX + 1;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreKind {
     Memory,
-    Kv,
-    Log,
+    Sql,
+    GateLog,
 }
 
 impl StoreKind {
     pub fn parse(name: &str) -> Option<Self> {
         match name {
             "memory" => Some(Self::Memory),
-            "kv" => Some(Self::Kv),
-            "log" => Some(Self::Log),
+            "sql" => Some(Self::Sql),
+            "log" | "gatelog" => Some(Self::GateLog),
             _ => None,
         }
     }
@@ -69,8 +68,8 @@ impl StoreKind {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Memory => "memory",
-            Self::Kv => "kv",
-            Self::Log => "log",
+            Self::Sql => "sql",
+            Self::GateLog => "log",
         }
     }
 }
@@ -132,8 +131,46 @@ pub struct WholeOptions {
     pub mutation: WireMutation,
     pub children: ChildMode,
     pub child_mutation: ChildMutation,
-    pub store_mutation: Mutation,
+    pub store_mutation: JournalMutation,
     pub deferred_start: bool,
+    pub child_cancel_unsent_once: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JournalMutation {
+    None,
+    SubagentJournalKeepsRevision,
+    CellJournalKeepsHead,
+}
+
+impl JournalMutation {
+    const ALL: [Self; 2] = [Self::SubagentJournalKeepsRevision, Self::CellJournalKeepsHead];
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mutation| mutation.name() == name)
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::SubagentJournalKeepsRevision => "subagent_journal_keeps_revision",
+            Self::CellJournalKeepsHead => "cell_journal_keeps_head",
+        }
+    }
+
+    pub fn names() -> String {
+        Self::ALL.map(Self::name).join("|")
+    }
+
+    const fn journal(self) -> nanocode_durability::sim::Mutation {
+        match self {
+            Self::None => nanocode_durability::sim::Mutation::None,
+            Self::SubagentJournalKeepsRevision => {
+                nanocode_durability::sim::Mutation::SubagentJournalKeepsRevision
+            }
+            Self::CellJournalKeepsHead => nanocode_durability::sim::Mutation::CellJournalKeepsHead,
+        }
+    }
 }
 
 impl Default for WholeOptions {
@@ -146,8 +183,9 @@ impl Default for WholeOptions {
             mutation: WireMutation::None,
             children: ChildMode::Local,
             child_mutation: ChildMutation::None,
-            store_mutation: Mutation::None,
+            store_mutation: JournalMutation::None,
             deferred_start: false,
+            child_cancel_unsent_once: false,
         }
     }
 }
@@ -155,15 +193,6 @@ impl Default for WholeOptions {
 enum Wire {
     Transport(Arc<Network>),
     Http(Arc<HttpServer>),
-}
-
-impl Wire {
-    fn mutation(&self) -> WireMutation {
-        match self {
-            Self::Transport(network) => network.mutation(),
-            Self::Http(server) => server.mutation(),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,10 +216,8 @@ struct Shape {
     cancel_turn: Option<(u64, u64)>,
     children: ChildMode,
     child_faults: ChildFaults,
-    lost_acks: u64,
 }
 
-const LOST_ACK_PPM_MAX: u64 = 150_000;
 
 impl Shape {
     fn of(seed: u64, options: WholeOptions) -> Self {
@@ -198,13 +225,13 @@ impl Shape {
         let roots = rng.range(1, ROOTS_MAX);
         let turns = rng.range(1, TURNS_MAX);
         let store = options.store.unwrap_or_else(|| match options.children {
-            ChildMode::Remote => StoreKind::Log,
+            ChildMode::Remote => StoreKind::GateLog,
             ChildMode::Local if rng.chance(crate::rng::PPM / 2) => StoreKind::Memory,
-            ChildMode::Local => StoreKind::Kv,
+            ChildMode::Local => StoreKind::Sql,
         });
         let crashes = match store {
             StoreKind::Memory => Vec::new(),
-            StoreKind::Kv | StoreKind::Log => {
+            StoreKind::Sql | StoreKind::GateLog => {
                 let count = rng.range(0, CRASHES_MAX);
                 let mut crashes: Vec<u64> = (0..count)
                     .map(|_| rng.range(0, CRASH_HORIZON_MS) * 1_000_000)
@@ -228,6 +255,12 @@ impl Shape {
         let cancel_turn = cancels
             .chance(CANCEL_TURN_PPM)
             .then(|| (cancels.range(0, roots - 1), cancels.range(0, turns - 1)));
+        let forced = options.child_cancel_unsent_once;
+        let (crashes, stop, cancel_turn) = if forced {
+            (Vec::new(), Stop::Cancel, None)
+        } else {
+            (crashes, stop, cancel_turn)
+        };
         Self {
             stop,
             stop_after,
@@ -241,19 +274,17 @@ impl Shape {
             wire: options.wire,
             cancel_turn,
             children: options.children,
-            child_faults: ChildFaults::of(seed, options.calm),
-            lost_acks: match store {
-                StoreKind::Log if !options.calm => {
-                    Rng::derive(seed, "whole-lost-ack").range(0, LOST_ACK_PPM_MAX)
-                }
-                _ => 0,
+            child_faults: if forced {
+                ChildFaults::cancel_unsent_once(seed)
+            } else {
+                ChildFaults::of(seed, options.calm)
             },
         }
     }
 
     fn describe(&self) -> String {
         format!(
-            "scenario=runtime wire={} children={} stop={:?} stop_after_ms={} resident<={:?} roots={} turns={} store={} crashes_ms={:?} lost_acks_ppm={} calm_network={} cancel_turn={:?}{}",
+            "scenario=runtime wire={} children={} stop={:?} stop_after_ms={} resident<={:?} roots={} turns={} store={} crashes_ms={:?} calm_network={} cancel_turn={:?}{}",
             self.wire.name(),
             self.children.name(),
             self.stop,
@@ -266,7 +297,6 @@ impl Shape {
                 .iter()
                 .map(|at| at / 1_000_000)
                 .collect::<Vec<_>>(),
-            self.lost_acks,
             match self.wire {
                 WireKind::Transport => self.faults.calm(),
                 WireKind::Http => self.http_faults.calm(),
@@ -275,7 +305,7 @@ impl Shape {
             match self.children {
                 ChildMode::Local => String::new(),
                 ChildMode::Remote => format!(
-                    " child_crashes_ms={:?} kill_after_ms={} calm_children={} queued_spawns={}",
+                    " child_crashes_ms={:?} kill_after_ms={} calm_children={} queued_spawns={} volatile_children={}",
                     self.child_faults
                         .crashes
                         .iter()
@@ -283,7 +313,8 @@ impl Shape {
                         .collect::<Vec<_>>(),
                     self.child_faults.kill_after.as_millis(),
                     self.child_faults.calm(),
-                    self.child_faults.queued_spawns
+                    self.child_faults.queued_spawns,
+                    self.child_faults.volatile
                 ),
             }
         )
@@ -350,7 +381,7 @@ impl nanocode::FunctionHandler for EffectTool {
     }
 }
 
-fn tools(world: &Arc<World>, parts: Option<&nanocode::turnlog::Parts>) -> Tools {
+fn tools(world: &Arc<World>, parts: Option<&GateLogParts>) -> Tools {
     let builder = Tools::builder()
         .without_defaults()
         .tool(nanocode::FunctionTool::new(
@@ -368,18 +399,29 @@ fn tools(world: &Arc<World>, parts: Option<&nanocode::turnlog::Parts>) -> Tools 
     builder.build().expect("the simulated tools build")
 }
 
+struct GateLogParts {
+    gate: Arc<dyn nanocode_tool_host::effects::EffectGate>,
+    journals: nanocode_tool_host::code_mode::CellJournals,
+    #[allow(dead_code)]
+    facts: Arc<GateFacts>,
+}
+
+struct NoEffects;
+impl nanocode_gates::Tools for NoEffects {
+    fn effect(&self, _tool: &str) -> nanocode_tool_host::effects::EffectClass {
+        nanocode_tool_host::effects::EffectClass::External
+    }
+}
+
 struct Durable {
     kind: StoreKind,
-    kv: Option<SimKv>,
-    disk: Arc<Disk>,
+    sql: Option<SimSql>,
+    gates: Arc<MemoryGates>,
     folded: Arc<nanocode_sync::Atom<Option<Vec<u8>>>>,
     keeps_stale: bool,
     region: Arc<nanocode_sync::Atom<Option<Vec<u8>>>>,
-    settle_durably: bool,
     skips_clear: bool,
     deferred_start: bool,
-    lost_acks: LostAcks,
-    world: Arc<World>,
 }
 
 struct SimRegion {
@@ -412,7 +454,7 @@ impl nanocode::claude::RootRegion for SimRegion {
 impl Durable {
     async fn session_store(
         &self,
-    ) -> Result<(SessionStore, Option<nanocode::turnlog::Parts>), String> {
+    ) -> Result<(SessionStore, Option<GateLogParts>), String> {
         let store = match self.kind {
             StoreKind::Memory => MemoryStore::new()
                 .map_err(|error| format!("MemoryStore::new failed: {error}"))
@@ -420,36 +462,28 @@ impl Durable {
                     nanocode::session_store(store)
                         .map_err(|error| format!("session store: {error}"))
                 }),
-            StoreKind::Kv => nanocode::session_store(KeyValueStore::new(
-                self.kv.clone().expect("a kv seed has a kv"),
-            ))
+            StoreKind::Sql => nanocode::session_store(self.sql.as_ref().expect("a sql seed has a sql store").store())
             .map_err(|error| format!("session store: {error}")),
-            StoreKind::Log => {
-                let host: Arc<dyn nanocode::turnlog::LogHost> = Arc::new(TracedHost(
-                    SimHost::new(Arc::clone(&self.disk)),
-                    Arc::clone(&self.world),
-                    self.lost_acks.clone(),
-                ));
-                let policy = nanocode::turnlog::Policy {
-                    chain_bytes_max: None,
-                    effects: nanocode::turnlog::Effects::default(),
-                    host_call_bound: None,
-                    max_row_bytes: None,
-                    max_tail_bytes: None,
-                    restarts: u64::MAX,
-                    retain_finished: None,
-                    retired_max: None,
-                    snapshot_ratio: 2,
-                    snapshot_rows: None,
-                    wakes_max: None,
-                };
-                let parts = nanocode::turnlog(host, "sim", policy)
-                    .await
-                    .map_err(|error| format!("turn log: {error}"))?;
-                if self.settle_durably {
-                    parts.log.settle_durably();
-                }
-                return Ok((self.started(parts.store.clone()), Some(parts)));
+            StoreKind::GateLog => {
+                let facts = Arc::new(GateFacts::new(GateConfig {
+                    store: Arc::clone(&self.gates) as SharedGates,
+                    policy: nanocode_gates::Policy {
+                        codec: Codec::Plain,
+                        at_risk: Default::default(),
+                        seen: Window::Turns(8),
+                        thinking: nanocode_gatelog::ThinkingRetention::Session,
+                    },
+                    extract: Arc::new(nanocode::claude::durability::ClaudeExtract::new(Vec::new())),
+                    tools: Arc::new(NoEffects),
+                    workspace: None,
+                }).pin_model_boundaries());
+                let gate: Arc<dyn nanocode_tool_host::effects::EffectGate> = Arc::clone(&facts) as _;
+                let journals = facts.cell_journals()
+                    .map(|cells| nanocode_tool_host::code_mode::CellJournals::with_sink(cells))
+                    .unwrap_or_default();
+                let store = nanocode::session_store(GateStateStore::new(Arc::clone(&facts)))
+                    .map_err(|error| format!("session store: {error}"))?;
+                return Ok((self.started(store), Some(GateLogParts { gate, journals, facts })));
             }
         };
         store.map(|store| (self.started(store), None))
@@ -461,80 +495,6 @@ impl Durable {
         } else {
             store
         }
-    }
-}
-
-struct TracedHost(SimHost, Arc<World>, LostAcks);
-
-#[derive(Clone)]
-struct LostAcks {
-    ppm: u64,
-    seed: u64,
-    rolls: Arc<std::sync::atomic::AtomicU64>,
-}
-
-impl LostAcks {
-    fn roll(&self) -> bool {
-        let roll = self
-            .rolls
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.ppm > 0 && Rng::derive(self.seed ^ roll, "whole-lost-ack-roll").chance(self.ppm)
-    }
-}
-
-impl nanocode::turnlog::LogHost for TracedHost {
-    fn call_bound(&self) -> Option<std::time::Duration> {
-        self.0.call_bound()
-    }
-
-    fn scan<'a>(
-        &'a self,
-        scope: &'a str,
-        from: u64,
-        to: u64,
-    ) -> nanocode_durability_core::StoreFuture<
-        'a,
-        Result<Vec<(u64, String)>, nanocode_durability_core::StoreError>,
-    > {
-        self.0.scan(scope, from, to)
-    }
-
-    fn load<'a>(
-        &'a self,
-        scope: &'a str,
-    ) -> nanocode_durability_core::StoreFuture<
-        'a,
-        Result<Vec<(u64, String)>, nanocode_durability_core::StoreError>,
-    > {
-        self.0.load(scope)
-    }
-
-    fn append<'a>(
-        &'a self,
-        scope: &'a str,
-        rows: &'a [(u64, String)],
-    ) -> nanocode_durability_core::StoreFuture<'a, Result<(), nanocode_durability_core::StoreError>>
-    {
-        self.1.trace(&format!(
-            "log append {} rows {}",
-            rows.len(),
-            rows.iter()
-                .map(|(_, body)| body.chars().take(60).collect::<String>())
-                .collect::<Vec<_>>()
-                .join(" | ")
-        ));
-        let appending = self.0.append(scope, rows);
-        if !self.2.roll() {
-            return appending;
-        }
-        let world = Arc::clone(&self.1);
-        Box::pin(async move {
-            appending.await?;
-            world.trace("log append landed and its answer was lost");
-            Err(nanocode_durability_core::StoreError::Backend(
-                "injected: the append's answer was lost".to_owned(),
-            ))
-        })
     }
 }
 
@@ -591,9 +551,43 @@ fn claude(wire: &Wire) -> Result<ClaudeClient, String> {
     }
 }
 
+pub const WORKSPACE: &str = "/nonexistent/nanocode-sim";
+
+fn codex(world: &Arc<World>) -> Result<nanocode::CodexHarness, String> {
+    let openai = nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key("sk-sim"))
+        .api_base_url(ENDPOINT)
+        .transport(nanocode::codex::transport::ResponsesTransport::Https)
+        .http_layer(CodexUnreachable(Arc::clone(world)))
+        .model(nanocode::codex::Model::Luna)
+        .build()
+        .map_err(|error| format!("openai client: {error}"))?;
+    Ok(nanocode::CodexHarness::new(openai))
+}
+
+struct CodexUnreachable(Arc<World>);
+
+impl nanocode::http::Layer for CodexUnreachable {
+    fn send<'a>(
+        &'a self,
+        _request: nanocode::http::Request,
+        _next: nanocode::http::Next<'a>,
+    ) -> nanocode::http::BoxFuture<'a, Result<nanocode::http::Response, nanocode::http::Error>>
+    {
+        self.0.wrong(
+            "remote_cross_family_native: a Codex child of a runtime with a child host ran in the parent"
+                .to_owned(),
+        );
+        Box::pin(async {
+            Err(nanocode::http::Error::new(
+                "a Codex child of this runtime runs on its child host only",
+            ))
+        })
+    }
+}
+
 fn runtime(
     store: SessionStore,
-    parts: Option<&nanocode::turnlog::Parts>,
+    parts: Option<&GateLogParts>,
     claude: ClaudeClient,
     world: &Arc<World>,
     children: Option<&Arc<SimChildren>>,
@@ -605,11 +599,24 @@ fn runtime(
         .configure(move |builder| Ok(builder.hedging(Arc::clone(&hedging))));
     let builder = Nanocode::builder()
         .claude(claude)
+        .openai(codex(world)?)
         .tools(tools(world, parts))
         .runner_management(false)
         .thinking(Thinking::Low)
-        .workspace(PathBuf::from("/nonexistent/nanocode-sim"))
-        .durability(store);
+        .workspace(PathBuf::from(WORKSPACE));
+    let builder = match parts {
+        // The runtime has to own the very store the sim opens and reads sessions with:
+        // gates() would build a second store over the same facts, and every
+        // open_loaded_owned after a restart would be refused as a different store.
+        // The sim reports a turn running once prompt() returns and keeps no
+        // durable copy of its prompt, so it has each started turn's prompt
+        // written before prompt() returns.
+        Some(parts) => builder
+            .durability(store)
+            .gate_turns(Arc::clone(&parts.facts))
+            .acknowledge_started_turns(),
+        None => builder.durability(store),
+    };
     let builder = match crate::boardagents::plane() {
         Some(plane) => builder.subagent_coordination(plane),
         None => builder,
@@ -729,6 +736,16 @@ async fn check_acked(store: &SessionStore, root: u64, world: &World) {
             ));
         }
     }
+    for turn in world.started(&label) {
+        if !world.acked(&label).contains_key(&turn) {
+            let status = stored_status(store, &session, &format!("turn-{turn}")).await;
+            if status.is_none() {
+                world.wrong(format!(
+                    "acked_turn_lost: {label} turn {turn} was started but is not in the store after a restart"
+                ));
+            }
+        }
+    }
 }
 
 async fn submit(
@@ -741,6 +758,7 @@ async fn submit(
     world: &World,
 ) -> Result<String, String> {
     let request_id = format!("turn-{turn}");
+    world.start_turn(label, turn);
     let submitted = agent
         .prompt(PromptRequest::new(root_prompt(label, turn)).request_id(&request_id))
         .await;
@@ -928,11 +946,8 @@ async fn settle(
     Ok(())
 }
 
-/// Whether a call that failed may run again because a journal write landed
-/// while the store reported it lost. Retries are bounded, so a writer that
-/// never reads the head back still fails.
 fn lost_before(retries: &mut u32) -> bool {
-    if crate::store::journal_losses() == 0 || *retries >= LOST_JOURNAL_RETRIES {
+    if crate::sqlstore::journal_losses() == 0 || *retries >= LOST_JOURNAL_RETRIES {
         return false;
     }
     *retries += 1;
@@ -950,7 +965,10 @@ async fn stop(
     if shape.stop == Stop::Never || client.stopped.get() {
         return Ok(());
     }
-    nanocode_platform::sleep(shape.stop_after).await;
+    match world.cancel_target() {
+        Some(prefix) => held(world, &prefix).await,
+        None => nanocode_platform::sleep(shape.stop_after).await,
+    }
     if client.stopped.replace(true) {
         return Ok(());
     }
@@ -979,6 +997,19 @@ async fn stop(
         world.trace(&format!("{:?} {session} returned", shape.stop));
     }
     Ok(())
+}
+
+async fn held(world: &World, prefix: &str) {
+    let started = nanocode_platform::now();
+    while !world.holds(prefix) {
+        if nanocode_platform::now().duration_since(started) >= FORCED_CANCEL_WAIT {
+            world.trace(&format!(
+                "no child of {prefix} was held for the forced cancel"
+            ));
+            return;
+        }
+        nanocode_platform::sleep(CANCEL_POLL).await;
+    }
 }
 
 async fn settled(runtime: &Nanocode, shape: &Shape, world: &World) -> Result<(), String> {
@@ -1113,13 +1144,6 @@ async fn verify(
         agents.push(open_root(&runtime, &store, root, number, world).await?);
         check_acked(&store, root, world).await;
     }
-    if let Some(parts) = &parts {
-        let checked = crate::claudefacts::check(&parts.log, world, wire.mutation()).await;
-        world.trace(&format!(
-            "claude facts rebuilt {} of {} model requests from {:?}",
-            checked.matched, checked.calls, checked.kinds
-        ));
-    }
     let (after, completed) = listing(&runtime, shape).await?;
     if shape.stop != Stop::Close
         && let Some(difference) = difference(&before, &after)
@@ -1139,6 +1163,23 @@ async fn verify(
             && let Some(lost) = children.lost(&completed)
         {
             world.wrong(format!("remote_turn_lost: {lost}"));
+        }
+        if shape.child_faults.cancel_unsent_once {
+            let forced = children.forced_cancel();
+            world.trace(&format!(
+                "forced child cancel: unsent {} resent {}",
+                forced.unsent, forced.resent
+            ));
+            if forced.unsent == 0 {
+                world.wrong(
+                    "child_cancel_unsent_missed: no child cancel reached the held child".to_owned(),
+                );
+            } else if forced.resent == 0 {
+                world.wrong(
+                    "child_cancel_unretried: a child cancel the host never received was not sent again"
+                        .to_owned(),
+                );
+            }
         }
     }
     drop(agents);
@@ -1213,13 +1254,6 @@ async fn epoch(
     stopped?;
     settle(&runtime, &store, shape, world).await?;
     settled(&runtime, shape, world).await?;
-    if let Some(parts) = &parts {
-        let checked = crate::claudefacts::check(&parts.log, world, wire.mutation()).await;
-        world.trace(&format!(
-            "claude facts rebuilt {} of {} model requests from {:?}",
-            checked.matched, checked.calls, checked.kinds
-        ));
-    }
     if shape.stop == Stop::Never && shape.cancel_turn.is_none() && *pending.get() {
         world.wrong("the restored root never made the call its mapped root image made".to_owned());
     }
@@ -1249,15 +1283,68 @@ fn drop_spawned() {
     }
 }
 
-/// The most a seed loses of its journal head writes (each lands while its writer sees an
-/// error). Drawn per seed from 0 up to every write: a lost cell or subagent head followed by a
-/// crash is what the journal canaries need, and failed turns barely move with it (1328 to 1334
-/// of 14376 over 4800 seeds against a 6% cap).
 const JOURNAL_LOST_PPM_MAX: u64 = 1_000_000;
 
 pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
+    if options.mutation == WireMutation::CloseByPrompt {
+        nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::CloseByPrompt);
+    }
+    if options.mutation == WireMutation::ResumedOrderLost {
+        nanocode_agent::backend::sim::mutate(nanocode_agent::backend::sim::Mutation::ResumedOrderLost);
+    }
+    if options.mutation == WireMutation::PromptUnacked {
+        nanocode_agent::gate_log::sim::mutate(nanocode_agent::gate_log::sim::Mutation::PromptUnacked);
+    }
+    nanocode_agent::gate_log::sim::set_crash_window(CRASH_HORIZON_MS / (ROOTS_MAX * TURNS_MAX));
     if options.mutation == WireMutation::ReopenForgetsAgents {
         nanocode_board::sim::mutate(nanocode_board::sim::Mutation::ReopenForgetsAgents);
+    }
+    if options.child_mutation == ChildMutation::DeliveryFresh {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::DeliveryFresh);
+    }
+    if options.child_mutation == ChildMutation::CancelUnretried {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::CancelUnretried);
+    }
+    if options.child_mutation == ChildMutation::ConversationClaimed {
+        nanocode_subagents::sim::mutate(
+            nanocode_subagents::sim::Mutation::RemoteConversationClaimed,
+        );
+    }
+    if options.child_mutation == ChildMutation::ResumeMessaged {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::RemoteResumeMessaged);
+    }
+    if options.child_mutation == ChildMutation::TreeUnreopened {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsTreeUnreopened);
+    }
+    if options.child_mutation == ChildMutation::RemoteCallsUnlogged {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsRemoteCallsUnlogged);
+    }
+    if options.child_mutation == ChildMutation::RemoteSendsUnlogged {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsRemoteSendsUnlogged);
+    }
+    if options.child_mutation == ChildMutation::QueuedSpawnUnlogged {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsQueuedSpawnUnlogged);
+    }
+    if options.child_mutation == ChildMutation::LastOutputDropped {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsLastOutputDropped);
+    }
+    if options.child_mutation == ChildMutation::DropUnlogged {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsDropUnlogged);
+    }
+    if options.child_mutation == ChildMutation::RemoteCallsUnread {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsRemoteCallsUnread);
+    }
+    if options.child_mutation == ChildMutation::DispatchUnlogged {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsDispatchUnlogged);
+    }
+    if options.child_mutation == ChildMutation::SettleUnlogged {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsSettleUnlogged);
+    }
+    if options.child_mutation == ChildMutation::CutRerun {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsCutRerun);
+    }
+    if options.child_mutation == ChildMutation::CutUnlogged {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsCutUnlogged);
     }
     let shape = Shape::of(seed, options);
     if std::env::var_os("NANOCODE_SIM_POLLS").is_some() {
@@ -1266,11 +1353,11 @@ pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
     let clock = Clock::new();
     crate::host::enter(seed, &clock);
     let world = World::new(Arc::clone(&clock), options.verbose);
-    if options.store_mutation == Mutation::PowerLossDropsAcceptance {
-        world.hold_receipts();
+    if shape.child_faults.cancel_unsent_once {
+        world.target_cancel(format!("{}.t0.", label_of(0)));
     }
     nanocode_durability::sim::mutate(options.store_mutation.journal());
-    crate::store::forget_journal_losses();
+    crate::sqlstore::forget_journal_losses();
     let wire = match shape.wire {
         WireKind::Transport => Wire::Transport(Arc::new(Network::new(
             seed,
@@ -1297,36 +1384,13 @@ pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
         folded: Arc::new(nanocode_sync::Atom::new(None)),
         keeps_stale: options.child_mutation == ChildMutation::RegionKeepsStale,
         region: Arc::new(nanocode_sync::Atom::new(None)),
-        world: Arc::clone(&world),
-        disk: Disk::new(),
-        settle_durably: remote.is_some() && options.child_mutation != ChildMutation::SettlesLazily,
+        gates: Arc::new(MemoryGates::new()),
         skips_clear: options.child_mutation == ChildMutation::RegionSkipsClear,
         deferred_start: options.deferred_start,
-        lost_acks: LostAcks {
-            ppm: shape.lost_acks,
-            seed,
-            rolls: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        },
         kind: shape.store,
-        kv: (shape.store == StoreKind::Kv).then(|| {
-            let mut profile = Profile::of(seed);
-            profile.before_ppm = 0;
-            profile.after_ppm = 0;
-            profile.torn_ppm = 0;
-            profile.read_ppm = 0;
-            profile.durability = crate::faults::Durability::OnAck;
-            let kv = SimKv::new(
-                seed,
-                profile,
-                options.store_mutation,
-                false,
-                Arc::clone(&clock),
-            );
-            // Journal heads that land while their writer sees an error are the
-            // only store fault here: the runtime must read the head back.
+        sql: (shape.store == StoreKind::Sql).then(|| {
             let lost = Rng::derive(seed, "whole journal lost").range(0, JOURNAL_LOST_PPM_MAX);
-            kv.with(|kv| kv.journal_lost_ppm = lost);
-            kv
+            SimSql::losing(seed, lost, &clock)
         }),
     };
     let client = Client {
@@ -1365,7 +1429,6 @@ pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
         });
         let crash_at = crashes.pop_front();
         world.begin_epoch(number);
-        world.crash_pending(crash_at.is_some());
         let ended = executor.run(vec![task], crash_at);
         drop(executor);
         drop_spawned();
@@ -1373,13 +1436,6 @@ pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
             (Ended::Crashed, _) => {
                 stats.crashes += 1;
                 world.trace(&format!("crash in epoch {number}"));
-                if let Some(kv) = &durable.kv {
-                    let lost = kv.with(crate::store::Kv::power_loss);
-                    world.trace(&format!(
-                        "power loss reverted {} writes, survived through #{}",
-                        lost.reverted, lost.survived_seq
-                    ));
-                }
             }
             (_, Some(outcome)) => {
                 verdict = Some(outcome);
@@ -1400,9 +1456,6 @@ pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
     let verdict = match verdict {
         Some(Ok(Some(before))) => {
             stats.epochs += 1;
-            if let Some(kv) = &durable.kv {
-                kv.with(crate::store::Kv::power_loss);
-            }
             let result = RefCell::new(None);
             world.begin_epoch(EPOCHS_MAX);
             let mut executor =

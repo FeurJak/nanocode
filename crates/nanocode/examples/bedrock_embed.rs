@@ -149,7 +149,7 @@ mod embed {
 #[cfg(unix)]
 async fn run() -> Result<()> {
     use nanocode::claude::bedrock::Bedrock;
-    use nanocode::{ClaudeClient, ClaudeHarness, JsonlStore, Nanocode, PromptRequest};
+    use nanocode::{ClaudeClient, ClaudeHarness, Nanocode, PromptRequest, gates};
     use std::sync::Arc;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -157,7 +157,11 @@ async fn run() -> Result<()> {
         return Err("usage: bedrock_embed STORE_DIR WORKSPACE [--resume SESSION] PROMPT...\nClaude on Amazon Bedrock with CLAUDE_CODE_USE_BEDROCK's variables (AWS_PROFILE, AWS_REGION, ...): a hold policy on every agent's tool calls, a spawn router by role (implement and codex children get their own directory), budgets on. NANOCODE_EXAMPLE_OPENAI_BASE points the Codex harness, used by codex children, at a Responses endpoint.".into());
     }
     let client = ClaudeClient::bedrock(ClaudeClient::http_client(), Bedrock::from_env()?);
-    let store = nanocode::session_store(JsonlStore::open_async(&args[0]).await?)?;
+    let (store, logs) = gates::gate_sessions(
+        gates::home_gates(std::path::Path::new(&args[0])).await?,
+        Arc::new(gates::ClaudeExtract::new(Vec::new())),
+    );
+    let store = nanocode::session_store(store)?;
     let runtime = Nanocode::builder()
         .claude(ClaudeHarness::new(client))
         .openai(match std::env::var("NANOCODE_EXAMPLE_OPENAI_BASE") {
@@ -171,6 +175,7 @@ async fn run() -> Result<()> {
             Err(_) => nanocode::OpenAi::default(),
         })
         .durability(store)
+        .gate_turns(Arc::clone(logs.facts()))
         .workspace(&args[1])
         .holds(embed::holds())
         .spawn_router(Arc::new(embed::ByRole {

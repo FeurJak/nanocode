@@ -36,6 +36,7 @@ use crate::client::{
         ConnectionFailed, ConnectionPurpose, ConnectionStarted, TRANSPORT, display_endpoint,
         duration_ns, elapsed_ns,
     },
+    transport::OutgoingRequest,
     transport::{
         SendOutcome,
         error::Credentials,
@@ -53,6 +54,7 @@ struct ConnectionState {
     logical_turn: Option<u64>,
     credentials: Credentials,
     socket_credentials: Credentials,
+    socket_auth: Option<OpenAiAuthSnapshot>,
 }
 
 struct SentRequest {
@@ -77,6 +79,7 @@ struct EstablishedConnection {
     attempt: u32,
     duration_ns: u64,
     credentials: Credentials,
+    auth: OpenAiAuthSnapshot,
 }
 
 impl ConnectionState {
@@ -91,6 +94,7 @@ impl ConnectionState {
             logical_turn: None,
             credentials: Credentials::new(),
             socket_credentials: Credentials::new(),
+            socket_auth: None,
         }
     }
 
@@ -408,27 +412,73 @@ impl ResponsesService {
         started_at: Instant,
     ) -> Result<ResponsesServiceResponse, ResponsesServiceError> {
         let generation = connection.generation;
-        match self
-            .run_websocket_once(connection, request, started_at)
-            .await
-        {
-            Err(error)
-                if generation > 0
-                    && connection.generation == generation
-                    && error.can_renew_connection() =>
+        let mut renewed = false;
+        let mut throttled = Vec::new();
+        loop {
+            match self
+                .run_websocket_once(connection, request, started_at)
+                .await
             {
-                connection.invalidate(ConnectionPurpose::Reconnect);
-                request.to_mut().force_full_replay();
-                nanocode_trace::info!(
-                    target: "nanocode_codex",
-                    generation,
-                    reason = "websocket_connection_limit_reached",
-                    "renewing expired Responses connection before response progress"
-                );
-                self.run_websocket_once(connection, request, started_at)
-                    .await
+                Err(error)
+                    if !renewed
+                        && generation > 0
+                        && connection.generation == generation
+                        && error.can_renew_connection() =>
+                {
+                    renewed = true;
+                    connection.invalidate(ConnectionPurpose::Reconnect);
+                    if !self.config.store_responses
+                        || crate::sim::mutated(
+                            crate::sim::Mutation::StoredWsRenewalDropsContinuation,
+                        )
+                    {
+                        request.to_mut().force_full_replay();
+                    }
+                    nanocode_trace::info!(
+                        target: "nanocode_codex",
+                        generation,
+                        reason = "websocket_connection_limit_reached",
+                        "renewing expired Responses connection before response progress"
+                    );
+                }
+                Err(error) => {
+                    let Some((auth, wait)) = connection
+                        .socket_auth
+                        .clone()
+                        .zip(error.throttled_on_first_event())
+                    else {
+                        return Err(error);
+                    };
+                    if throttled.contains(auth.shared_bearer()) {
+                        return Err(error);
+                    }
+                    let rotated = match self.config.auth.recover_throttled(&auth, wait).await {
+                        Ok(rotated) => rotated,
+                        Err(auth_error) => {
+                            nanocode_trace::warn!(
+                                target: "nanocode_codex",
+                                error = %auth_error,
+                                "credential rotation after a throttled first event failed"
+                            );
+                            false
+                        }
+                    };
+                    if !rotated {
+                        return Err(error);
+                    }
+                    throttled.push(Arc::clone(auth.shared_bearer()));
+                    connection.turn_state = None;
+                    connection.invalidate(ConnectionPurpose::Reconnect);
+                    request.to_mut().force_full_replay();
+                    nanocode_trace::info!(
+                        target: "nanocode_codex",
+                        generation,
+                        reason = "credential_throttled",
+                        "rotating to the next pooled credential before response progress"
+                    );
+                }
+                result => return result,
             }
-            result => result,
         }
     }
 
@@ -581,13 +631,9 @@ impl ResponsesService {
                 })??;
                 let mut replay = request.clone();
                 replay.force_full_replay();
-                let encoded = self.encode_request(
-                    None,
-                    generation + 1,
-                    &replay,
-                    ResponsesTransport::WebSocket,
-                    true,
-                )?;
+                let encoded = self
+                    .encode_websocket(None, generation + 1, &replay, true)
+                    .await?;
                 replay.trace_encoded_input(encoded.json());
                 let outcome = established.socket.send(encoded).await.map_err(|error| {
                     ResponsesServiceError::responses(error, FailurePhase::Send, generation + 1)
@@ -651,7 +697,11 @@ impl ResponsesService {
         let mut connect_ns = None;
         if connection.socket_needs_renewal() {
             connection.invalidate(ConnectionPurpose::Reconnect);
-            request.to_mut().force_full_replay();
+            if !self.config.store_responses
+                || crate::sim::mutated(crate::sim::Mutation::StoredWsRenewalDropsContinuation)
+            {
+                request.to_mut().force_full_replay();
+            }
             reused = false;
         }
         loop {
@@ -660,13 +710,14 @@ impl ResponsesService {
             }
             let generation = connection.generation;
             let encode_started_at = Instant::now();
-            let encoded = self.encode_request(
-                connection.turn_state.as_deref(),
-                connection.generation,
-                request.as_ref(),
-                ResponsesTransport::WebSocket,
-                false,
-            )?;
+            let encoded = self
+                .encode_websocket(
+                    connection.turn_state.as_deref(),
+                    connection.generation,
+                    request.as_ref(),
+                    false,
+                )
+                .await?;
             let encode_duration_ns = elapsed_ns(encode_started_at);
             let request_bytes = encoded.json().len();
             let span = nanocode_trace::Span::current();
@@ -746,14 +797,71 @@ impl ResponsesService {
         }
     }
 
-    fn encode_request(
+    async fn encode_websocket(
         &self,
         turn_state: Option<&str>,
         generation: u32,
         request: &ResponsesAttempt,
-        transport: ResponsesTransport,
         hedge: bool,
     ) -> Result<EncodedRequest, ResponsesServiceError> {
+        let target = Target {
+            turn_state,
+            generation,
+            transport: ResponsesTransport::WebSocket,
+            hedge,
+        };
+        let outgoing = self.build_request(request, target, OutgoingRequest::planned)?;
+        let encode_failed =
+            |error| ResponsesServiceError::responses(error, FailurePhase::Encode, generation);
+        let bytes = outgoing.bytes();
+        if let Some(limit) = self.config.websocket_message_bytes_max
+            && bytes > limit
+        {
+            return Err(encode_failed(ResponsesError::MessageTooLarge {
+                detail: format!("{bytes} bytes over the configured {limit}-byte message limit"),
+            }));
+        }
+        let reservation = self
+            .config
+            .memory_budget
+            .reserve(bytes)
+            .await
+            .map_err(|error| {
+                encode_failed(ResponsesError::MessageTooLarge {
+                    detail: error.to_string(),
+                })
+            })?;
+        outgoing.into_encoded(reservation).map_err(encode_failed)
+    }
+
+    pub(crate) fn plan_request(
+        &self,
+        turn_state: Option<&str>,
+        generation: u32,
+        request: &ResponsesAttempt,
+        hedge: bool,
+    ) -> Result<OutgoingRequest, ResponsesServiceError> {
+        let target = Target {
+            turn_state,
+            generation,
+            transport: ResponsesTransport::Https,
+            hedge,
+        };
+        self.build_request(request, target, OutgoingRequest::planned)
+    }
+
+    fn build_request<T>(
+        &self,
+        request: &ResponsesAttempt,
+        target: Target<'_>,
+        encode: impl Fn(&ResponseCreate<'_>) -> Result<T, ResponsesError>,
+    ) -> Result<T, ResponsesServiceError> {
+        let Target {
+            turn_state,
+            generation,
+            transport,
+            hedge,
+        } = target;
         if matches!(request.kind, ResponsesAttemptKind::Compaction)
             && !request.is_local_compaction()
             && let Some(gateway) = self.config.responses_gateway.as_deref()
@@ -769,14 +877,16 @@ impl ResponsesService {
             ));
         }
         let encoded = match request.kind {
-            ResponsesAttemptKind::Warmup => EncodedRequest::create(&ResponseCreate::warmup(
+            ResponsesAttemptKind::Warmup => ResponseCreate::warmup(
                 &self.config,
                 request.model(),
                 request.thinking(),
                 request.service_tier(),
                 &request.profile,
                 turn_state,
-            )),
+            )
+            .map_err(ResponsesError::EncodeRequest)
+            .and_then(|create| encode(&create)),
             ResponsesAttemptKind::Connect => {
                 return Err(ResponsesServiceError::invalid_attempt_state(
                     "a connect attempt does not encode a request",
@@ -791,18 +901,21 @@ impl ResponsesService {
                     request.thinking(),
                     request.service_tier(),
                 );
-                let create = ResponseCreate::generation_with_policy(
+                ResponseCreate::render(
                     &self.config,
                     if hedge { policy.hedged() } else { policy },
-                    request.input(),
-                    request.previous_response_id(),
+                    request.canonical_input(),
+                    request.continuation(),
                     &request.profile,
                     turn_state,
-                );
-                EncodedRequest::create(&if request.is_local_compaction() {
-                    create.without_tools()
-                } else {
-                    create
+                )
+                .map_err(ResponsesError::EncodeRequest)
+                .and_then(|create| {
+                    encode(&if request.is_local_compaction() {
+                        create.with_tool_choice_none()
+                    } else {
+                        create
+                    })
                 })
             }
         };
@@ -844,9 +957,11 @@ impl ResponsesService {
             attempt,
             duration_ns,
             credentials,
+            auth,
         } = established;
         connection.credentials.extend(&credentials);
         connection.socket_credentials = credentials;
+        connection.socket_auth = Some(auth);
         connection.generation = generation;
         connection.next_purpose = ConnectionPurpose::Reconnect;
         if matches!(
@@ -944,7 +1059,7 @@ impl ResponsesService {
             .stats
             .connection_duration_ns
             .fetch_add(duration_ns(elapsed), Ordering::Relaxed);
-        let (socket, metadata) = match result {
+        let (socket, metadata, auth) = match result {
             Ok(connection) => connection,
             Err(mut error) => {
                 let mut redaction = self.gateway_credentials();
@@ -975,6 +1090,7 @@ impl ResponsesService {
             attempt,
             duration_ns: duration_ns(elapsed),
             credentials,
+            auth,
         })
     }
 
@@ -984,43 +1100,21 @@ impl ResponsesService {
         thread_id: &str,
         turn_state: Option<&str>,
         credentials: &mut Credentials,
-    ) -> Result<(ResponsesSocket, ConnectionMetadata), ResponsesError> {
-        let auth = self.auth_snapshot().await?;
-        credentials.insert(auth.shared_bearer());
-        match platform::connect_socket(
-            &self.platform,
-            &self.config,
-            &auth,
-            session_id,
-            thread_id,
-            turn_state,
-        )
-        .await
-        {
-            Err(ResponsesError::HandshakeRejected { status: 401, .. })
-                if auth.mode() == OpenAiAuthMode::ChatGpt =>
-            {
-                self.config
-                    .auth
-                    .recover_unauthorized(&auth)
-                    .await
-                    .map_err(|error| ResponsesError::Authorization {
-                        detail: error.to_string(),
-                    })?;
-                let refreshed = self.auth_snapshot().await?;
-                credentials.insert(refreshed.shared_bearer());
+    ) -> Result<(ResponsesSocket, ConnectionMetadata, OpenAiAuthSnapshot), ResponsesError> {
+        let (auth, result) = self
+            .send_rotating(credentials, |auth, rotated| async move {
                 platform::connect_socket(
                     &self.platform,
                     &self.config,
-                    &refreshed,
+                    &auth,
                     session_id,
                     thread_id,
-                    turn_state,
+                    if rotated { None } else { turn_state },
                 )
                 .await
-            }
-            result => result,
-        }
+            })
+            .await?;
+        result.map(|(socket, metadata)| (socket, metadata, auth))
     }
 
     fn gateway_credentials(&self) -> Credentials {
@@ -1036,6 +1130,59 @@ impl ResponsesService {
             }
         }
         credentials
+    }
+
+    async fn send_rotating<T, Sent: Future<Output = Result<T, ResponsesError>>>(
+        &self,
+        credentials: &mut Credentials,
+        mut send: impl FnMut(OpenAiAuthSnapshot, bool) -> Sent,
+    ) -> Result<(OpenAiAuthSnapshot, Result<T, ResponsesError>), ResponsesError> {
+        let mut throttled = Vec::new();
+        let mut unauthorized_retried = false;
+        let mut rotated = false;
+        loop {
+            let auth = self.auth_snapshot().await?;
+            credentials.insert(auth.shared_bearer());
+            let result = send(auth.clone(), rotated).await;
+            let Err(error) = &result else {
+                return Ok((auth, result));
+            };
+            if matches!(
+                error,
+                ResponsesError::HttpRejected { status: 401, .. }
+                    | ResponsesError::HandshakeRejected { status: 401, .. }
+            ) && auth.mode() == OpenAiAuthMode::ChatGpt
+                && !unauthorized_retried
+            {
+                self.config
+                    .auth
+                    .recover_unauthorized(&auth)
+                    .await
+                    .map_err(|error| ResponsesError::Authorization {
+                        detail: error.to_string(),
+                    })?;
+                unauthorized_retried = true;
+                rotated = true;
+                continue;
+            }
+            let Some(wait) = error.throttled_for() else {
+                return Ok((auth, result));
+            };
+            if throttled.contains(auth.shared_bearer())
+                || !self
+                    .config
+                    .auth
+                    .recover_throttled(&auth, wait)
+                    .await
+                    .map_err(|error| ResponsesError::Authorization {
+                        detail: error.to_string(),
+                    })?
+            {
+                return Ok((auth, result));
+            }
+            throttled.push(Arc::clone(auth.shared_bearer()));
+            rotated = true;
+        }
     }
 
     async fn auth_snapshot(&self) -> Result<OpenAiAuthSnapshot, ResponsesError> {
@@ -1239,7 +1386,14 @@ impl ResponsesService {
                 let queue_ns = elapsed_ns(queued_at);
                 nanocode_trace::Span::current().record("request.queue.duration_ns", queue_ns);
                 connection.enter_logical_turn(request.logical_turn);
-                let transport = request.effective_transport(service.config.responses_transport);
+                let anthropic = crate::client::transport::anthropic::is_anthropic_model(
+                    request.model().as_str(),
+                );
+                let transport = if anthropic {
+                    ResponsesTransport::Https
+                } else {
+                    request.effective_transport(service.config.responses_transport)
+                };
                 nanocode_trace::Span::current().record("transport", transport.as_str());
                 if matches!(transport, ResponsesTransport::Https) && connection.socket.is_some() {
                     connection.capture_turn_state();
@@ -1251,7 +1405,7 @@ impl ResponsesService {
                     connection.invalidate(ConnectionPurpose::Reconnect);
                 }
                 if matches!(request.kind, ResponsesAttemptKind::Connect) {
-                    if matches!(transport, ResponsesTransport::Https) {
+                    if matches!(transport, ResponsesTransport::Https) && !anthropic {
                         service
                             .platform
                             .http()
@@ -1297,11 +1451,16 @@ impl ResponsesService {
                 let replaces_websocket = matches!(transport, ResponsesTransport::WebSocket)
                     && connection.socket.is_none()
                     && connection.generation > 0;
-                if matches!(
-                    service.config.responses_history,
-                    ResponsesHistory::FullReplay
-                ) || (matches!(transport, ResponsesTransport::Https)
-                    && !service.config.store_responses)
+                let store_false_forces_replay = !service.config.store_responses
+                    && !crate::sim::mutated(crate::sim::Mutation::StoreFalseKeepsContinuation);
+                if anthropic
+                    || (matches!(
+                        service.config.responses_history,
+                        ResponsesHistory::FullReplay
+                    ) && !crate::sim::mutated(
+                        crate::sim::Mutation::StoreFalseKeepsContinuation,
+                    ))
+                    || (matches!(transport, ResponsesTransport::Https) && store_false_forces_replay)
                     || replaces_websocket
                 {
                     request.force_full_replay();
@@ -1370,4 +1529,12 @@ fn required_call_index(request: &ResponsesAttempt) -> Result<u32, ResponsesServi
             0,
         )
     })
+}
+
+#[derive(Clone, Copy)]
+struct Target<'a> {
+    turn_state: Option<&'a str>,
+    generation: u32,
+    transport: ResponsesTransport,
+    hedge: bool,
 }

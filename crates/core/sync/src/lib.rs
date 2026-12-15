@@ -2,15 +2,17 @@ use std::{future::Future, pin::Pin, sync::Arc};
 
 mod armed;
 #[cfg(not(target_family = "wasm"))]
+mod backoff;
+#[cfg(not(target_family = "wasm"))]
 mod blocking;
 pub mod broadcast;
+mod budget;
+mod external;
 pub mod future;
 mod hasher;
 mod in_order;
 #[cfg(not(target_family = "wasm"))]
 mod lanes;
-#[cfg(not(target_family = "wasm"))]
-mod backoff;
 mod map;
 pub mod mpsc;
 mod notify;
@@ -19,6 +21,7 @@ pub mod oneshot;
 mod ordered;
 #[cfg(not(target_family = "wasm"))]
 mod reentry;
+mod rows;
 #[doc(hidden)]
 pub mod select;
 mod semaphore;
@@ -27,6 +30,7 @@ mod shared;
 #[doc(hidden)]
 pub mod sim;
 pub mod sink;
+pub mod sort;
 mod spine;
 #[cfg(not(target_family = "wasm"))]
 mod splice;
@@ -43,13 +47,19 @@ mod weighed;
 
 pub use armed::Armed;
 #[cfg(not(target_family = "wasm"))]
+pub use backoff::{Backoff, retry};
+#[cfg(not(target_family = "wasm"))]
 pub use blocking::block_on;
+pub use budget::{Budget, Evict, Reservation, TooLarge};
+pub use external::{
+    ExternalBlob, ExternalStore, Pages, SectionBytes, external_put, external_put_raw,
+    external_put_uncompressed, external_put_uncompressed_raw, external_store,
+    install_external_store,
+};
 pub use future::FutureExt;
 pub use in_order::{InOrder, join_in_order, try_join_in_order};
 #[cfg(not(target_family = "wasm"))]
 pub use lanes::{Bounds, Lanes, together};
-#[cfg(not(target_family = "wasm"))]
-pub use backoff::{Backoff, retry};
 pub use map::AtomMap;
 #[cfg(not(target_family = "wasm"))]
 pub use map::{Kept, Throttle};
@@ -59,6 +69,7 @@ pub use once_cell::{OnceCell, SetError};
 pub use ordered::{OrdMap, OrdSet};
 #[cfg(not(target_family = "wasm"))]
 pub use reentry::{Claim, Reentry};
+pub use rows::{FrameSlice, RowSource, Rows, install_row_source, row_loads, row_parts, row_source};
 pub use semaphore::{
     AcquireError, OwnedSemaphorePermit, Semaphore, SemaphorePermit, TryAcquireError,
 };
@@ -474,9 +485,11 @@ impl<S: 'static> Actor<S> {
         Ok(Self { jobs })
     }
 
-    async fn serve(mut state: S, mut jobs: mpsc::UnboundedReceiver<Job<S>>) {
-        while let Some(job) = jobs.recv().await {
-            job(&mut state).await;
+    fn serve(mut state: S, mut jobs: mpsc::UnboundedReceiver<Job<S>>) -> impl Future<Output = ()> {
+        async move {
+            while let Some(job) = jobs.recv().await {
+                job(&mut state).await;
+            }
         }
     }
 

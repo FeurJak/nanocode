@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 
@@ -72,6 +72,10 @@ pub enum ContentItem {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         logprobs: Option<Vec<OutputTextLogprob>>,
     },
+
+    Refusal {
+        refusal: Box<str>,
+    },
 }
 
 impl ContentItem {
@@ -109,6 +113,13 @@ impl ContentItem {
             text: text.into(),
             annotations: None,
             logprobs: None,
+        }
+    }
+
+    #[must_use]
+    pub fn refusal(refusal: impl Into<Box<str>>) -> Self {
+        Self::Refusal {
+            refusal: refusal.into(),
         }
     }
 }
@@ -248,7 +259,7 @@ pub enum ReasoningContent {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum FunctionOutputBody {
-    Text(Box<str>),
+    Text(Arc<str>),
 
     Content(Vec<FunctionOutputContent>),
 }
@@ -306,6 +317,10 @@ enum ContentItemFields {
         annotations: Option<Vec<OutputTextAnnotation>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         logprobs: Option<Vec<OutputTextLogprob>>,
+    },
+
+    Refusal {
+        refusal: Box<str>,
     },
 }
 

@@ -54,14 +54,31 @@ struct Job {
 }
 
 /// Whether the program this run starts names a package with compiled-in extensions.
+fn extension_roots() -> &'static [&'static [u8]] {
+    static ROOTS: OnceLock<Vec<&'static [u8]>> = OnceLock::new();
+    ROOTS.get_or_init(|| {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut roots = Vec::new();
+        for name in nanocode_python_capi::extension_names()
+            .map(|name| name.split('.').next().unwrap_or(name))
+            .chain(DEPENDENTS)
+        {
+            if seen.insert(name) {
+                roots.push(name.as_bytes());
+            }
+        }
+        roots
+    })
+}
+
 pub fn wanted(run: &Run, files: &dyn Files) -> bool {
     let Some(text) = program(run, files) else {
         return false;
     };
-    let mut names = nanocode_python_capi::extension_names()
-        .map(|name| name.split('.').next().unwrap_or(name))
-        .chain(DEPENDENTS);
-    names.any(|name| names_word(&text, name.as_bytes()))
+    if text.is_empty() {
+        return false;
+    }
+    extension_roots().iter().any(|name| names_word(&text, name))
 }
 
 fn names_word(text: &[u8], name: &[u8]) -> bool {
@@ -81,12 +98,20 @@ fn names_word(text: &[u8], name: &[u8]) -> bool {
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return None;
+    let (&first, rest) = needle.split_first()?;
+    let limit = haystack.len().checked_sub(needle.len())?;
+    let mut at = 0;
+    while at <= limit {
+        let offset = haystack[at..=limit]
+            .iter()
+            .position(|&byte| byte == first)?;
+        let pos = at + offset;
+        if &haystack[pos + 1..pos + needle.len()] == rest {
+            return Some(pos);
+        }
+        at = pos + 1;
     }
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+    None
 }
 
 /// The program's text: the -c command, the -m module's name, the script, or stdin.
@@ -128,9 +153,25 @@ fn program(run: &Run, files: &dyn Files) -> Option<Vec<u8>> {
     }
 }
 
-/// Runs `run` on the interpreter that owns the extensions, answering its file operations
-/// from `files` on this thread until it ends.
+thread_local! {
+    static IN_NATIVE_RUN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct NativeRunGuard;
+
+impl Drop for NativeRunGuard {
+    fn drop(&mut self) {
+        IN_NATIVE_RUN.set(false);
+    }
+}
+
 pub fn run(run: Run, files: &dyn Files) -> io::Result<Ran> {
+    if IN_NATIVE_RUN.replace(true) {
+        return Err(io::Error::other(
+            "Python is running in this shell, which keeps one interpreter",
+        ));
+    }
+    let _guard = NativeRunGuard;
     static JOBS: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
     let ended = || io::Error::other("the thread that keeps the native interpreter ended");
     let jobs = JOBS.get_or_init(start).as_ref().ok_or_else(ended)?;
@@ -201,14 +242,26 @@ fn start() -> Option<mpsc::Sender<Job>> {
                 ranged: job.ranged,
                 spawns: job.spawns,
             };
-            let ran = kept.run(job.run, Rc::new(remote));
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                kept.run(job.run, Rc::new(remote))
+            }));
             drop(entered);
-            let _ = job.said.send(Said::Ran(ran));
-            python = Some(kept);
+            match ran {
+                Ok(ran) => {
+                    let _ = job.said.send(Said::Ran(ran));
+                    python = Some(kept);
+                }
+                Err(_) => {
+                    let _ = job.said.send(Said::Failed(io::Error::other(
+                        "the native interpreter panicked",
+                    )));
+                }
+            }
         }
     };
     std::thread::Builder::new()
         .name("python3-native".to_owned())
+        .stack_size(16 << 20)
         .spawn(owner)
         .ok()?;
     Some(jobs)

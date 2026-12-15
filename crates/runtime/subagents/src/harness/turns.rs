@@ -11,6 +11,11 @@ pub(super) fn accept_delivery<'a>(
         if !command.wait_for_commit().await {
             return;
         }
+        if this.carried.contains(&command.message.id) {
+            this.admit_carried(command.message.id, command.response)
+                .await;
+            return;
+        }
         let steer = if priority == MessagePriority::Urgent && this.active.is_some() {
             match this.registry.upgrade() {
                 Some(registry) => {
@@ -26,13 +31,27 @@ pub(super) fn accept_delivery<'a>(
         if let Some(steer) = steer {
             let delegation = this.begin_delegation(command.message.id).await;
             let prompt = format!("{}\n\n{}", command.message.prompt(), completion_reminder());
-            let result = this
-                .active
+            let id = this
+                .agent
                 .as_ref()
-                .expect("steering requires an active turn")
-                .control
-                .steer(Prompt::new(prompt).with_instruction_revision(steer.revision()))
-                .await;
+                .map(|agent| steer_id(agent.session_id(), command.message.id))
+                .unwrap_or_default();
+            let prompt = Prompt::new(prompt).with_instruction_revision(steer.revision());
+            let logged = match this.registry.upgrade() {
+                Some(registry) => this.log_steer(&registry, &command.message, &prompt).await,
+                None => Ok(()),
+            };
+            let result = match logged {
+                Ok(()) => {
+                    this.active
+                        .as_ref()
+                        .expect("steering requires an active turn")
+                        .control
+                        .steer_with_id(id, prompt)
+                        .await
+                }
+                Err(error) => Err(NanocodeError::InvalidRequest(error.to_string())),
+            };
             if let Some(registry) = this.registry.upgrade() {
                 registry
                     .finish_turn_steer(&this.root_session_id, steer, result.is_ok())
@@ -40,6 +59,7 @@ pub(super) fn accept_delivery<'a>(
             }
             match result {
                 Ok(()) => {
+                    this.carried.insert(command.message.id);
                     this.admit(
                         command.message.id,
                         command.response,
@@ -71,10 +91,23 @@ pub(super) fn accept_delivery<'a>(
             let delegation = this.begin_delegation(command.message.id).await;
             let from_peers = from_peers(std::slice::from_ref(&command.message));
             match this
-                .start_turn(command.message.prompt(), capacity, from_peers, false)
+                .start_turn(
+                    command.message.prompt(),
+                    capacity,
+                    from_peers,
+                    Delivery::Messages(std::slice::from_ref(&command.message)),
+                )
                 .await
             {
                 Ok(Started::Prompt) => {
+                    this.admit(
+                        command.message.id,
+                        command.response,
+                        MessageDisposition::Started,
+                    )
+                    .await;
+                }
+                Ok(Started::RecoveryOnly) if this.carried.contains(&command.message.id) => {
                     this.admit(
                         command.message.id,
                         command.response,
@@ -113,9 +146,10 @@ pub(super) fn start_turn<'a>(
     prompt: String,
     capacity: TurnCapacity,
     from_peers: bool,
-    initial: bool,
+    delivery: Delivery<'a>,
 ) -> RegistryFuture<'a, std::io::Result<Started>> {
     Box::pin(async move {
+        let initial = matches!(delivery, Delivery::Task | Delivery::Follow(_));
         if this.active.is_some() {
             return Err(std::io::Error::other(format!(
                 "agent {} is not idle",
@@ -132,13 +166,43 @@ pub(super) fn start_turn<'a>(
             .registry
             .upgrade()
             .ok_or_else(|| std::io::Error::other("subagent runtime is closed"))?;
+        let session_id = this
+            .agent
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other(format!("agent {} is closed", this.id)))?
+            .session_id()
+            .to_owned();
+        let pending = match delivery {
+            Delivery::Follow(pending) => Some(pending.clone()),
+            _ => {
+                registry
+                    .pending_turn(&this.root_session_id, this.id, &session_id)
+                    .await?
+            }
+        };
+        // The pending turn may already carry some of what this delivery holds; only the rest
+        // is steered into it once it resumes.
+        let carried = pending
+            .as_ref()
+            .map(|(id, _)| Delivery::carried(id, &session_id))
+            .unwrap_or_default();
+        let (prompt, uncarried) = match delivery {
+            Delivery::Messages(messages) if !carried.is_empty() => {
+                let rest = messages
+                    .iter()
+                    .filter(|message| !carried.contains(&message.id))
+                    .map(AgentMessage::prompt)
+                    .collect::<Vec<_>>();
+                let count = rest.len();
+                (rest.join("\n\n"), count)
+            }
+            _ => (prompt, 1),
+        };
+        let pending_id = pending.as_ref().map(|(id, _)| id.clone());
         let agent = this
             .agent
             .as_ref()
             .ok_or_else(|| std::io::Error::other(format!("agent {} is closed", this.id)))?;
-        let pending = registry
-            .pending_turn(&this.root_session_id, this.id, agent.session_id())
-            .await?;
         let pending = match pending {
             Some((id, input)) => Some((
                 id,
@@ -211,9 +275,45 @@ pub(super) fn start_turn<'a>(
                     Some(context) => context.prompt(prompt),
                     None => prompt,
                 };
-                nanocode_agent_core::PromptRequest::new(prompt)
+                let request = nanocode_agent_core::PromptRequest::new(prompt);
+                match crate::sim::mutated(crate::sim::Mutation::DeliveryFresh) {
+                    true => request,
+                    false => request.request_id(delivery.request_id(agent.session_id())),
+                }
             }
         };
+        if !recovering && let Some(turn) = request.request_id.clone() {
+            let value =
+                serde_json::value::to_raw_value(&request.prompt).map_err(std::io::Error::other)?;
+            let ids = match delivery {
+                Delivery::Messages(messages) => messages.iter().map(|message| message.id).collect(),
+                Delivery::Task | Delivery::Follow(_) => Vec::new(),
+            };
+            let (of, sends) = registry
+                .facts_of(&this.root_session_id, this.id, ids.clone())
+                .await
+                .unwrap_or_default();
+            let input = match (delivery, of) {
+                (Delivery::Messages(_), _) if !sends.is_empty() => {
+                    crate::facts::delivered(&sends, &ids, &turn, value)
+                }
+                (Delivery::Task, Some(of)) => crate::facts::started(&of, &turn, value),
+                _ => crate::facts::prompted(&turn, value),
+            }
+            .map_err(std::io::Error::other)?;
+            let session_id = agent.session_id().to_owned();
+            if let Err(error) = this.log_input(&registry, &session_id, input).await {
+                let error = format!("could not log agent {}'s turn: {error}", this.id);
+                registry
+                    .harness_turn_start_failed(&this.root_session_id, this.id, error.clone())
+                    .await;
+                return Err(std::io::Error::other(error));
+            }
+        }
+        let agent = this
+            .agent
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other(format!("agent {} is closed", this.id)))?;
         agent.set_parking(registry.hibernates() && !recovering);
         // A close gives up a start that is still pending: the harness handles the close
         // only after the start returns, and a remote child's start can retry for
@@ -243,12 +343,24 @@ pub(super) fn start_turn<'a>(
         };
         this.contract = Contract::Delivered;
         let control = turn.control();
+        let request = turn.request_id().map(str::to_owned);
         let result = platform::spawn(turn.result());
-        this.active = Some(ActiveTurn {
+        this.activate(ActiveTurn {
+            request,
             control: control.clone(),
             result,
             _capacity: capacity,
         });
+        if let Some(pending_id) = &pending_id {
+            this.carry(pending_id, &session_id).await;
+        }
+        if recovery_request_id.is_some() && uncarried == 0 {
+            if let Delivery::Messages(messages) = delivery {
+                this.carried
+                    .extend(messages.iter().map(|message| message.id));
+            }
+            return Ok(Started::Prompt);
+        }
         if let Some(request_id) = recovery_request_id {
             let prompt = Prompt::new(prompt).with_instruction_revision(instruction_revision);
             let prompt = match &this.context {
@@ -261,13 +373,55 @@ pub(super) fn start_turn<'a>(
                 crate::durable::checkpoint_key(&encoded)
             );
             return match control.steer_with_id(message_id, prompt).await {
-                Ok(()) => Ok(Started::Prompt),
+                Ok(()) => {
+                    if let Delivery::Messages(messages) = delivery {
+                        this.carried
+                            .extend(messages.iter().map(|message| message.id));
+                    }
+                    Ok(Started::Prompt)
+                }
                 Err(NanocodeError::TurnNotSteerable | NanocodeError::TurnStopped) => {
                     Ok(Started::RecoveryOnly)
                 }
                 Err(error) => Err(std::io::Error::other(error)),
             };
         }
+        if let Delivery::Messages(messages) = delivery {
+            this.carried
+                .extend(messages.iter().map(|message| message.id));
+        }
         Ok(Started::Prompt)
     })
+}
+
+impl Harness {
+    async fn log_steer(
+        &self,
+        registry: &Registry,
+        message: &AgentMessage,
+        prompt: &Prompt,
+    ) -> std::io::Result<()> {
+        let (Some(agent), Some(turn)) = (
+            self.agent.as_ref(),
+            self.active
+                .as_ref()
+                .and_then(|active| active.request.clone()),
+        ) else {
+            return Ok(());
+        };
+        if registry.facts_host(&self.root_session_id).is_none() {
+            return Ok(());
+        }
+        let (_, sends) = registry
+            .facts_of(&self.root_session_id, self.id, vec![message.id])
+            .await
+            .unwrap_or_default();
+        if sends.is_empty() {
+            return Ok(());
+        }
+        let value = serde_json::value::to_raw_value(prompt).map_err(std::io::Error::other)?;
+        let input = crate::facts::delivered(&sends, &[message.id], &turn, value)
+            .map_err(std::io::Error::other)?;
+        self.log_input(registry, agent.session_id(), input).await
+    }
 }

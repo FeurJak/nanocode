@@ -44,6 +44,9 @@ pub use nanocode_tools::tool;
 #[doc(hidden)]
 pub use nanocode_tools::__private;
 
+#[doc(hidden)]
+pub use apply_patch::check_patch_parity_for_sim;
+
 /// codex-cli's `DEFAULT_CODE_MODE_EXEC_YIELD_TIME_MS` (core/src/config/mod.rs): an `exec`
 /// cell without `yield_time_ms` first yields after 30 s, while `wait` keeps 10 s.
 const CODE_MODE_EXEC_YIELD: std::time::Duration = std::time::Duration::from_secs(30);
@@ -65,11 +68,7 @@ pub fn tool_runtime(
         .with_code_mode_policy(code_mode_policy::standard_tool_policy())
         .with_exec_yield(CODE_MODE_EXEC_YIELD)
         .with_output_budget(CODE_MODE_OUTPUT_TOKENS);
-    let tools = if config.headless_tuning() {
-        tools
-    } else {
-        tools.with_full_exec_description()
-    };
+    let tools = tools.with_full_exec_description();
     if tools.has_code_mode_host() {
         return nanocode_tool_host::runtime::ToolRuntime::new_with_tools(
             workspace,
@@ -88,10 +87,11 @@ pub fn tool_runtime(
         } else {
             tools
         };
-        let mut handlers = if tools.web_search_enabled() || tools.image_generation_enabled() {
+        let standalone_search = tools.web_search_enabled() && config.model.uses_responses_lite();
+        let mut handlers = if standalone_search || tools.image_generation_enabled() {
             nanocode_tls::install_default_rustls_crypto_provider();
             handlers(
-                tools.web_search_enabled().then(|| WebSearchConfig {
+                standalone_search.then(|| WebSearchConfig {
                     endpoint: config.search_endpoint(),
                     auth: config.auth.clone(),
                     http_layer: config.http_layer.clone(),
@@ -174,4 +174,37 @@ pub(crate) fn validate_tool_selection(
             .into_iter()
             .filter_map(|(enabled, name)| enabled.then_some(name)),
     )
+}
+
+#[doc(hidden)]
+pub fn check_full_exec_description_for_sim(headless: bool) -> Result<(), String> {
+    let mut config = crate::client::ModelConfig::for_sim(crate::client::Model::Sol62);
+    config.headless = headless;
+    config.codesign = true;
+    let runtime = tool_runtime(
+        std::path::Path::new("."),
+        &config,
+        &nanocode_tool_host::Tools::default(),
+    );
+    let (specs, _) = crate::__private::try_model_contract(&runtime, "sim")?;
+    let exec_desc = specs.iter().find_map(|spec| match spec {
+        crate::client::ToolDefinition::Custom {
+            name, description, ..
+        } if name.as_ref() == "exec" => Some(description.as_ref()),
+        _ => None,
+    });
+    match exec_desc {
+        Some(desc)
+            if desc.contains(
+                "Runs raw JavaScript -- no Node, no file system, no network access, no console.",
+            ) =>
+        {
+            Ok(())
+        }
+        Some(desc) => Err(format!(
+            "exec description was mutated away from full upstream wording (len={})",
+            desc.len()
+        )),
+        None => Err("missing exec tool in default Code Mode runtime".to_owned()),
+    }
 }

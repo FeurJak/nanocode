@@ -20,8 +20,8 @@ use nanocode_tui::{
 
 use crate::{
     app::{
-        App, AppEvent, BtwUpdate, DIFF_PREVIEW_LINES, PendingTurn, QUIT_CONFIRMATION, Redraw,
-        TOOL_PREVIEW_LINES,
+        App, AppEvent, BtwUpdate, DIFF_PREVIEW_LINES, ESCAPE_INTERRUPT_WINDOW, PendingTurn,
+        QUIT_CONFIRMATION, Redraw, TOOL_PREVIEW_LINES,
     },
     events::EventMapper,
     focus::{Scope, SubagentView},
@@ -43,9 +43,9 @@ const EARLIER: &str = "Earlier questions and answers in this side conversation, 
 
 pub const SIDE_AGENT: &str = "btw:";
 
-const SIDE_COMMANDS: [&str; 15] = [
-    "btw", "collapse", "split", "close", "zoom", "copy", "id", "expand", "mouse", "help", "keys",
-    "quit", "exit", "reload", "restart",
+const SIDE_COMMANDS: [&str; 16] = [
+    "btw", "collapse", "split", "close", "zoom", "copy", "id", "expand", "quiet", "mouse", "help",
+    "keys", "quit", "exit", "reload", "restart",
 ];
 
 pub fn prompt_display(text: &str) -> &str {
@@ -240,6 +240,26 @@ impl App {
         }
     }
 
+    pub(crate) fn toggle_quiet(&mut self) {
+        self.quiet = !self.quiet;
+        let quiet = self.quiet;
+        self.transcript.set_quiet(quiet);
+        for view in self.views.values_mut() {
+            view.transcript.set_quiet(quiet);
+        }
+        if let Some(pane) = self.panes.side.as_mut() {
+            pane.transcript.set_quiet(quiet);
+            for view in pane.views.values_mut() {
+                view.transcript.set_quiet(quiet);
+            }
+        }
+        self.flash(if quiet {
+            "quiet: one line per reasoning step and tool call · ctrl+o expands · /quiet restores"
+        } else {
+            "quiet off: tools and reasoning show their previews"
+        });
+    }
+
     pub(crate) fn active_transcript(&mut self) -> &mut Transcript {
         let side = self.panes.active;
         self.pane_transcript(side)
@@ -345,6 +365,7 @@ impl App {
             collapsed_preview_lines: TOOL_PREVIEW_LINES,
             collapsed_diff_lines: DIFF_PREVIEW_LINES,
         });
+        transcript.set_quiet(self.quiet);
         transcript.push(CellKind::Notice(
             NoticeLevel::Info,
             match owner {
@@ -536,17 +557,19 @@ impl App {
         let tx = self.tx.clone();
         nanocode_platform::spawn_joined(&mut self.submissions, async move {
             let send = |update| drop(tx.send(AppEvent::Side { pane: id, update }));
+            let prompt = crate::extras::attach_rex_prompt(turn.prompt, &tx).await;
             match agent
-                .prompt(PromptRequest::new(turn.prompt).request_id(turn.id))
+                .prompt(PromptRequest::new(prompt).request_id(turn.id))
                 .await
             {
                 Ok(turn) => {
+                    let acknowledged = agent.acknowledge().await;
                     send(SideUpdate::Started(turn.control()));
-                    let result = turn
-                        .result()
-                        .await
-                        .map(drop)
-                        .map_err(|error| error.to_string());
+                    let result = match acknowledged {
+                        Ok(()) => turn.result().await.map(drop),
+                        Err(error) => Err(error),
+                    }
+                    .map_err(|error| error.to_string());
                     send(SideUpdate::Finished(result));
                 }
                 Err(error) => send(SideUpdate::PromptFailed(error.to_string())),
@@ -586,6 +609,7 @@ impl App {
         let tx = self.tx.clone();
         let task = nanocode_platform::spawn_task(async move {
             let send = |update| drop(tx.send(AppEvent::Btw { id, update }));
+            let prompt = crate::extras::attach_rex_text(prompt, &tx).await;
             let answer = match (owner, root, control) {
                 (None, Some(agent), _) => agent.side_question(prompt).await,
                 (Some(child), Some(agent), Some(control)) => {
@@ -791,7 +815,7 @@ impl App {
         if self
             .panes
             .armed
-            .is_some_and(|armed| armed.elapsed() < QUIT_CONFIRMATION)
+            .is_some_and(|armed| armed.elapsed() < ESCAPE_INTERRUPT_WINDOW)
         {
             self.panes.armed = None;
             if let Some(id) = focus {
@@ -818,11 +842,14 @@ impl App {
             });
         } else {
             self.panes.armed = Some(Instant::now());
-            self.confirm(if focus.is_some() {
-                "press esc again to interrupt"
-            } else {
-                "press esc again to cancel the side turn"
-            });
+            self.confirm(
+                if focus.is_some() {
+                    "esc again to interrupt"
+                } else {
+                    "esc again to cancel the side turn"
+                },
+                ESCAPE_INTERRUPT_WINDOW,
+            );
         }
     }
 
@@ -836,7 +863,10 @@ impl App {
             self.close_side();
         } else {
             self.panes.armed = Some(Instant::now());
-            self.confirm("press ctrl+c again to close the side pane");
+            self.confirm(
+                "press ctrl+c again to close the side pane",
+                QUIT_CONFIRMATION,
+            );
         }
     }
 

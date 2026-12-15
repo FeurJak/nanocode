@@ -259,18 +259,25 @@ mod instance;
 mod module;
 mod park;
 mod snapshot;
+mod unbound;
 mod value;
-
 
 pub use data::Data;
 pub use error::{Error, ErrorKind, Exception, Throw};
 pub use instance::{CallId, HostCall, Instance, Interrupt, Limits, Step};
 pub use module::{Loader, ModuleMap, ModuleSource, SyntheticModule};
 pub use park::Parked;
-pub use snapshot::{Builder, HostFn, Snapshot, Source, SourceKind};
+pub use snapshot::{Builder, HostFn, Snapshot, Source, SourceKind, StoreLoad};
+pub use djs_core::heap::HeapError;
+pub use djs_core::json::{HeapBuilder, JsonSink, StringifyError};
 pub use value::{Value, ValueRef};
 
 const _: () = {
     const fn send<T: Send>() {}
     send::<Instance>();
 };
+
+#[cfg(feature = "raw-base")]
+pub fn base_image() -> &'static [u8] {
+    djs_prelude::BASE
+}

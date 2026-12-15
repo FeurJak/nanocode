@@ -328,13 +328,15 @@ impl crate::app::App {
         let handle = self.host.mcp.clone();
         let configured = self.host.config.mcp_configured.clone();
         let paths = paths(&self.home, &self.host.config.workspace);
+        let listed = self.home.join(crate::mcp_config::FILE);
         let tx = self.tx.clone();
         nanocode_platform::spawn_task(async move {
+            let listed = (listed.clone(), mcp_json_names(&listed));
             let tools = match &handle {
                 Some(handle) => handle.tools().await,
                 None => BTreeMap::new(),
             };
-            let text = describe(&configured, &tools, &paths);
+            let text = describe(&configured, &tools, &paths, &listed);
             drop(tx.send(crate::app::AppEvent::Notice(
                 nanocode_tui::transcript::NoticeLevel::Info,
                 text,
@@ -350,6 +352,7 @@ fn describe(
         std::result::Result<Vec<String>, nanocode::tools::mcp::McpServerError>,
     >,
     paths: &[PathBuf],
+    (mcp_json, names): &(PathBuf, Vec<String>),
 ) -> String {
     let files = paths
         .iter()
@@ -357,7 +360,10 @@ fn describe(
         .collect::<Vec<_>>()
         .join(" and ");
     if configured.is_empty() && tools.is_empty() {
-        return format!("no MCP servers; list them under \"mcp\": {{\"servers\": ...}} in {files}");
+        return format!(
+            "no MCP servers; list them under \"mcp\": {{\"servers\": ...}} in {files}, or under mcpServers in {}",
+            mcp_json.display()
+        );
     }
     let mut lines = vec![format!("MCP servers (configured in {files}):")];
     for server in configured {
@@ -382,9 +388,26 @@ fn describe(
             Ok(names) => ready(names),
             Err(error) => format!("failed: {error}"),
         };
-        lines.push(format!("  {name} · built in · {state}"));
+        let source = match names.contains(name) {
+            true => mcp_json.display().to_string(),
+            false => "built in".to_owned(),
+        };
+        lines.push(format!("  {name} · {source} · {state}"));
     }
     lines.join("\n")
+}
+
+pub fn mcp_json_names(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| {
+            value
+                .get("mcpServers")?
+                .as_object()
+                .map(|servers| servers.keys().cloned().collect())
+        })
+        .unwrap_or_default()
 }
 
 fn ready(names: &[String]) -> String {

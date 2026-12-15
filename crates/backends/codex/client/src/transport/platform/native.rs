@@ -24,6 +24,7 @@ impl ServicePlatform {
                 config.chat_gateway.clone(),
                 config.responses_gateway.clone(),
                 config.http_layer.clone(),
+                config.prompt_cache_retention,
             ),
         }
     }
@@ -47,6 +48,7 @@ pub(crate) async fn connect_socket(
         session_id,
         thread_id,
         turn_state,
+        config.model.uses_responses_lite(),
     )
     .await
 }

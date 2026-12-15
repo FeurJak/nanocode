@@ -18,7 +18,7 @@ use nanocode_partitions::{Partition, Row};
 use nanocode_scope::{
     Carry, Checkpoints, Committed, Fence, Flushed, Listing, Manifest, MemoryCheckpoints, Part,
     PartedLeases, Policy, Reached, Resident, Route, Routed, Scope, ScopeError, Scopes, Stats,
-    Wiring, Written,
+    Wiring, Work, Written,
     sim::{self as scope_sim, Mutation},
 };
 use nanocode_sync::{Atom, Signal, block_on};
@@ -50,6 +50,7 @@ const CHECKPOINT_ROWS: Range<u64> = 3..10;
 const CHECKPOINT_MS: u64 = 4_000;
 const RESIDENT_BYTES: Range<u64> = 200..700;
 const FORWARD_MS: u64 = 50;
+const ADMIT_MS: u64 = TTL_MS;
 const WATCHDOG_MS: u64 = 1_000;
 const READ_WAIT_MS: u64 = 1_000;
 const VALUES_MAX: u64 = 3;
@@ -68,6 +69,8 @@ const BURST_PPM: u64 = 60_000;
 const BURST_SENDS: Range<u64> = 3..7;
 const STAGE_PPM: u64 = 80_000;
 const STAGES: Range<u64> = 1..4;
+const REPLACE_PPM: u64 = 10_000;
+const STALLS_BEFORE_REPLACE: u64 = 3;
 const RIDER_HOST: usize = 7;
 const RIDER_SQL: &str = "UPDATE rider SET seen = $1";
 
@@ -131,6 +134,8 @@ pub struct ScopeStats {
     pub staged: u64,
     pub flushes: u64,
     pub carried: u64,
+    pub replacements: u64,
+    pub release_drops: u64,
 }
 
 impl ScopeStats {
@@ -170,6 +175,8 @@ impl ScopeStats {
         self.staged += other.staged;
         self.flushes += other.flushes;
         self.carried += other.carried;
+        self.replacements += other.replacements;
+        self.release_drops += other.release_drops;
     }
 
     fn runtime(&mut self, stats: &Stats) {
@@ -317,6 +324,7 @@ struct Witness {
     store: Arc<ModelParts>,
     wrong: Wrong,
     stale: AtomicU64,
+    calls: AtomicU64,
 }
 
 impl Witness {
@@ -370,6 +378,7 @@ impl Checkpoints for Witness {
         &'a self,
         scope: &'a str,
     ) -> StoreFuture<'a, Result<Option<Manifest>, StoreError>> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
         self.inner.latest(scope)
     }
 
@@ -377,6 +386,7 @@ impl Checkpoints for Witness {
         &'a self,
         digests: &'a [String],
     ) -> StoreFuture<'a, Result<Vec<(String, String)>, StoreError>> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
         self.inner.parts(digests)
     }
 
@@ -387,6 +397,7 @@ impl Checkpoints for Witness {
         listing: &'a Listing,
         parts: &'a [(String, String)],
     ) -> StoreFuture<'a, Result<Written, StoreError>> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
         Box::pin(async move {
             let previous = self.inner.manifests(&manifest.scope).last().cloned();
             let row = self.store.fence_row(fence.part);
@@ -432,7 +443,47 @@ impl Checkpoints for Witness {
 
 type Landed = (String, u64, Vec<(&'static str, Vec<String>)>);
 
+#[derive(Default)]
+struct Served {
+    reads: [AtomicU64; 3],
+    writes: [AtomicU64; 3],
+}
+
+impl Served {
+    fn add(counters: &[AtomicU64; 3], rows: &[(u64, String)]) {
+        let bytes: usize = rows.iter().map(|(_, body)| body.len()).sum();
+        let [calls, counted, sized] = counters;
+        calls.fetch_add(1, Ordering::Relaxed);
+        counted.fetch_add(rows.len() as u64, Ordering::Relaxed);
+        sized.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    fn read(&self, answer: &Result<Vec<(u64, String)>, StoreError>) {
+        Self::add(&self.reads, answer.as_ref().map_or(&[], Vec::as_slice));
+    }
+
+    fn work(counters: &[AtomicU64; 3]) -> (u64, u64, u64) {
+        let [calls, rows, bytes] = counters;
+        (
+            calls.load(Ordering::Relaxed),
+            rows.load(Ordering::Relaxed),
+            bytes.load(Ordering::Relaxed),
+        )
+    }
+}
+
+const fn counted(work: Work) -> (u64, u64, u64) {
+    (work.calls, work.rows, work.bytes)
+}
+
+fn summed(works: &[Work]) -> (u64, u64, u64) {
+    works.iter().fold((0, 0, 0), |(calls, rows, bytes), work| {
+        (calls + work.calls, rows + work.rows, bytes + work.bytes)
+    })
+}
+
 struct Tap {
+    served: Served,
     riders: Atom<Vec<Landed>>,
     log: Arc<PartedLog<ModelParts>>,
     witness: Arc<Witness>,
@@ -491,7 +542,9 @@ impl LogHost for Tap {
         to: u64,
     ) -> StoreFuture<'a, Result<Vec<(u64, String)>, StoreError>> {
         Box::pin(async move {
-            let rows = self.log.scan(scope, from, to).await?;
+            let answer = self.log.scan(scope, from, to).await;
+            self.served.read(&answer);
+            let rows = answer?;
             self.check(scope, from, &rows);
             Ok(rows)
         })
@@ -501,7 +554,11 @@ impl LogHost for Tap {
         &'a self,
         scope: &'a str,
     ) -> StoreFuture<'a, Result<Vec<(u64, String)>, StoreError>> {
-        self.log.load(scope)
+        Box::pin(async move {
+            let answer = self.log.load(scope).await;
+            self.served.read(&answer);
+            answer
+        })
     }
 
     fn append<'a>(
@@ -513,7 +570,9 @@ impl LogHost for Tap {
             if let Some(signal) = self.gated(scope) {
                 signal.wait().await;
             }
-            self.log.append(scope, rows).await
+            let answer = self.log.append(scope, rows).await;
+            Served::add(&self.served.writes, rows);
+            answer
         })
     }
 
@@ -530,6 +589,7 @@ impl LogHost for Tap {
             if let Some(signal) = self.gated(scope) {
                 signal.wait().await;
             }
+            Served::add(&self.served.writes, rows);
             if rows.is_empty() {
                 flag(
                     &self.wrong,
@@ -608,6 +668,7 @@ struct World {
     policy: Policy,
     count: NonZeroU32,
     scopes: Vec<String>,
+    metered: Atom<Vec<(Scopes<Buckets>, Arc<Tap>)>>,
 }
 
 impl World {
@@ -621,6 +682,7 @@ impl World {
         );
         let leases = PartedLeases::new(Arc::clone(&log), name, TTL_MS);
         let tap = Arc::new(Tap {
+            served: Served::default(),
             riders: Atom::default(),
             log: Arc::clone(&log),
             witness: Arc::clone(&self.witness),
@@ -639,6 +701,8 @@ impl World {
             clock: Arc::new(move || local.load(Ordering::Relaxed)),
             claimed: None,
         });
+        self.metered
+            .update(|metered| metered.push((scopes.clone(), Arc::clone(&tap))));
         Node {
             name: name.to_owned(),
             log,
@@ -666,6 +730,43 @@ impl World {
 
     fn head(&self, scope: &str) -> u64 {
         self.rows(scope).last().map_or(0, |(seq, _)| seq + 1)
+    }
+}
+
+fn metered(world: &World) {
+    let mut checkpoint_calls = 0;
+    for (scopes, tap) in world.metered.read(Clone::clone) {
+        let usage = scopes.stats().usage;
+        checkpoint_calls += usage.checkpoint.calls;
+        let reads = summed(&[usage.load, usage.adopt, usage.history]);
+        let served = Served::work(&tap.served.reads);
+        if reads != served {
+            flag(
+                &world.wrong,
+                format!(
+                    "I16: the meter counts reads (calls, rows, bytes) {reads:?} where the host served {served:?}"
+                ),
+            );
+        }
+        let writes = counted(usage.append);
+        let served = Served::work(&tap.served.writes);
+        if writes != served {
+            flag(
+                &world.wrong,
+                format!(
+                    "I16: the meter counts appends (calls, rows, bytes) {writes:?} where the host served {served:?}"
+                ),
+            );
+        }
+    }
+    let served = world.witness.calls.load(Ordering::Relaxed);
+    if checkpoint_calls != served {
+        flag(
+            &world.wrong,
+            format!(
+                "I16: the meter counts {checkpoint_calls} checkpoint store calls where the store served {served}"
+            ),
+        );
     }
 }
 
@@ -714,6 +815,13 @@ fn send(rng: &mut Rng, world: &World, nodes: &mut [Node], stats: &mut ScopeStats
     let node = &mut nodes[at];
     let sent =
         match driven(world, "a get", node.scopes.get(&scope)).unwrap_or(Err(ScopeError::Busy)) {
+            Err(ScopeError::Store(StoreError::Backend(error))) => {
+                flag(
+                    &world.wrong,
+                    format!("claim: a get of {scope} on {} failed: {error}", node.name),
+                );
+                Err(None)
+            }
             Err(_) => Err(None),
             Ok(Reached::Local(handle)) => {
                 node.handles.insert(scope.clone(), handle.clone());
@@ -723,12 +831,37 @@ fn send(rng: &mut Rng, world: &World, nodes: &mut [Node], stats: &mut ScopeStats
             }
             Ok(Reached::Routed(routed)) => {
                 stats.routed += 1;
+                routed_live(world, node, &scope, routed.holder());
                 forwarded(world, &scope, &routed, command)
             }
         };
     match sent {
         Ok(_) => stats.committed += 1,
         Err(_) => stats.refused += 1,
+    }
+}
+
+fn routed_live(world: &World, node: &Node, scope: &str, holder: &str) {
+    if node.paused {
+        return;
+    }
+    let part = world.reader.partition(scope);
+    let now = world.db.load(Ordering::Relaxed);
+    if let Some(Row::Held {
+        holder: held,
+        expires_at,
+        ..
+    }) = world.store.fence_row(part)
+        && held == holder
+        && expires_at + GRACE_MS < now
+    {
+        flag(
+            &world.wrong,
+            format!(
+                "lease: {} routed {scope} to {holder}, whose lease expired at {expires_at} with {GRACE_MS} ms grace, before the database clock's {now}",
+                node.name
+            ),
+        );
     }
 }
 
@@ -849,8 +982,11 @@ fn epoch_of(world: &World, scope: &str) -> Option<u64> {
     }
 }
 
-async fn all<T>(mut sends: Vec<Pin<Box<dyn Future<Output = T> + '_>>>) -> Vec<T> {
-    let mut answers: Vec<Option<T>> = sends.iter().map(|_| None).collect();
+async fn all<T>(
+    mut sends: Vec<Pin<Box<dyn Future<Output = T> + '_>>>,
+    mut answers: Vec<Option<T>>,
+) -> Vec<T> {
+    assert_eq!(sends.len(), answers.len(), "every send has its answer slot");
     std::future::poll_fn(|context| {
         for (send, answer) in sends.iter_mut().zip(answers.iter_mut()) {
             if answer.is_none()
@@ -905,12 +1041,18 @@ fn burst(rng: &mut Rng, world: &World, nodes: &mut [Node], stats: &mut ScopeStat
             .into_iter()
             .map(|command| Box::pin(handle.send(command)) as Pin<Box<dyn Future<Output = _>>>)
             .collect();
-    for send in &mut sends {
-        let _ = send.as_mut().poll(&mut Context::from_waker(Waker::noop()));
-    }
+    let early: Vec<Option<Result<Committed<u64>, ScopeError>>> = sends
+        .iter_mut()
+        .map(
+            |send| match send.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+                Poll::Ready(answer) => Some(answer),
+                Poll::Pending => None,
+            },
+        )
+        .collect();
     signal.fire();
     node.tap.gate.set(None);
-    let answers = driven(world, "a burst", all(sends)).unwrap_or_default();
+    let answers = driven(world, "a burst", all(sends, early)).unwrap_or_default();
     if before.is_none() || epoch_of(world, &scope) != before {
         return;
     }
@@ -1034,6 +1176,44 @@ fn flushed(
                 "rider: the rider of a flush of {scope} at row {next} did not land in the write of its rows"
             ),
         );
+    }
+}
+
+fn replace(
+    rng: &mut Rng,
+    world: &World,
+    nodes: &mut [Node],
+    generation: &mut u64,
+    stats: &mut ScopeStats,
+) {
+    stats.replacements += 1;
+    for _ in 0..STALLS_BEFORE_REPLACE {
+        stall(rng, world, nodes, stats);
+    }
+    for at in 0..nodes.len() {
+        if !nodes[at].paused {
+            let held: Vec<Partition> = (0..PARTS)
+                .map(Partition)
+                .filter(|part| nodes[at].log.held(*part).is_some())
+                .collect();
+            for part in held {
+                let released = driven(world, "a shutdown release", nodes[at].scopes.release(part));
+                if let Some(Row::Held { holder, .. }) = world.store.fence_row(part)
+                    && holder == nodes[at].name
+                {
+                    flag(
+                        &world.wrong,
+                        format!(
+                            "deploy: {} shut down still holding partition {}, so every get of its scopes routes to it until its lease lapses: {released:?}",
+                            nodes[at].name, part.0
+                        ),
+                    );
+                }
+            }
+            stats.release_drops += nodes[at].scopes.stats().release_drops;
+        }
+        *generation += 1;
+        nodes[at] = world.node(&format!("n{at}g{generation}"));
     }
 }
 
@@ -1167,6 +1347,7 @@ fn roll(
         STALE_PPM,
         BURST_PPM,
         STAGE_PPM,
+        REPLACE_PPM,
     ]
     .into_iter();
     let mut floor = 0;
@@ -1224,6 +1405,10 @@ fn roll(
     } else if band() {
         publish(world, nodes);
         staging(rng, world, nodes, stats);
+    } else if band() {
+        publish(world, nodes);
+        replace(rng, world, nodes, generation, stats);
+        crashed = Some(nodes.len());
     } else {
         publish(world, nodes);
         send(rng, world, nodes, stats);
@@ -1553,6 +1738,7 @@ fn seeded(seed: u64, mutation: ScopeMutation, time: &Arc<Clock>) -> Outcome {
         store: Arc::clone(&store),
         wrong: Arc::clone(&wrong),
         stale: AtomicU64::new(0),
+        calls: AtomicU64::new(0),
     });
     let policy = Policy {
         checkpoint_rows: usize::try_from(rng.range(CHECKPOINT_ROWS.start, CHECKPOINT_ROWS.end))
@@ -1561,6 +1747,7 @@ fn seeded(seed: u64, mutation: ScopeMutation, time: &Arc<Clock>) -> Outcome {
         resident_bytes_max: usize::try_from(rng.range(RESIDENT_BYTES.start, RESIDENT_BYTES.end))
             .expect("a byte bound fits"),
         forward_ms: FORWARD_MS,
+        admit_ms: ADMIT_MS,
     };
     let world = World {
         time: Arc::clone(time),
@@ -1575,6 +1762,7 @@ fn seeded(seed: u64, mutation: ScopeMutation, time: &Arc<Clock>) -> Outcome {
         scopes: (0..rng.range(SCOPES.start, SCOPES.end))
             .map(|at| format!("scope-{at}"))
             .collect(),
+        metered: Atom::default(),
     };
     let mut nodes: Vec<Node> = (0..rng.range(NODES.start, NODES.end))
         .map(|at| world.node(&format!("n{at}g0")))
@@ -1619,6 +1807,7 @@ fn seeded(seed: u64, mutation: ScopeMutation, time: &Arc<Clock>) -> Outcome {
         }
     }
     scope_sim::mutate(Mutation::None);
+    metered(&world);
     for node in &nodes {
         let runtime = node.scopes.stats();
         stats.runtime(&runtime);

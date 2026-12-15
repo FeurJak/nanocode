@@ -257,6 +257,8 @@ pub struct Tools {
 
     pub(crate) full_code_tools: Option<Arc<[String]>>,
 
+    pub(crate) direct_code_tools: Arc<[String]>,
+
     pub(crate) code_tools_layout: crate::code_mode_description::ExecLayout,
 
     pub(crate) text_pins: Option<Arc<dyn crate::TextPins>>,
@@ -314,7 +316,7 @@ impl Default for Tools {
             cell_yield: None,
             exec_yield: None,
             output_budget: None,
-            full_exec_description: false,
+            full_exec_description: true,
             background_jobs: true,
             #[cfg(not(target_family = "wasm"))]
             deferred_tools_guidance_enabled: false,
@@ -332,6 +334,7 @@ impl Default for Tools {
             tool_settings: nanocode_tool_contracts::ToolSettings::DEFAULT,
             brief_code_tools: Arc::from([]),
             full_code_tools: None,
+            direct_code_tools: Arc::from([]),
             code_tools_layout: crate::code_mode_description::ExecLayout::default(),
             text_pins: None,
         }
@@ -599,6 +602,18 @@ impl Tools {
         self
     }
 
+    #[must_use]
+    pub fn with_default_effect_gate(mut self, gate: Arc<dyn crate::effects::EffectGate>) -> Self {
+        self.effect_gate.get_or_insert(gate);
+        self
+    }
+
+    #[must_use]
+    pub fn with_tool_recovery(mut self, recovery: Arc<dyn crate::ToolRecovery>) -> Self {
+        self.recovery = Some(recovery);
+        self
+    }
+
     #[cfg(not(target_family = "wasm"))]
     pub fn attach<T: AttachTarget>(self, target: T) -> T::Connector {
         target.connect_tools(self)
@@ -710,6 +725,12 @@ impl Tools {
     }
 
     #[must_use]
+    pub fn direct_code_tools(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        self.direct_code_tools = names.into_iter().collect();
+        self
+    }
+
+    #[must_use]
     pub fn code_tools_heading(mut self, heading: impl Into<Arc<str>>) -> Self {
         self.code_tools_layout.heading = Some(heading.into());
         self
@@ -718,6 +739,18 @@ impl Tools {
     #[must_use]
     pub fn undeclared_code_tools(mut self, names: impl IntoIterator<Item = String>) -> Self {
         self.code_tools_layout.undeclared = names.into_iter().collect();
+        self
+    }
+
+    #[must_use]
+    pub const fn headless_exec_description(mut self, headless: bool) -> Self {
+        self.code_tools_layout.headless = headless;
+        self
+    }
+
+    #[must_use]
+    pub const fn omit_copy_in_exec_description(mut self, omit: bool) -> Self {
+        self.code_tools_layout.omit_copy = omit;
         self
     }
 
@@ -866,6 +899,10 @@ impl Tool for Described {
         self.inner.running_tasks()
     }
 
+    fn background_tasks(&self) -> Vec<nanocode_tools::RunningTask> {
+        self.inner.background_tasks()
+    }
+
     fn end_turn<'life0, 'life1, 'life2, 'life3, 'async_trait>(
         &'life0 self,
         session_id: &'life1 str,
@@ -914,6 +951,12 @@ impl ToolsBuilder {
     #[must_use]
     pub fn full_code_tools(mut self, names: impl IntoIterator<Item = String>) -> Self {
         self.tools = self.tools.full_code_tools(names);
+        self
+    }
+
+    #[must_use]
+    pub fn direct_code_tools(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        self.tools = self.tools.direct_code_tools(names);
         self
     }
 

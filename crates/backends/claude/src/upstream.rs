@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use crate::ToolDefinition;
 
-pub const VERSION: &str = "2.1.304";
+pub const VERSION: &str = "2.1.341";
 pub const PROVENANCE: &str = include_str!("../prompts/upstream.json");
 
 pub fn system_blocks() -> Vec<Value> {
@@ -20,7 +20,6 @@ pub fn system_blocks() -> Vec<Value> {
 #[derive(serde::Deserialize)]
 pub(crate) struct BashFirst {
     pub(crate) bypass: String,
-    pub(crate) dedicated_tools: String,
     pub(crate) models: Vec<BashFirstModel>,
 }
 

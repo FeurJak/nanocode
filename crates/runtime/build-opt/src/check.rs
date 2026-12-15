@@ -44,6 +44,8 @@ pub struct SimJob {
     pub name: String,
     pub kind: Kind,
     pub seeds: u64,
+    pub unit_seeds: u64,
+    pub unit_secs: Option<u64>,
     pub flags: Vec<String>,
 }
 
@@ -293,26 +295,40 @@ pub fn sim_jobs(
         if !scenario.is_some_and(|scenario| wanted.contains(scenario)) {
             continue;
         }
-        let (kind, seeds) = match row[2].as_str() {
-            "pass" => (Kind::Pass, pass_seeds),
-            "canary" => (Kind::Canary, CANARY_SEEDS),
-            other => match other.strip_prefix("canary:") {
-                Some(budget) => (
-                    Kind::Canary,
-                    budget
-                        .split(':')
-                        .next()
-                        .unwrap_or(budget)
-                        .parse()
-                        .map_err(|_| TableError::Budget(row.join(" ")))?,
-                ),
-                None => continue,
-            },
+        let fields: Vec<&str> = row[2].split(':').collect();
+        let field = |at: usize| -> Result<Option<u64>, TableError> {
+            fields
+                .get(at)
+                .map(|text| text.parse().map_err(|_| TableError::Budget(row.join(" "))))
+                .transpose()
+        };
+        let unit = |at: usize, default: u64| -> Result<u64, TableError> {
+            match field(at)? {
+                Some(0) => Err(TableError::Budget(row.join(" "))),
+                seeds => Ok(seeds.unwrap_or(default)),
+            }
+        };
+        let (kind, seeds, unit_seeds, unit_secs) = match fields[0] {
+            "pass" => (
+                Kind::Pass,
+                pass_seeds.max(field(1)?.unwrap_or(pass_seeds)),
+                unit(2, PASS_UNIT_SEEDS)?,
+                field(3)?,
+            ),
+            "canary" => (
+                Kind::Canary,
+                field(1)?.unwrap_or(CANARY_SEEDS),
+                unit(3, CANARY_UNIT_SEEDS)?,
+                field(4)?,
+            ),
+            _ => continue,
         };
         jobs.push(SimJob {
             name: row[1].clone(),
             kind,
             seeds,
+            unit_seeds,
+            unit_secs,
             flags: row[3..].to_vec(),
         });
     }
@@ -337,12 +353,12 @@ pub fn units(jobs: &[SimJob], times: &str) -> Vec<Unit> {
         let mut from = 0;
         let mut index = 0;
         while from < job.seeds {
+            let step = from + job.unit_seeds;
             let upto = match job.kind {
-                Kind::Pass => from + PASS_UNIT_SEEDS,
+                Kind::Pass => step,
                 Kind::Canary => FIRST_CANARY_UNITS
                     .get(index)
-                    .copied()
-                    .unwrap_or(from + CANARY_UNIT_SEEDS),
+                    .map_or(step, |&first| first.min(step)),
             }
             .min(job.seeds);
             let key = if job.kind == Kind::Canary && from >= late {

@@ -24,8 +24,10 @@
 | `nanocode-live-fold` | Live views as a pure fold: the sync wire frames, views folded from the log into coalesced diffs, diff rings with resume, sealed projections encoded once per access level |
 | `nanocode-partitions` | Partitioned ownership without a leader: stable partition hashing, rendezvous assignment over live nodes, fenced per-partition lease rows and the claim/release plan |
 | `nanocode-hedge` | Hedged first-byte request policy and the primary-versus-hedge race |
+| `nanocode-credential-pool` | A sticky credential pool both backends share: it keeps the active credential and rotates on throttles and rejected logins |
 | `nanocode-agent-core` | Agent lifecycle, handles and session contracts |
 | `nanocode-durability-core` | `StateStore`, content-addressed payloads, the deterministic state machine, `SqlStore`, `RowStore`, `StagedStore`, `BlobStore` |
+| `nanocode-gatelog` | Minimum write set durability (unreleased, opt-in for new sessions): gate records, content-addressed chunks, the live context index, the gate writer rules and the `GateStore` contract |
 | `nanocode-workspace-fs` | A versioned virtual workspace: a manifest of content-addressed files changed all-or-nothing under caller caps, its stores, and the shell filesystem over it |
 | `nanocode-tool-contracts`, `nanocode-tool-provider` | Tool invocation traits and dynamic tool providers |
 | `nanocode-tools`, `nanocode-tools-macros` | The `#[tool]` macro and the crate its expansion names |
@@ -52,6 +54,7 @@
 | `nanocode-code-mode-engine` | The QuickJS cell worker pool (native) and stepped execution (WASM) |
 | `nanocode-workspace` | A workspace without a machine: the psh shell and file host interfaces over an embedder's filesystem, owned by one worker |
 | `nanocode-durability` | Session drivers, the `SessionStore` catalog, `SharedStore`, `MemoryStore`, branches, the record cache |
+| `nanocode-gates` | Minimum write set sessions (unreleased, opt-in for new sessions): one writer per session over a `GateStore`, uncertain-append resolution, fencing, reconciliation of open effects, compaction with a caller-set dedupe window |
 | `nanocode-tool-host` | The `Tools` builder, tool selection, admission, `FunctionTool`, description pins |
 | `nanocode-hands` | Per-call Code Mode targets (workspace, hosted, pool, native, mac), the `HandHost` contract, lazy start and idle release, sha-checked atomic copies |
 | `nanocode-live` | Live views over a partitioned log: one follower and one fold per view instance per node, diffs encoded once per access level and shared by every subscribed socket |
@@ -64,10 +67,10 @@
 | `nanocode-backend-antigravity-client` | The Gemini wire format, SSE streaming, retries, explicit context caching |
 | `nanocode-backend-antigravity-tools` | Antigravity's engine tools, their declarations and output formats |
 | `nanocode-backend-antigravity` | The Antigravity driver, its pinned prompts, reminders and compaction |
-| `nanocode-backend-claude-client` | The Messages wire format, authentication, the subscription wire, streaming, message threads, and Claude on Amazon Bedrock (`bedrock`: bedrock-runtime and bedrock-mantle behind one HTTP layer, `ClaudeClient::bedrock`) |
+| `nanocode-backend-claude-client` | The Messages wire format, authentication, credential pools, the subscription wire, streaming, message threads, and Claude on Amazon Bedrock (`bedrock`: bedrock-runtime and bedrock-mantle behind one HTTP layer, `ClaudeClient::bedrock`) |
 | `nanocode-backend-claude-tools` | Claude's tool definitions and handlers |
 | `nanocode-backend-claude` | The Claude driver, its pinned upstream prompts and tools, durability format |
-| `nanocode-backend-codex-client` | The Responses protocol, ChatGPT and API authentication, WebSocket and HTTPS transports, gateways, pricing |
+| `nanocode-backend-codex-client` | The Responses protocol, ChatGPT and API authentication, credential pools, WebSocket and HTTPS transports, gateways, pricing |
 | `nanocode-backend-codex` | The Codex driver, built-in tools, compaction, durability format |
 
 ## integrations
@@ -81,8 +84,9 @@
 | `nanocode-computer` | The `computer` tool over macOS accessibility, Linux AT-SPI, cua-driver and MCP providers; the `cua_repl` tools and browser extension host |
 | `nanocode-chatgpt-extension` | Browser tabs through the official ChatGPT extension's native-messaging host |
 | `nanocode-sandbox` | Commands confined to read-only paths, one writable directory and an allowlisting egress proxy, optionally each in its own cgroup v2 group with CPU, memory, pids and io limits |
-| `nanocode-store-jsonl` | The append-only JSONL store, one file per session: the CLI's default |
-| `nanocode-store-sql` | `Sql` hosts for SQLite (`SqliteSql`), Postgres (`PostgresSql`) and a host's own sqlx pool or transaction (`SqlxSql`, `SqlxTransaction`, `commit_staged`) |
+| `nanocode-store-jsonl` | The JSONL journal's reader, kept to migrate old homes into the SQLite gate log |
+| `nanocode-store-sqlite` | The native SQLite `Sql` host (one connection on an owning worker thread, WAL, `Synchronous::Full` or `Normal`, blob rows streamed to `SqlSink`) and `open(path, synchronous)`, the sole-writer gate log (`SqlGates::sole`) over it |
+| `nanocode-store-sql` | The Postgres `Sql` host (`PgSql` over `PgPool`, on its own wire client) and the `Zstd` page codec for `RowStore::packed` |
 | `nanocode-s3` | An S3 client for immutable content-addressed blobs: SigV4 signing (through `nanocode-aws`), put-if-absent, ranged get, head, delete and presigned URLs |
 | `nanocode-kube` | A Kubernetes API client over `nanocode-http`: server-side apply, get, list and watch from a resourceVersion with bookmarks, 410 Gone surfaced for relists, bounded event buffers, a `Transport` trait a fake API server can stand in for, in-cluster ServiceAccount and kubeconfig (token or client certificate) credentials, and typed Deployment, DaemonSet, Service, ConfigMap, Lease and Node |
 | `nanocode-observability` | Tracing and OpenTelemetry setup |
@@ -127,7 +131,7 @@ The Claude driver prices each model call in `model.call.completed`. The registry
 
 ## Durability
 
-Each backend implements `DurableAgentExt`, `DurableBackendRegistration` and a `CheckpointFormat` in its own `durability` module, and the composed runtime registers them on the store it is given. Native hosts default to `nanocode-store-jsonl` in the Nanocode home. `SqlStore`, `RowStore` and `SessionLog` run over any `Sql` host: `nanocode-store-sql` natively, a host's own SQL (Durable Objects, D1, libSQL, sqlite-wasm) on WASM. Memory is the WASM default and is not durable.
+Each backend implements `DurableAgentExt`, `DurableBackendRegistration` and a `CheckpointFormat` in its own `durability` module, and the composed runtime registers them on the store it is given. Native hosts default to the sole-writer SQLite gate log (`nanocode_agent_host::home_gates`: `<home>/gates.sqlite`) in the Nanocode home, which moves an old JSONL journal's sessions into it on first open. `SqlStore`, `RowStore` and `SessionLog` run over any `Sql` host: `nanocode-store-sql` natively, a host's own SQL (Durable Objects, D1, libSQL, sqlite-wasm) on WASM. Memory is the WASM default and is not durable.
 
 ## Composition
 

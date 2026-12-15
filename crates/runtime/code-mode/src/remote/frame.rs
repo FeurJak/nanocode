@@ -51,17 +51,9 @@ struct Request {
     #[serde(default)]
     max_frame_bytes: Option<usize>,
     #[serde(default)]
-    compact: bool,
-    #[serde(default)]
-    output_prefix: bool,
-    #[serde(default)]
     resumable: bool,
     #[serde(default)]
-    answers: bool,
-    #[serde(default)]
-    asks: bool,
-    #[serde(default)]
-    shared_images: bool,
+    extend_yield: bool,
 }
 
 #[derive(Deserialize)]
@@ -85,14 +77,6 @@ struct Callback {
     context: RemoteContext,
     #[serde(default)]
     hand: Option<String>,
-    #[serde(default)]
-    compact: bool,
-    #[serde(default)]
-    output_prefix: bool,
-    #[serde(default)]
-    answers: bool,
-    #[serde(default)]
-    asked: bool,
 }
 
 #[derive(Deserialize)]
@@ -185,23 +169,15 @@ fn body<'de, D: Deserializer<'de>>(tag: &str, body: D) -> Result<RemoteFrame, D:
                 id,
                 operation,
                 max_frame_bytes,
-                compact,
-                output_prefix,
                 resumable,
-                answers,
-                asks,
-                shared_images,
+                extend_yield,
             } = Request::deserialize(body)?;
             RemoteFrame::Request {
                 id,
                 operation,
                 max_frame_bytes,
-                compact,
-                output_prefix,
                 resumable,
-                answers,
-                asks,
-                shared_images,
+                extend_yield,
             }
         }
         "reply" => {
@@ -220,10 +196,6 @@ fn body<'de, D: Deserializer<'de>>(tag: &str, body: D) -> Result<RemoteFrame, D:
                 freeform,
                 context,
                 hand,
-                compact,
-                output_prefix,
-                answers,
-                asked,
             } = Callback::deserialize(body)?;
             RemoteFrame::Callback {
                 id,
@@ -232,10 +204,6 @@ fn body<'de, D: Deserializer<'de>>(tag: &str, body: D) -> Result<RemoteFrame, D:
                 freeform,
                 context,
                 hand,
-                compact,
-                output_prefix,
-                answers,
-                asked,
             }
         }
         "callback_cancel" => RemoteFrame::CallbackCancel {

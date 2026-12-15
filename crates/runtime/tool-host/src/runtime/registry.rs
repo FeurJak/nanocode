@@ -53,6 +53,7 @@ impl RoutingCatalog<'_> {
 
     pub fn add_policy(&mut self, policy: Arc<dyn crate::CodeModeToolPolicy>) {
         self.registry.policies.push(policy);
+        self.registry.catalog = OnceLock::new();
     }
 
     pub fn insert_provider_first(&mut self, provider: Arc<dyn DynamicToolProvider>) {
@@ -72,8 +73,25 @@ pub(crate) struct ToolRegistry {
     pub(super) hand_authorizer: Option<Arc<dyn HandAuthorizer>>,
     nested_gate: Arc<super::admission::AdmissionGate>,
     excluded_code_tools: HashSet<String>,
-    nested_metadata: Arc<Atom<Option<Arc<NestedMetadata>>>>,
+    held: Arc<HeldMetadata>,
     catalog: OnceLock<Arc<Catalog>>,
+}
+
+#[derive(Default)]
+pub(super) struct HeldMetadata {
+    nested: Atom<Option<Arc<NestedMetadata>>>,
+    catalog: Atom<Option<Arc<[Arc<Value>]>>>,
+}
+
+impl HeldMetadata {
+    pub(super) fn release(&self) {
+        self.nested.set(None);
+        self.catalog.set(None);
+    }
+
+    pub(super) fn holds(&self) -> bool {
+        self.nested.read(Option::is_some) || self.catalog.read(Option::is_some)
+    }
 }
 
 pub(super) struct Catalog {
@@ -85,7 +103,7 @@ pub(super) struct Catalog {
     pub(super) names: HashSet<String>,
     normalized: HashSet<String>,
     nested: Vec<ToolDefinition>,
-    metadata: OnceLock<Arc<[Value]>>,
+    metadata: Atom<Option<std::sync::Weak<[Arc<Value>]>>>,
 }
 
 impl Catalog {
@@ -119,7 +137,13 @@ impl Catalog {
         };
         let registered = first_normalized_definitions(offered());
         let mut ordered = registered.clone();
-        crate::code_mode_order::sort_definitions(&mut ordered);
+        let mut nested = first_normalized_definitions(
+            offered().filter(|definition| !host_owned_name(definition.name())),
+        );
+        if !crate::sim::mutated(crate::sim::Mutation::NestedToolsUnsorted) {
+            crate::code_mode_order::sort_definitions(&mut ordered);
+            crate::code_mode_order::sort_definitions(&mut nested);
+        }
         let catalog = Arc::new(Self {
             definitions: definitions.to_vec(),
             exposures: exposures.to_vec(),
@@ -132,12 +156,10 @@ impl Catalog {
                 .iter()
                 .map(|definition| crate::selection::normalize_public_tool_name(definition.name()))
                 .collect(),
-            nested: first_normalized_definitions(
-                offered().filter(|definition| !host_owned_name(definition.name())),
-            ),
+            nested,
             registered,
             ordered,
-            metadata: OnceLock::new(),
+            metadata: Atom::new(None),
         });
         let weak = Arc::downgrade(&catalog);
         LIVE.update(|live| {
@@ -147,19 +169,34 @@ impl Catalog {
         catalog
     }
 
-    fn metadata(&self) -> Arc<[Value]> {
-        Arc::clone(self.metadata.get_or_init(|| {
+    fn metadata(&self) -> Arc<[Arc<Value>]> {
+        if let Some(metadata) = self
+            .metadata
+            .read(|metadata| metadata.as_ref().and_then(std::sync::Weak::upgrade))
+        {
+            return metadata;
+        }
+        let metadata = nanocode_code_mode::shared_tool_metadata(
             self.nested
                 .iter()
-                .map(|definition| definition_metadata(definition.name(), definition))
-                .collect()
-        }))
+                .map(|definition| definition_metadata(definition.name(), definition)),
+        );
+        self.metadata.set(Some(Arc::downgrade(&metadata)));
+        metadata
+    }
+
+    fn holds_metadata(&self) -> bool {
+        self.metadata.read(|metadata| {
+            metadata
+                .as_ref()
+                .is_some_and(|metadata| metadata.strong_count() > 0)
+        })
     }
 }
 
 struct NestedMetadata {
     definitions: Vec<ToolDefinition>,
-    metadata: Arc<[Value]>,
+    metadata: Arc<[Arc<Value>]>,
 }
 
 impl NestedMetadata {
@@ -205,6 +242,7 @@ impl ToolRegistry {
         );
         let (arguments_kind, arguments) = match &input {
             ToolInput::Function(arguments) => ("function", arguments.get()),
+            ToolInput::SharedFunction(arguments) => ("function", arguments.get()),
             ToolInput::Freeform(arguments) => ("freeform", arguments.as_str()),
         };
         let arguments_content = trace_content.then(|| arguments.to_owned());
@@ -222,8 +260,8 @@ impl ToolRegistry {
                 };
             }
             let provider_input = match input {
-                ToolInput::Function(arguments) => {
-                    match serde_json::from_str::<Value>(arguments.get()) {
+                ToolInput::Function(_) | ToolInput::SharedFunction(_) => {
+                    match serde_json::from_str::<Value>(input.function_str().unwrap_or_default()) {
                         Ok(arguments) => arguments,
                         Err(error) => {
                             return ToolOutput::error(format!(
@@ -527,11 +565,14 @@ impl ToolRegistry {
 
     pub(super) fn catalog(&self) -> &Arc<Catalog> {
         self.catalog.get_or_init(|| {
-            Catalog::of(
-                &self.definitions,
-                &self.exposures,
-                &self.excluded_code_tools,
-            )
+            let definitions = self
+                .definitions
+                .iter()
+                .map(|definition| {
+                    crate::policy::code_mode_definition(&self.policies, definition.clone())
+                })
+                .collect::<Vec<_>>();
+            Catalog::of(&definitions, &self.exposures, &self.excluded_code_tools)
         })
     }
 
@@ -552,6 +593,11 @@ impl ToolRegistry {
         self.catalog = OnceLock::new();
     }
 
+    pub(super) fn add_policy(&mut self, policy: Arc<dyn crate::CodeModeToolPolicy>) {
+        self.policies.push(policy);
+        self.catalog = OnceLock::new();
+    }
+
     pub(super) fn exclude_code_tools(&mut self, excluded: &HashSet<String>) {
         self.excluded_code_tools.clone_from(excluded);
         self.catalog = OnceLock::new();
@@ -565,18 +611,28 @@ impl ToolRegistry {
     }
 
     pub(crate) fn nested_tool_metadata(&self) -> Vec<Value> {
-        self.shared_nested_tool_metadata().to_vec()
+        self.shared_nested_tool_metadata()
+            .iter()
+            .map(|tool| Value::clone(tool))
+            .collect()
     }
 
-    pub(crate) fn shared_nested_tool_metadata(&self) -> Arc<[Value]> {
+    pub(crate) fn shared_nested_tool_metadata(&self) -> Arc<[Arc<Value>]> {
         let provided = self.provided_definitions();
         if provided.is_empty() {
-            return self.catalog().metadata();
+            let metadata = self.catalog().metadata();
+            if !self.held.catalog.read(|held| {
+                held.as_ref()
+                    .is_some_and(|held| Arc::ptr_eq(held, &metadata))
+            }) {
+                self.held.catalog.set(Some(Arc::clone(&metadata)));
+            }
+            return metadata;
         }
         let definitions = self.code_mode_definitions_with(provided);
         static LIVE: std::sync::LazyLock<Atom<Vec<std::sync::Weak<NestedMetadata>>>> =
             std::sync::LazyLock::new(Atom::default);
-        let cached = self.nested_metadata.read(|cached| {
+        let cached = self.held.nested.read(|cached| {
             cached
                 .as_ref()
                 .filter(|cached| cached.offers(&definitions))
@@ -593,10 +649,11 @@ impl ToolRegistry {
         let entry = match live {
             Some(entry) => entry,
             None => {
-                let metadata = definitions
-                    .iter()
-                    .map(|definition| definition_metadata(definition.name(), definition))
-                    .collect();
+                let metadata = nanocode_code_mode::shared_tool_metadata(
+                    definitions
+                        .iter()
+                        .map(|definition| definition_metadata(definition.name(), definition)),
+                );
                 let entry = Arc::new(NestedMetadata {
                     definitions,
                     metadata,
@@ -610,8 +667,20 @@ impl ToolRegistry {
             }
         };
         let metadata = Arc::clone(&entry.metadata);
-        self.nested_metadata.set(Some(entry));
+        self.held.nested.set(Some(entry));
         metadata
+    }
+
+    pub(super) fn held_metadata(&self) -> Arc<HeldMetadata> {
+        Arc::clone(&self.held)
+    }
+
+    pub(super) fn holds_nested_metadata(&self) -> bool {
+        self.held.holds()
+            || self
+                .catalog
+                .get()
+                .is_some_and(|catalog| catalog.holds_metadata())
     }
 
     pub(super) fn from_ordered(ordered: Vec<Arc<dyn Tool>>) -> Self {
@@ -635,7 +704,7 @@ impl ToolRegistry {
             hand_authorizer: None,
             nested_gate: Arc::default(),
             excluded_code_tools: HashSet::new(),
-            nested_metadata: Arc::default(),
+            held: Arc::default(),
             catalog: OnceLock::new(),
         }
     }
@@ -657,6 +726,17 @@ impl ToolRegistry {
     pub(super) fn set_all_exposures(&mut self, exposure: ToolExposure) {
         self.exposures.fill(exposure);
         self.catalog = OnceLock::new();
+    }
+
+    pub(super) fn also_direct(&mut self, names: &[String]) {
+        for name in names {
+            if let Some(&index) = self.by_name.get(name.as_str())
+                && self.exposures[index] == ToolExposure::CodeModeOnly
+            {
+                self.exposures[index] = ToolExposure::DirectAndCodeMode;
+                self.catalog = OnceLock::new();
+            }
+        }
     }
 
     pub(super) fn extend(
@@ -791,7 +871,7 @@ impl ToolRegistry {
     }
 
     fn code_mode_definitions_with(&self, provided: Vec<ToolDefinition>) -> Vec<ToolDefinition> {
-        first_normalized_definitions(
+        let mut definitions = first_normalized_definitions(
             self.catalog().nested.iter().cloned().chain(
                 provided
                     .into_iter()
@@ -799,9 +879,16 @@ impl ToolRegistry {
                         !host_owned_name(definition.name())
                             && !self.excluded_code_tools.contains(definition.name())
                     })
-                    .map(nested_definition),
+                    .map(nested_definition)
+                    .map(|definition| {
+                        crate::policy::code_mode_definition(&self.policies, definition)
+                    }),
             ),
-        )
+        );
+        if !crate::sim::mutated(crate::sim::Mutation::NestedToolsUnsorted) {
+            crate::code_mode_order::sort_definitions(&mut definitions);
+        }
+        definitions
     }
 }
 
@@ -839,6 +926,7 @@ fn definition_metadata(name: &str, definition: &ToolDefinition) -> Value {
         ToolDefinition::Namespace { .. } => "namespace",
         ToolDefinition::Custom { .. } => "freeform",
         ToolDefinition::ToolSearch { .. } => "tool_search",
+        ToolDefinition::WebSearch { .. } => "web_search",
     };
     let metadata_name = crate::selection::normalize_public_tool_name(name);
     json!({
@@ -926,6 +1014,9 @@ fn nested_input(
                     "nested freeform tool {name} requires a string argument or {{ input }}"
                 ))
             }),
+        ToolDefinition::WebSearch { .. } => Err(ToolOutput::error(
+            "the Responses web_search tool runs on the provider and cannot execute as a nested Code Mode tool",
+        )),
         ToolDefinition::Namespace { .. } => Err(ToolOutput::error(
             "Responses namespace definitions cannot execute as nested Code Mode tools",
         )),
@@ -945,7 +1036,7 @@ impl nanocode_code_mode::CodeModeToolset for ToolRegistry {
         Self::nested_tool_metadata(self)
     }
 
-    fn shared_nested_tool_metadata(&self) -> Arc<[Value]> {
+    fn shared_nested_tool_metadata(&self) -> Arc<[Arc<Value>]> {
         Self::shared_nested_tool_metadata(self)
     }
 
@@ -955,6 +1046,36 @@ impl nanocode_code_mode::CodeModeToolset for ToolRegistry {
         input: Value,
         context: ToolContext<'a>,
     ) -> crate::embedded::HostFuture<'a, ToolOutput> {
+        Box::pin(Self::execute_nested(self, name, input, context))
+    }
+
+    fn execute_host_nested<'a>(
+        &'a self,
+        name: &'a str,
+        input: Value,
+        context: ToolContext<'a>,
+    ) -> crate::embedded::HostFuture<'a, ToolOutput> {
+        if name == nanocode_code_mode::embedded::COPY_HOST_TOOL {
+            let calls = self.hand_calls.clone();
+            return Box::pin(async move {
+                let Some(calls) = calls else {
+                    return ToolOutput::error("cross-hand copy is not available in this host");
+                };
+                let req = match nanocode_code_mode::remote::parse_copy_request(input) {
+                    Ok(req) => req,
+                    Err(err) => return ToolOutput::error(err.to_string()),
+                };
+                calls
+                    .copy(
+                        req.from_hand.as_deref(),
+                        &req.from_path,
+                        req.to_hand.as_deref(),
+                        &req.to_path,
+                        context,
+                    )
+                    .await
+            });
+        }
         Box::pin(Self::execute_nested(self, name, input, context))
     }
 

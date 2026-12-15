@@ -78,7 +78,7 @@ pub(super) fn restore_missing<'a>(
                     std::io::Error::other("subagent parent runtime is unavailable for rehydration")
                 })?;
             let contract = OutputContract::compile(&schema)?;
-            let needs_assignment = !snapshot.has_conversation() && !conversation;
+            let snapshot_conversation = snapshot.has_conversation();
             let context = crate::model::AgentContext {
                 model: snapshot.model(),
                 thinking: snapshot.thinking(),
@@ -88,6 +88,12 @@ pub(super) fn restore_missing<'a>(
                 .restore_runtime(snapshot, host_context)
                 .await
                 .map_err(std::io::Error::other)?;
+            let restored_conversation = snapshot_conversation
+                && agent
+                    .checkpoint()
+                    .await
+                    .map_or(true, |checkpoint| checkpoint.has_conversation());
+            let needs_assignment = !restored_conversation && !conversation;
             let (start, ready) = oneshot::channel();
             let event_task = forward_events(
                 root.clone(),
@@ -106,7 +112,10 @@ pub(super) fn restore_missing<'a>(
                 reg.capacity.clone(),
                 Arc::downgrade(reg),
                 contract.schema,
-                needs_assignment.then(|| crate::model::agent_prompt(id, &task, budget)),
+                harness::Contract::Pending {
+                    assignment: needs_assignment
+                        .then(|| crate::model::agent_prompt(id, &task, budget)),
+                },
             );
             let resident = harness.clone();
             let scoped = root.clone();
@@ -278,6 +287,18 @@ pub(super) fn restore_inner<'a>(
         let store = reg
             .store_for(root_session_id)
             .ok_or_else(|| std::io::Error::other("no subagent store is installed"))?;
+        // The board outlives a journal that never reached the store, so its agents' IDs stay
+        // taken: reusing one would bind a new child to an earlier child's board task.
+        if let Some(last) = reg
+            .board_agents(root_session_id)
+            .await?
+            .and_then(|board| board.last_key_value().map(|(id, _)| *id))
+        {
+            let root = root_session_id.to_owned();
+            reg.state
+                .call(move |state| state.scope_mut(&root).topology.reserve_past(last))
+                .await;
+        }
         let Some(payload) = store.load(root_session_id).await? else {
             return Ok(RestoreReport::default());
         };
