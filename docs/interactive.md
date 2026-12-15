@@ -19,7 +19,7 @@ ESC ] 7501 ; state=<idle|working|done|blocked|error>[:kind=<permission|question|
 
 ## Questions from the model
 
-In the TUI the model has Claude Code's `AskUserQuestion` tool, with the definition Claude Code 2.1.325 sends when a host can answer. The definition is pinned in `crates/backends/claude/tools/src/tools/upstream.json`.
+In the TUI the model has Claude Code's `AskUserQuestion` tool, with the definition Claude Code 2.1.341 sends when a host can answer. The definition is pinned in `crates/backends/claude/tools/src/tools/upstream.json` and checked by `scripts/verify-claude-upstream.py --capture` (the `host` profile).
 
 - **Who gets it:** every harness's agents, its subagents included.
 - **Asking:** each question opens a picker of its options. "Other" takes a typed answer from the prompt, a multi-select question marks options until "Done", and Esc declines.
@@ -30,7 +30,7 @@ In the TUI the model has Claude Code's `AskUserQuestion` tool, with the definiti
 
 nanocode finds skills, folders with a `SKILL.md`, in `<home>/skills`, `~/.agents/skills` and `<workspace>/.agents/skills`. Each skill's `description` comes from the front matter of its `SKILL.md`.
 
-- **Claude models** get Claude Code's listing in their system prompt, "The following skills are available for use with the Skill tool:" with one `- name: description` line each. They also get Claude Code 2.1.325's `Skill` tool, pinned in `upstream.json`. It returns "Launching skill: <name>", the skill's base directory, and the body of its `SKILL.md` with any arguments.
+- **Claude models** get Claude Code's listing in their system prompt, "The following skills are available for use with the Skill tool:" with one `- name: description` line each. They also get Claude Code 2.1.341's `Skill` tool, pinned in `upstream.json` and checked by the same capture (the `skills` profile). It returns "Launching skill: <name>", the skill's base directory, and the body of its `SKILL.md` with any arguments.
 - **Codex models** get Codex's own `<skills_instructions>` catalog: the skill roots and each skill's description and `SKILL.md` path, which the model reads itself.
 - **`/skills`** lists the skills with their descriptions and inserts one with the path to its `SKILL.md`.
 
@@ -103,7 +103,8 @@ Claude's prompt cache lasts five minutes. To keep it, nanocode sends a refresh, 
   - `timeout.startup` (connection, initialization and tool listing) and `timeout.execution` (each tool call) are in milliseconds. A server's own value overrides the default under `mcp.timeout`.
   - `{env:NAME}` is replaced by that environment variable in commands, environment values, URLs and headers. An unset variable stops start.
 - **Tool names:** a server's tools are named `mcp__<server>__<tool>`.
-- **`/mcp`:** lists every configured server with its transport and file, then its state (ready with its tool names, failed with the reason, disabled), and then the other live servers: those from `<home>/mcp.json` (upstream nanocode's file, in Claude Code's `mcpServers` format), labelled with that file, and the ones nanocode adds itself. Both files are read; a server is best listed in one of them only.
+- **With `mcp.json`:** nanocode also reads `<home>/mcp.json`, upstream nanocode's file in Claude Code's `mcpServers` format. Servers from both files run side by side. When a server name is in both, the `config.json` entry wins (the project file's when it has one, else the user file's), including `disabled: true`, and nanocode prints a warning at start that names both files. Within `config.json`, the project file wins over the user file as for every key.
+- **`/mcp`:** lists every configured server with its transport and file, then its state (ready with its tool names, failed with the reason, disabled), and then the other live servers: those from `<home>/mcp.json` (upstream nanocode's file, in Claude Code's `mcpServers` format), labelled with that file, and the ones nanocode adds itself. Both files are read.
 
 ### Pre-tool hook
 

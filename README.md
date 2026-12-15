@@ -122,7 +122,7 @@ nc
 
 `nc default` saves the harness, model, thinking and tier every new session starts with: `nc default claude opus high fast`. `nc default` alone shows them and where they come from, and `nc default reset` clears them. `--model`, `--harness`, `--thinking`, `--tier` and `NANOCODE_MODEL` still win for one run. In the terminal UI, `/default` saves the selected settings and `/default show` displays them.
 
-MCP servers, the Herdr status and usage records are set in `config.json`; [docs/interactive.md](docs/interactive.md) describes them and what the TUI does not do yet.
+MCP servers, the Herdr status and usage records are set in `config.json`. MCP servers can also be listed in `<home>/mcp.json`; when a name is in both files, `config.json` wins and nanocode warns at start. [docs/interactive.md](docs/interactive.md) describes them and what the TUI does not do yet.
 
 ### Stop a run
 

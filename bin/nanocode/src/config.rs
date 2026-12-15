@@ -397,7 +397,7 @@ fn describe(
     lines.join("\n")
 }
 
-fn mcp_json_names(path: &Path) -> Vec<String> {
+pub fn mcp_json_names(path: &Path) -> Vec<String> {
     std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())

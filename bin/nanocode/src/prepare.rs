@@ -28,6 +28,23 @@ pub(super) fn prepare<'a>(
         }
         let saved = defaults::load(&home).await?;
         let configured = crate::config::load(&home, &workspace).await?;
+        let mcp_json = home.join(crate::mcp_config::FILE);
+        let listed = crate::config::mcp_json_names(&mcp_json);
+        let mut clients = clients;
+        for server in &configured.configured {
+            if listed.contains(&server.name) {
+                let message = format!(
+                    "MCP server {} is defined in {} and in {}; the {} entry is used",
+                    server.name,
+                    mcp_json.display(),
+                    server.source.display(),
+                    server.source.display()
+                );
+                nanocode_trace::warn!(target: "nanocode", server = %server.name, "{message}");
+                notify(&message)?;
+                clients = clients.without_mcp_server(&server.name);
+            }
+        }
         let clients = configured
             .servers
             .iter()

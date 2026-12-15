@@ -309,6 +309,12 @@ impl ModelClients {
     }
 
     #[must_use]
+    pub fn without_mcp_server(mut self, name: &str) -> Self {
+        self.mcp_servers.retain(|(listed, _)| listed != name);
+        self
+    }
+
+    #[must_use]
     pub fn mcp_server(
         mut self,
         name: impl Into<String>,
