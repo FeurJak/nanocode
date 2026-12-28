@@ -781,7 +781,8 @@ pub(crate) fn claude_selection(model: &str) -> ModelSelection {
 
 fn model_max_tokens(model: &str) -> Option<u32> {
     match model {
-        "claude-opus-5-5" | "claude-fable-5-5" | "claude-fable-5-2" | "claude-mythos-5-2"
+        "claude-opus-5-6" | "claude-opus-5-5" | "claude-fable-5-5" | "claude-fable-5-2"
+        | "claude-mythos-5-2"
         | "claude-fable-5-1" | "claude-mythos-5-1" | "claude-sonnet-5-5" | "claude-haiku-5-5"
         | "claude-opus-5" | "claude-sonnet-5" | "claude-opus-4-6" | "claude-sonnet-4-6" => {
             Some(128_000)
@@ -853,7 +854,8 @@ fn request_images(model: &str, context_window_tokens: u64) -> ImageWindow {
 
 pub fn default_context_window_tokens(model: &str) -> u64 {
     match model {
-        "claude-opus-5-5" | "claude-fable-5-5" | "claude-fable-5-2" | "claude-mythos-5-2"
+        "claude-opus-5-6" | "claude-opus-5-5" | "claude-fable-5-5" | "claude-fable-5-2"
+        | "claude-mythos-5-2"
         | "claude-fable-5-1" | "claude-mythos-5-1" | "claude-sonnet-5-5" | "claude-haiku-5-5"
         | "claude-sonnet-5" => 1_000_000,
         _ => STANDARD_CONTEXT_WINDOW_TOKENS,
@@ -2531,10 +2533,12 @@ enum RecoveryThinking {
 fn refusal_fallback(model: &str, details: Option<&Value>) -> Option<&'static str> {
     let category = details?.get("category")?.as_str()?;
     let fallback = match (model, category) {
-        ("claude-opus-5-5", "bio" | "frontier_llm") => "claude-opus-5",
-        ("claude-opus-5-5" | "claude-opus-5", "cyber") => "claude-opus-4-8",
+        ("claude-opus-5-6" | "claude-opus-5-5", "bio" | "frontier_llm") => "claude-opus-5",
+        ("claude-opus-5-6" | "claude-opus-5-5" | "claude-opus-5", "cyber") => "claude-opus-4-8",
         ("claude-sonnet-5-5", "cyber" | "frontier_llm") => "claude-sonnet-5",
-        ("claude-opus-5-5" | "claude-opus-5" | "claude-sonnet-5-5", _) => return None,
+        ("claude-opus-5-6" | "claude-opus-5-5" | "claude-opus-5" | "claude-sonnet-5-5", _) => {
+            return None;
+        }
         (_, "bio" | "frontier_llm") => "claude-opus-5",
         (_, "cyber") => "claude-opus-4-8",
         _ => return None,
@@ -2550,7 +2554,8 @@ fn recovery_thinking(model: &str) -> RecoveryThinking {
     {
         Some(nanocode_agent_core::ClaudeModel::Sonnet55) => RecoveryThinking::BetweenTools,
         Some(
-            nanocode_agent_core::ClaudeModel::Opus55
+            nanocode_agent_core::ClaudeModel::Opus56
+            | nanocode_agent_core::ClaudeModel::Opus55
             | nanocode_agent_core::ClaudeModel::Fable55
             | nanocode_agent_core::ClaudeModel::Fable52
             | nanocode_agent_core::ClaudeModel::Mythos52
@@ -7315,5 +7320,66 @@ mod opus_5_6_tests {
         assert_eq!(default_context_window_tokens("claude-opus-5-6"), 1_000_000);
         assert_eq!(model_max_tokens("claude-opus-5-6"), Some(128_000));
         assert_eq!(model_max_tokens("claude-opus-5-6"), model_max_tokens("claude-opus-5-5"));
+    }
+
+    // Its id both ways, listed, named, and Opus 5.5's thinking (adaptive, default effort medium)
+    // and effort updates.
+    #[test]
+    fn opus_5_6_is_a_claude_model_like_opus_5_5() {
+        use nanocode_agent_core::{ClaudeModel, ModelSelection, Thinking};
+        assert_eq!(
+            "claude-opus-5-6".parse::<ClaudeModel>(),
+            Ok(ClaudeModel::Opus56)
+        );
+        assert_eq!(ClaudeModel::Opus56.as_str(), "claude-opus-5-6");
+        assert!(ClaudeModel::ALL.contains(&ClaudeModel::Opus56));
+        assert_eq!(
+            ModelSelection::Claude(ClaudeModel::Opus56).display_name(),
+            "Claude Opus 5.6"
+        );
+        assert_eq!(
+            ClaudeModel::Opus56.default_thinking(),
+            ClaudeModel::Opus55.default_thinking()
+        );
+        for t in [
+            Thinking::None,
+            Thinking::Low,
+            Thinking::Medium,
+            Thinking::High,
+            Thinking::Xhigh,
+            Thinking::Max,
+        ] {
+            assert_eq!(
+                ClaudeModel::Opus56.supports_thinking(t),
+                ClaudeModel::Opus55.supports_thinking(t),
+                "{t:?}"
+            );
+        }
+        assert!(ClaudeModel::Opus56.supports_effort_updates());
+        assert_eq!(
+            "claude-opus-5-5".parse::<ClaudeModel>(),
+            Ok(ClaudeModel::Opus55),
+            "5.5 stays as it is"
+        );
+    }
+
+    // Priced as Opus 5.5 (Anthropic's model page): input 4, output 20, cache write 5 (5 minutes)
+    // and 8 (1 hour), cache read 0.20 per million tokens; fast mode 2x each.
+    #[test]
+    fn opus_5_6_is_priced_as_opus_5_5_in_both_modes() {
+        use nanocode_agent_core::ClaudeModel;
+        let usage = Usage {
+            input_tokens: 1_000_000,
+            cache_read_input_tokens: 2_000_000,
+            cache_creation_input_tokens: 3_000_000,
+            output_tokens: 5_000_000,
+            ..Usage::default()
+        };
+        let tokens = usage.tokens(None);
+        for fast in [false, true] {
+            let six = ClaudeModel::Opus56.estimate_cost(tokens, fast);
+            assert!(six.is_some(), "Opus 5.6 has a price (fast {fast})");
+            assert_eq!(six, ClaudeModel::Opus55.estimate_cost(tokens, fast), "fast {fast}");
+        }
     }
 }

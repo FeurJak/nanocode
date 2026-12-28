@@ -65,6 +65,8 @@ impl FromStr for HarnessFamily {
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ClaudeModel {
+    Opus56,
+
     Opus55,
 
     Sonnet55,
@@ -89,7 +91,8 @@ pub enum ClaudeModel {
 }
 
 impl ClaudeModel {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
+        Self::Opus56,
         Self::Opus55,
         Self::Sonnet55,
         Self::Haiku55,
@@ -105,6 +108,7 @@ impl ClaudeModel {
 
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Opus56 => "claude-opus-5-6",
             Self::Opus55 => "claude-opus-5-5",
             Self::Sonnet55 => "claude-sonnet-5-5",
             Self::Haiku55 => "claude-haiku-5-5",
@@ -134,7 +138,8 @@ impl ClaudeModel {
     pub const fn supports_effort_updates(self) -> bool {
         matches!(
             self,
-            Self::Opus55
+            Self::Opus56
+                | Self::Opus55
                 | Self::Sonnet55
                 | Self::Haiku55
                 | Self::Fable52
@@ -156,6 +161,7 @@ impl FromStr for ClaudeModel {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
+            "claude-opus-5-6" => Ok(Self::Opus56),
             "claude-opus-5-5" | "opus" => Ok(Self::Opus55),
             "claude-sonnet-5-5" | "sonnet" => Ok(Self::Sonnet55),
             "claude-haiku-5-5" | "haiku" => Ok(Self::Haiku55),
@@ -299,12 +305,15 @@ impl ModelSelection {
                         _ => set(&[Low, Medium, High, Xhigh, Max]),
                     },
                     match model {
-                        ClaudeModel::Opus55 | ClaudeModel::Haiku55 => Medium,
+                        ClaudeModel::Opus56 | ClaudeModel::Opus55 | ClaudeModel::Haiku55 => Medium,
                         _ => High,
                     },
                     matches!(
                         model,
-                        ClaudeModel::Opus55 | ClaudeModel::Fable52 | ClaudeModel::Mythos52
+                        ClaudeModel::Opus56
+                            | ClaudeModel::Opus55
+                            | ClaudeModel::Fable52
+                            | ClaudeModel::Mythos52
                     ),
                     false,
                     false,
@@ -619,6 +628,7 @@ fn display_name(model: &ModelSelection) -> &'static str {
         (Some(Model::Mimo), _) => "MiMo V2.6 Pro",
         (Some(Model::DaybreakBlue), _) => "GPT Daybreak Blue",
         (Some(Model::Custom(model)), _) => model.as_str(),
+        (_, Some(ClaudeModel::Opus56)) => "Claude Opus 5.6",
         (_, Some(ClaudeModel::Opus55)) => "Claude Opus 5.5",
         (_, Some(ClaudeModel::Sonnet55)) => "Claude Sonnet 5.5",
         (_, Some(ClaudeModel::Haiku55)) => "Claude Haiku 5.5",
@@ -726,25 +736,4 @@ impl<'de> Deserialize<'de> for ModelSelection {
 struct QualifiedModel {
     backend: BackendId,
     model: String,
-}
-
-#[cfg(test)]
-mod opus_5_6_tests {
-    use super::*;
-
-    // Opus 5.6 (Saturn#602): its id both ways, listed, named, and with Opus 5.5's thinking (adaptive,
-    // default effort medium) and effort updates.
-    #[test]
-    fn opus_5_6_is_a_claude_model_like_opus_5_5() {
-        assert_eq!("claude-opus-5-6".parse::<ClaudeModel>(), Ok(ClaudeModel::Opus56));
-        assert_eq!(ClaudeModel::Opus56.as_str(), "claude-opus-5-6");
-        assert!(ClaudeModel::ALL.contains(&ClaudeModel::Opus56));
-        assert_eq!(ModelSelection::Claude(ClaudeModel::Opus56).display_name(), "Claude Opus 5.6");
-        assert_eq!(ClaudeModel::Opus56.default_thinking(), ClaudeModel::Opus55.default_thinking());
-        for t in [Thinking::Low, Thinking::Medium, Thinking::High, Thinking::Xhigh, Thinking::Max] {
-            assert_eq!(ClaudeModel::Opus56.supports_thinking(t), ClaudeModel::Opus55.supports_thinking(t), "{t:?}");
-        }
-        assert!(ClaudeModel::Opus56.supports_effort_updates());
-        assert_eq!("claude-opus-5-5".parse::<ClaudeModel>(), Ok(ClaudeModel::Opus55), "5.5 stays as it is");
-    }
 }

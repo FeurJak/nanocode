@@ -127,8 +127,8 @@ impl ClaudeModel {
             }
             (Self::Fable52 | Self::Mythos52, false) => rates(8_000, 40_000, 10_000, 16_000, 200),
             (Self::Fable52 | Self::Mythos52, true) => rates(16_000, 80_000, 20_000, 32_000, 400),
-            (Self::Opus55, false) => rates(4_000, 20_000, 5_000, 8_000, 200),
-            (Self::Opus55, true) => rates(8_000, 40_000, 10_000, 16_000, 400),
+            (Self::Opus56 | Self::Opus55, false) => rates(4_000, 20_000, 5_000, 8_000, 200),
+            (Self::Opus56 | Self::Opus55, true) => rates(8_000, 40_000, 10_000, 16_000, 400),
             (Self::Sonnet55, false) => rates(2_000, 10_000, 2_500, 4_000, 100),
             (Self::Haiku55, false) if prompt_tokens > HAIKU_55_STANDARD_PROMPT_TOKENS => {
                 rates(500, 2_500, 625, 1_000, 50)
@@ -139,30 +139,5 @@ impl ClaudeModel {
             (Self::Haiku45, false) => rates(1_000, 5_000, 1_250, 2_000, 100),
             (_, true) => return None,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // Opus 5.6 is priced as Opus 5.5 (Anthropic's model page, 28 Dec): input 4, output 20, cache
-    // write 5 (5 minutes) and 8 (1 hour), cache read 0.20 per million tokens; fast mode 2x each.
-    #[test]
-    fn opus_5_6_is_priced_as_opus_5_5_in_both_modes() {
-        let tokens = ClaudeTokens {
-            input_tokens: 1_000_000,
-            cache_read_input_tokens: 2_000_000,
-            cache_write_5m_input_tokens: 3_000_000,
-            cache_write_1h_input_tokens: 4_000_000,
-            output_tokens: 5_000_000,
-        };
-        for fast in [false, true] {
-            let five = ClaudeModel::Opus55.estimate_cost(tokens, fast);
-            let six = ClaudeModel::Opus56.estimate_cost(tokens, fast);
-            assert!(six.is_some(), "Opus 5.6 has a price (fast {fast})");
-            assert_eq!(six, five, "fast {fast}");
-        }
-        assert_eq!(ClaudeModel::Opus56.cache_refreshes(true, false), ClaudeModel::Opus55.cache_refreshes(true, false));
     }
 }

@@ -33,12 +33,14 @@ pub(crate) struct ImageResolution {
 impl ImageResolution {
     pub(crate) fn of(model: &str) -> Self {
         match model {
-            "claude-opus-5-5" | "claude-fable-5-5" | "claude-fable-5-2" | "claude-mythos-5-2"
-            | "claude-fable-5-1" | "claude-mythos-5-1" | "claude-sonnet-5-5"
-            | "claude-haiku-5-5" | "claude-opus-5" | "claude-sonnet-5" => Self {
-                max_edge: 2576,
-                max_tokens: 4784,
-            },
+            "claude-opus-5-6" | "claude-opus-5-5" | "claude-fable-5-5" | "claude-fable-5-2"
+            | "claude-mythos-5-2" | "claude-fable-5-1" | "claude-mythos-5-1"
+            | "claude-sonnet-5-5" | "claude-haiku-5-5" | "claude-opus-5" | "claude-sonnet-5" => {
+                Self {
+                    max_edge: 2576,
+                    max_tokens: 4784,
+                }
+            }
             _ => Self {
                 max_edge: 1568,
                 max_tokens: 1568,
@@ -539,7 +541,13 @@ mod opus_5_6_tests {
 
     #[test]
     fn opus_5_6_takes_opus_5_5s_image_resolution() {
-        let (six, five) = (ImageResolution::of("claude-opus-5-6"), ImageResolution::of("claude-opus-5-5"));
-        assert_eq!((six.max_edge, six.max_tokens), (five.max_edge, five.max_tokens));
+        let (six, five) = (
+            ImageResolution::of("claude-opus-5-6"),
+            ImageResolution::of("claude-opus-5-5"),
+        );
+        assert_eq!(
+            (six.max_edge, six.max_tokens),
+            (five.max_edge, five.max_tokens)
+        );
     }
 }
