@@ -7303,3 +7303,17 @@ fn upstream_tool_defaults(content: &mut [ContentBlock]) {
         }
     }
 }
+
+#[cfg(test)]
+mod opus_5_6_tests {
+    use super::*;
+
+    // Opus 5.6 (Saturn#602): a 1M context and 128K max output, as Opus 5.5; adaptive thinking when it
+    // recovers, as 5.5.
+    #[test]
+    fn opus_5_6_has_opus_5_5s_window_output_and_recovery() {
+        assert_eq!(default_context_window_tokens("claude-opus-5-6"), 1_000_000);
+        assert_eq!(model_max_tokens("claude-opus-5-6"), Some(128_000));
+        assert_eq!(model_max_tokens("claude-opus-5-6"), model_max_tokens("claude-opus-5-5"));
+    }
+}

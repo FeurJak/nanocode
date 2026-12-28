@@ -532,3 +532,14 @@ pub(crate) async fn freeze_admitted(
     };
     Ok((frozen, resolution))
 }
+
+#[cfg(test)]
+mod opus_5_6_tests {
+    use super::*;
+
+    #[test]
+    fn opus_5_6_takes_opus_5_5s_image_resolution() {
+        let (six, five) = (ImageResolution::of("claude-opus-5-6"), ImageResolution::of("claude-opus-5-5"));
+        assert_eq!((six.max_edge, six.max_tokens), (five.max_edge, five.max_tokens));
+    }
+}

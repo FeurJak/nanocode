@@ -727,3 +727,24 @@ struct QualifiedModel {
     backend: BackendId,
     model: String,
 }
+
+#[cfg(test)]
+mod opus_5_6_tests {
+    use super::*;
+
+    // Opus 5.6 (Saturn#602): its id both ways, listed, named, and with Opus 5.5's thinking (adaptive,
+    // default effort medium) and effort updates.
+    #[test]
+    fn opus_5_6_is_a_claude_model_like_opus_5_5() {
+        assert_eq!("claude-opus-5-6".parse::<ClaudeModel>(), Ok(ClaudeModel::Opus56));
+        assert_eq!(ClaudeModel::Opus56.as_str(), "claude-opus-5-6");
+        assert!(ClaudeModel::ALL.contains(&ClaudeModel::Opus56));
+        assert_eq!(ModelSelection::Claude(ClaudeModel::Opus56).display_name(), "Claude Opus 5.6");
+        assert_eq!(ClaudeModel::Opus56.default_thinking(), ClaudeModel::Opus55.default_thinking());
+        for t in [Thinking::Low, Thinking::Medium, Thinking::High, Thinking::Xhigh, Thinking::Max] {
+            assert_eq!(ClaudeModel::Opus56.supports_thinking(t), ClaudeModel::Opus55.supports_thinking(t), "{t:?}");
+        }
+        assert!(ClaudeModel::Opus56.supports_effort_updates());
+        assert_eq!("claude-opus-5-5".parse::<ClaudeModel>(), Ok(ClaudeModel::Opus55), "5.5 stays as it is");
+    }
+}

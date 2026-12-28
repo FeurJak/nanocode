@@ -141,3 +141,28 @@ impl ClaudeModel {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Opus 5.6 is priced as Opus 5.5 (Anthropic's model page, 28 Dec): input 4, output 20, cache
+    // write 5 (5 minutes) and 8 (1 hour), cache read 0.20 per million tokens; fast mode 2x each.
+    #[test]
+    fn opus_5_6_is_priced_as_opus_5_5_in_both_modes() {
+        let tokens = ClaudeTokens {
+            input_tokens: 1_000_000,
+            cache_read_input_tokens: 2_000_000,
+            cache_write_5m_input_tokens: 3_000_000,
+            cache_write_1h_input_tokens: 4_000_000,
+            output_tokens: 5_000_000,
+        };
+        for fast in [false, true] {
+            let five = ClaudeModel::Opus55.estimate_cost(tokens, fast);
+            let six = ClaudeModel::Opus56.estimate_cost(tokens, fast);
+            assert!(six.is_some(), "Opus 5.6 has a price (fast {fast})");
+            assert_eq!(six, five, "fast {fast}");
+        }
+        assert_eq!(ClaudeModel::Opus56.cache_refreshes(true, false), ClaudeModel::Opus55.cache_refreshes(true, false));
+    }
+}
